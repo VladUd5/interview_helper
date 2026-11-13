@@ -2,6 +2,8 @@
   "files": [],
   "references": [
     { "path": "packages/shared" },
-    { "path": "tools/bundle" }
+    { "path": "tools/bundle" },
+    { "path": "tools/testclient" },
+    { "path": "apps/node" }
   ]
 }

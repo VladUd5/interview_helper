@@ -251,11 +251,11 @@ it.skipIf(!process.env.SLOW)('соединение переживает 25 с п
 `call(client, method, request)` — помощник в `harness.ts`: унарный вызов как промис.
 
 **Шаги**
-- [ ] Написать проверки
-- [ ] Убедиться, что падают: сервера нет
-- [ ] Реализовать
-- [ ] `npm test`, `SLOW=1 npx vitest run apps/node/test/compat/stubs.test.ts`, `npm run typecheck`
-- [ ] Коммит: `feat(node): grpc server with stub methods and http endpoints`
+- [x] Написать проверки
+- [x] Убедиться, что падают: сервера нет
+- [x] Реализовать
+- [x] `npm test`, `SLOW=1 npx vitest run apps/node/test/compat/stubs.test.ts`, `npm run typecheck`
+- [x] Коммит: `feat(node): grpc server with stub methods and http endpoints`
 
 ---
 

@@ -1,0 +1,29 @@
+import * as grpc from '@grpc/grpc-js';
+import { grpcError } from './errors.js';
+import { interviewService } from './proto.js';
+
+/** Key is the method name with a lowercase first letter (as in the generated client). */
+export type Handlers = Partial<Record<string, grpc.UntypedHandleCall>>;
+
+const unimplemented = (name: string): grpc.UntypedHandleCall =>
+  ((call: any, cb?: any) => {
+    const err = grpcError(grpc.status.UNIMPLEMENTED, 'В этой версии недоступно');
+    if (typeof cb === 'function') cb(err);
+    else call.emit('error', err);
+  }) as grpc.UntypedHandleCall;
+
+export function createGrpcServer(handlers: Handlers): grpc.Server {
+  const server = new grpc.Server({
+    'grpc.max_receive_message_length': 33554432,
+    'grpc.keepalive_permit_without_calls': 1,
+    'grpc.http2.min_ping_interval_without_data_ms': 5000,
+    'grpc.http2.max_pings_without_data': 0,
+  });
+  const impl: grpc.UntypedServiceImplementation = {};
+  for (const [name, def] of Object.entries(interviewService)) {
+    const key = def.originalName ?? name.charAt(0).toLowerCase() + name.slice(1);
+    impl[key] = (handlers[key] ?? unimplemented(key)) as grpc.UntypedHandleCall;
+  }
+  server.addService(interviewService, impl);
+  return server;
+}
