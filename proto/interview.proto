@@ -1,0 +1,448 @@
+// Reconstructed from the ts-proto generated code of the client bundle by tools/bundle/gen-proto.mjs.
+syntax = "proto3";
+
+package interview;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service InterviewService {
+  rpc StartEmailLogin(EmailCodeRequest) returns (EmailCodeResponse);
+  rpc ConfirmEmailLogin(ConfirmEmailCodeRequest) returns (UserWithToken);
+  rpc StartEmailRegistration(RegistrationRequest) returns (EmailCodeResponse);
+  rpc ConfirmEmailRegistration(ConfirmEmailCodeRequest) returns (UserWithToken);
+  rpc GetUserInfo(GetUserInfoRequest) returns (UserInfo);
+  rpc GetUserSubscription(GetUserSubscriptionRequest) returns (GetUserSubscriptionResponse);
+  rpc CreateSession(CreateSessionRequest) returns (Session);
+  rpc CompleteSession(CompleteSessionRequest) returns (google.protobuf.Empty);
+  rpc UpdateSessionSettings(UpdateSessionSettingsRequest) returns (UpdateSessionSettingsResponse);
+  rpc StreamAudio(stream AudioChunk) returns (stream TranscriptionResult);
+  rpc SendManualMessage(SendManualMessageRequest) returns (stream AIResponseChat);
+  rpc SendImage(SendImageRequest) returns (stream AIResponseChat);
+  rpc SendImages(SendImagesRequest) returns (stream AIResponseChat);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc GetLanguages(GetLanguagesRequest) returns (GetLanguagesResponse);
+  rpc GetUserLanguage(GetUserLanguageRequest) returns (GetUserLanguageResponse);
+  rpc SetUserLanguage(SetUserLanguageRequest) returns (SetUserLanguageResponse);
+  rpc GetQuickActions(GetQuickActionsRequest) returns (GetQuickActionsResponse);
+  rpc GetUserContext(GetUserContextRequest) returns (UserContext);
+  rpc SetUserContext(SetUserContextRequest) returns (UserContext);
+  rpc DeleteUserContext(DeleteUserContextRequest) returns (google.protobuf.Empty);
+  rpc SetAiCheckboxesEnabled(SetAiCheckboxesEnabledRequest) returns (SetAiCheckboxesEnabledResponse);
+  rpc GetTrackerStages(GetTrackerStagesRequest) returns (GetTrackerStagesResponse);
+  rpc AnalyzeTrackerProgress(AnalyzeTrackerProgressRequest) returns (AnalyzeTrackerProgressResponse);
+  rpc GetSessionProgress(GetSessionProgressRequest) returns (GetSessionProgressResponse);
+  rpc MarkTrackerQuestion(MarkTrackerQuestionRequest) returns (MarkTrackerQuestionResponse);
+  rpc AnalyzeClientPortrait(AnalyzeClientPortraitRequest) returns (AnalyzeClientPortraitResponse);
+  rpc GetClientPortrait(GetClientPortraitRequest) returns (AnalyzeClientPortraitResponse);
+  rpc UploadFile(FileUploadRequest) returns (FileUploadResponse);
+  rpc ExecuteCode(ExecuteCodeRequest) returns (ExecuteCodeResponse);
+  rpc SynthesizeText(SynthesizeTextRequest) returns (stream SynthesizeTextResponse);
+}
+
+message EmailCodeRequest {
+  string email = 1;
+  string timezone = 2;
+}
+
+message EmailCodeResponse {
+  bool success = 1;
+}
+
+message ConfirmEmailCodeRequest {
+  string email = 1;
+  string code = 2;
+  string timezone = 3;
+  string referral_code = 4;
+}
+
+message UserWithToken {
+  User user = 1;
+  string token = 2;
+  bool show_referral_source_survey = 3;
+}
+
+message RegistrationRequest {
+  string email = 1;
+  string first_name = 2;
+  string last_name = 3;
+}
+
+message GetUserInfoRequest {
+}
+
+message UserInfo {
+  User user = 1;
+  UserLimitInfo limit = 2;
+  int32 login_attempts_left = 3;
+  google.protobuf.Timestamp blocked_until = 4;
+  UserContext user_context = 5;
+  bool show_referral_source_survey = 6;
+  bool show_tracker = 7;
+  bool ai_checkboxes_enabled = 8;
+  string company_id = 9;
+  string company_role = 10;
+  string company_name = 11;
+  string team_group_id = 12;
+  string welcome_message = 13;
+  bool client_portrait_enabled = 14;
+}
+
+message GetUserSubscriptionRequest {
+}
+
+message GetUserSubscriptionResponse {
+  UserSubscriptionInfo subscription_info = 1;
+}
+
+message CreateSessionRequest {
+  string title = 1;
+  bool auto_detection_enabled = 2;
+  string resume_session_id = 3;
+}
+
+message Session {
+  string id = 1;
+  string user_id = 2;
+  string title = 3;
+  google.protobuf.Timestamp start_time = 4;
+  google.protobuf.Timestamp end_time = 5;
+  string status = 6;
+  google.protobuf.Timestamp created_at = 7;
+  bool auto_detection_enabled = 8;
+}
+
+message CompleteSessionRequest {
+}
+
+message UpdateSessionSettingsRequest {
+  string session_id = 1;
+  bool auto_detection_enabled = 2;
+}
+
+message UpdateSessionSettingsResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message AudioChunk {
+  string session_id = 1;
+  bytes data = 2;
+  string format = 3;
+  bool is_last = 4;
+  string speaker = 5;
+  bool rag_enabled = 6;
+}
+
+message TranscriptionResult {
+  string id = 1;
+  string session_id = 2;
+  optional string audio_record_id = 3;
+  string text = 4;
+  string speaker = 5;
+  double confidence = 6;
+  double start_time = 7;
+  double end_time = 8;
+  google.protobuf.Timestamp created_at = 9;
+  bool question_detected = 10;
+  double question_confidence = 11;
+  bool auto_ai_triggered = 12;
+}
+
+message SendManualMessageRequest {
+  string session_id = 1;
+  string text = 2;
+  bool rag_enabled = 3;
+}
+
+message AIResponseChat {
+  string session_id = 1;
+  string content = 2;
+  bool is_done = 3;
+  string error = 4;
+}
+
+message SendImageRequest {
+  string session_id = 1;
+  bytes image_data = 2;
+  string image_format = 3;
+  bool rag_enabled = 4;
+}
+
+message SendImagesRequest {
+  string session_id = 1;
+  repeated ImageEntry images = 2;
+  string text = 3;
+  bool rag_enabled = 4;
+}
+
+message ListSessionsRequest {
+  int32 limit = 1;
+  int32 offset = 2;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+  int32 total = 2;
+}
+
+message GetLanguagesRequest {
+}
+
+message GetLanguagesResponse {
+  repeated Language languages = 1;
+}
+
+message GetUserLanguageRequest {
+}
+
+message GetUserLanguageResponse {
+  bool success = 1;
+  Language language = 2;
+}
+
+message SetUserLanguageRequest {
+  string language_id = 1;
+}
+
+message SetUserLanguageResponse {
+  bool success = 1;
+  Language language = 2;
+}
+
+message GetQuickActionsRequest {
+}
+
+message GetQuickActionsResponse {
+  repeated QuickActionProto actions = 1;
+}
+
+message GetUserContextRequest {
+}
+
+message UserContext {
+  string text = 1;
+  string file_id = 2;
+  string file_name = 3;
+}
+
+message SetUserContextRequest {
+  string text = 1;
+}
+
+message DeleteUserContextRequest {
+}
+
+message SetAiCheckboxesEnabledRequest {
+  bool enabled = 1;
+}
+
+message SetAiCheckboxesEnabledResponse {
+  bool success = 1;
+  bool ai_checkboxes_enabled = 2;
+}
+
+message GetTrackerStagesRequest {
+}
+
+message GetTrackerStagesResponse {
+  repeated TrackerStage stages = 1;
+}
+
+message AnalyzeTrackerProgressRequest {
+  string session_id = 1;
+}
+
+message AnalyzeTrackerProgressResponse {
+  repeated string matched_question_ids = 1;
+}
+
+message GetSessionProgressRequest {
+  string session_id = 1;
+}
+
+message GetSessionProgressResponse {
+  repeated TrackerSessionQuestion questions = 1;
+}
+
+message MarkTrackerQuestionRequest {
+  string id = 1;
+  bool is_completed = 2;
+}
+
+message MarkTrackerQuestionResponse {
+  TrackerSessionQuestion question = 1;
+}
+
+message AnalyzeClientPortraitRequest {
+  string session_id = 1;
+}
+
+message AnalyzeClientPortraitResponse {
+  string content = 1;
+  google.protobuf.Timestamp generated_at = 2;
+  int32 source_message_count = 3;
+}
+
+message GetClientPortraitRequest {
+  string session_id = 1;
+}
+
+message FileUploadRequest {
+  string file_name = 1;
+  bytes file_data = 2;
+}
+
+message FileUploadResponse {
+  bool success = 1;
+  string file_id = 2;
+}
+
+message ExecuteCodeRequest {
+  string language = 1;
+  repeated CodeFile files = 2;
+  string stdin = 3;
+}
+
+message ExecuteCodeResponse {
+  string status = 1;
+  string stdout = 2;
+  string stderr = 3;
+  string exception = 4;
+  int32 execution_time_ms = 5;
+  int32 limit_remaining = 6;
+  string error = 7;
+}
+
+message SynthesizeTextRequest {
+  string session_id = 1;
+  string text = 2;
+  int32 audio_format = 3;
+  string voice = 4;
+  bool use_ssml = 5;
+}
+
+message SynthesizeTextResponse {
+  string session_id = 1;
+  bytes audio_data = 2;
+  google.protobuf.Duration audio_duration = 3;
+  bool is_last = 4;
+}
+
+message User {
+  string id = 1;
+  string email = 2;
+  google.protobuf.Timestamp created_at = 3;
+  string first_name = 4;
+  string last_name = 5;
+  bool is_admin = 6;
+  optional string language_id = 7;
+}
+
+message UserLimitInfo {
+  int32 usage_limit_seconds = 1;
+  int32 usage_seconds = 2;
+  bool audio_blocked = 3;
+}
+
+message UserSubscriptionInfo {
+  UserSubscription subscription = 1;
+  int32 usage_seconds = 2;
+  int32 usage_limit_seconds = 3;
+  bool is_active = 4;
+  int32 days_remaining = 5;
+  bool is_unlimited = 6;
+}
+
+message ImageEntry {
+  bytes image_data = 1;
+  string image_format = 2;
+}
+
+message Language {
+  string id = 1;
+  string code = 2;
+  string name = 3;
+  string native_name = 4;
+  bool is_active = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message QuickActionProto {
+  string id = 1;
+  string prompt_id = 2;
+  string label = 3;
+  string prompt_text = 4;
+  string icon = 5;
+  int32 sort_order = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message TrackerStage {
+  string id = 1;
+  string user_id = 2;
+  string name = 3;
+  string description = 4;
+  int32 sort_order = 5;
+  repeated TrackerQuestion questions = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message TrackerSessionQuestion {
+  string id = 1;
+  string session_id = 2;
+  string stage_name = 3;
+  string question_text = 4;
+  int32 sort_order = 5;
+  bool is_completed = 6;
+  string completed_by = 7;
+  google.protobuf.Timestamp completed_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+  int32 stage_sort_order = 10;
+  string source_question_id = 11;
+  string source_stage_id = 12;
+}
+
+message CodeFile {
+  string name = 1;
+  string content = 2;
+}
+
+message UserSubscription {
+  string id = 1;
+  string user_id = 2;
+  string plan_id = 3;
+  string status = 4;
+  string billing_period = 5;
+  google.protobuf.Timestamp start_date = 6;
+  google.protobuf.Timestamp end_date = 7;
+  bool auto_renew = 8;
+  optional string payment_provider = 9;
+  optional string payment_provider_subscription_id = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+  SubscriptionPlan plan = 13;
+}
+
+message TrackerQuestion {
+  string id = 1;
+  string stage_id = 2;
+  string text = 3;
+  int32 sort_order = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message SubscriptionPlan {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  map<string, double> prices = 4;
+  int32 usage_limit_seconds = 7;
+  optional int32 max_interviews_per_month = 8;
+  repeated string features = 9;
+  bool is_active = 10;
+  int32 sort_order = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@ia/bundle-tools",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./loader": { "types": "./loader.d.mts", "default": "./loader.mjs" }
+  },
+  "dependencies": {
+    "protobufjs": "^7.5.0"
+  }
+}

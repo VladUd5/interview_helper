@@ -169,11 +169,11 @@ it('в proto ровно 31 метод и пути совпадают с клие
 `usedMessageNames` — все сообщения из `proto/interview.proto`, кроме типов Google.
 
 **Шаги**
-- [ ] Написать проверки
-- [ ] Убедиться, что падают: нет `proto/interview.proto`
-- [ ] Реализовать загрузчик, генератор, сгенерировать и выверить proto
-- [ ] `npm test`, `npm run typecheck`
-- [ ] Коммит: `feat: client bundle loader and reconstructed interview.proto`
+- [x] Написать проверки
+- [x] Убедиться, что падают: нет `proto/interview.proto`
+- [x] Реализовать загрузчик, генератор, сгенерировать и выверить proto
+- [x] `npm test`, `npm run typecheck`
+- [x] Коммит: `feat: client bundle loader and reconstructed interview.proto`
 
 ---
 
