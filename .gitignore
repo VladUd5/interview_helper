@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.AppImage
+files/
+tools/.cache/
+coverage/
+*.tsbuildinfo
