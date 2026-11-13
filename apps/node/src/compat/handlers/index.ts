@@ -1,0 +1,15 @@
+import type { CoreApi } from '@ia/shared';
+import type { NodeConfig } from '../../config.js';
+import { withAuth, type Verifier } from '../auth.js';
+import type { Handlers } from '../server.js';
+import { authHandlers } from './auth.js';
+import { stubHandlers } from './stubs.js';
+import { userHandlers } from './user.js';
+
+/** All gRPC handlers of the node; every method except the four login ones is wrapped in withAuth. */
+export function buildHandlers(core: CoreApi, cfg: NodeConfig, verifier: Verifier): Handlers {
+  const stubs = Object.fromEntries(
+    Object.entries(stubHandlers).map(([k, h]) => [k, withAuth(verifier, (_u, call, cb) => (h as any)(call, cb))]),
+  );
+  return { ...stubs, ...authHandlers(core), ...userHandlers(core, cfg, verifier) };
+}

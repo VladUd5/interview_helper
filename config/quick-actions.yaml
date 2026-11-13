@@ -1,0 +1,20 @@
+- id: shorter
+  label: Короче
+  promptText: Ответь короче, оставь только главное
+  icon: minimize
+  sortOrder: 1
+- id: longer
+  label: Подробнее
+  promptText: Раскрой ответ подробнее
+  icon: expand
+  sortOrder: 2
+- id: code
+  label: Пример кода
+  promptText: Приведи пример кода
+  icon: code
+  sortOrder: 3
+- id: simpler
+  label: Объясни проще
+  promptText: Объясни проще, простыми словами
+  icon: lightbulb
+  sortOrder: 4

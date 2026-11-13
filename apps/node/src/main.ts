@@ -3,12 +3,26 @@ import pino from 'pino';
 import { loadConfig } from './config.js';
 import { createGrpcServer } from './compat/server.js';
 import { createHttpServer } from './compat/http.js';
-import { stubHandlers } from './compat/handlers/stubs.js';
+import { buildHandlers } from './compat/handlers/index.js';
+import { createVerifier } from './compat/auth.js';
+import { MemoryCore } from './core/memory-core.js';
+import type { CoreApi } from '@ia/shared';
 
 const cfg = loadConfig();
 const log = pino({ level: cfg.logLevel });
 
-const grpcServer = createGrpcServer({ ...stubHandlers });
+let core: CoreApi;
+const coreUrl = process.env.CORE_URL ?? '';
+if (coreUrl === 'memory:') {
+  const mem = new MemoryCore({ fixedCode: process.env.DEV_FIXED_CODE || undefined });
+  for (const e of (process.env.DEV_ALLOW ?? '').split(',')) if (e.trim()) mem.allow(e);
+  core = mem;
+} else {
+  console.error(`CORE_URL="${coreUrl}" is not implemented yet: the HTTP core client arrives in a later task. Use CORE_URL=memory:`);
+  process.exit(1);
+}
+
+const grpcServer = createGrpcServer(buildHandlers(core, cfg, createVerifier(core)));
 const http = createHttpServer({ health: () => ({ ok: true }) });
 
 await new Promise<void>((resolve, reject) =>

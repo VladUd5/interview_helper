@@ -372,11 +372,11 @@ it('язык, контекст и быстрые действия', async () => 
 ```
 
 **Шаги**
-- [ ] Написать проверки
-- [ ] Убедиться, что падают: методы не объявлены, ответ — код 12
-- [ ] Реализовать
-- [ ] `npm test`, `npm run typecheck`
-- [ ] Коммит: `feat(node): login, user methods and in-memory core`
+- [x] Написать проверки
+- [x] Убедиться, что падают: методы не объявлены, ответ — код 12
+- [x] Реализовать
+- [x] `npm test`, `npm run typecheck`
+- [x] Коммит: `feat(node): login, user methods and in-memory core`
 
 ---
 

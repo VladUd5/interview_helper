@@ -1,0 +1,203 @@
+import { randomInt } from 'node:crypto';
+import {
+  CoreError, generateKeyPair, newId, signToken,
+  type CatalogModelDto, type CoreApi, type MeetingEvent, type Snapshot, type TextModel, type UserDto,
+} from '@ia/shared';
+
+export interface MemoryCoreOptions {
+  /** Forces every login code (DEV_FIXED_CODE). */
+  fixedCode?: string;
+  /** Clock in milliseconds; tests may substitute it. */
+  now?: () => number;
+  tokenTtlSec?: number;
+}
+
+interface MeetingRec { snapshot: Snapshot; open: boolean }
+
+const text = (key: string, model: string, reasoning: TextModel['reasoning'] = 'off'): TextModel =>
+  ({ key, provider: 'fake', model, reasoning, firstTokenDeadlineMs: 3000 });
+
+const CODE_RESEND_MS = 60_000;
+
+/** Full in-memory CoreApi, for tests and local runs. */
+export class MemoryCore implements CoreApi {
+  failing = false;
+  readonly events: MeetingEvent[] = [];
+  readonly batches: MeetingEvent[][] = [];
+  readonly latency: { model: string; firstTokenMs: number; at: number }[] = [];
+  readonly closed: [meetingId: string, reason: 'user' | 'node'][] = [];
+  readonly files = new Map<string, { meetingId: string; mime: string; data: Buffer }>();
+  snapshotOverrides: Partial<Snapshot> = {};
+  saveDelayMs = 0;
+
+  private allowed = new Set<string>();
+  private denied = new Set<string>();
+  private users = new Map<string, UserDto>();
+  private codes = new Map<string, { code: string; sentAt: number }>();
+  private languages = new Map<string, string>();
+  private contexts = new Map<string, string>();
+  private meetings = new Map<string, MeetingRec>();
+  private seenEventIds = new Set<string>();
+  private keys: Promise<{ privatePem: string; jwk: object & { kid: string } }> | null = null;
+  private readonly now: () => number;
+  private readonly fixedCode: string | undefined;
+  private readonly tokenTtlSec: number;
+
+  constructor(opts: MemoryCoreOptions = {}) {
+    this.fixedCode = opts.fixedCode;
+    this.now = opts.now ?? Date.now;
+    this.tokenTtlSec = opts.tokenTtlSec ?? 30 * 24 * 3600;
+  }
+
+  static normalize(email: string): string {
+    return email.trim().toLowerCase();
+  }
+
+  allow(email: string): void { this.allowed.add(MemoryCore.normalize(email)); }
+  deny(userId: string): void { this.denied.add(userId); }
+  lastCode(email: string): string | undefined { return this.codes.get(MemoryCore.normalize(email))?.code; }
+
+  /** Looks up or creates the user of an allowed email (what a successful login does). */
+  userByEmail(email: string): UserDto {
+    const e = MemoryCore.normalize(email);
+    let u = this.users.get(e);
+    if (!u) {
+      u = { id: newId(), email: e, role: 'user', createdAt: new Date(this.now()).toISOString() };
+      this.users.set(e, u);
+    }
+    return u;
+  }
+
+  /** Signs a token of the user (created if needed) with the core's key; for tests, e.g. expired tokens. */
+  async issueToken(email: string, o: { ttlSec?: number; nowSec?: number } = {}): Promise<string> {
+    const { privatePem, jwk } = await this.keyPair();
+    return signToken(privatePem, jwk.kid, this.userByEmail(email), o.ttlSec ?? this.tokenTtlSec,
+      o.nowSec ?? Math.floor(this.now() / 1000));
+  }
+
+  private keyPair() { return (this.keys ??= generateKeyPair()); }
+  private check(): void { if (this.failing) throw new CoreError('unavailable'); }
+
+  async startLogin(email: string): Promise<void> {
+    this.check();
+    const e = MemoryCore.normalize(email);
+    if (!this.allowed.has(e)) throw new CoreError('not_allowed');
+    const prev = this.codes.get(e);
+    if (prev && this.now() - prev.sentAt < CODE_RESEND_MS) throw new CoreError('code_already_sent');
+    const code = this.fixedCode ?? String(randomInt(0, 1_000_000)).padStart(6, '0');
+    this.codes.set(e, { code, sentAt: this.now() });
+  }
+
+  async confirmLogin(email: string, code: string): Promise<{ token: string; user: UserDto }> {
+    this.check();
+    const e = MemoryCore.normalize(email);
+    if (!this.allowed.has(e)) throw new CoreError('not_allowed');
+    const rec = this.codes.get(e);
+    if (!rec || rec.code !== code.trim()) throw new CoreError('invalid_code');
+    this.codes.delete(e);
+    return { token: await this.issueToken(e), user: this.userByEmail(e) };
+  }
+
+  async jwks(): Promise<{ keys: object[] }> {
+    this.check();
+    return { keys: [(await this.keyPair()).jwk] };
+  }
+
+  async getLanguage(userId: string): Promise<string> { this.check(); return this.languages.get(userId) ?? 'ru'; }
+  async setLanguage(userId: string, language: string): Promise<void> {
+    this.check();
+    if (language !== 'ru' && language !== 'en') throw new CoreError('invalid', 'unknown language');
+    this.languages.set(userId, language);
+  }
+  async getContext(userId: string): Promise<{ text: string; terms: string[] }> {
+    this.check();
+    return { text: this.contexts.get(userId) ?? '', terms: [] };
+  }
+  async setContextText(userId: string, t: string): Promise<void> { this.check(); this.contexts.set(userId, t); }
+  async clearContext(userId: string): Promise<void> { this.check(); this.contexts.delete(userId); }
+
+  async openMeeting(a: { userId: string; title: string }): Promise<Snapshot> {
+    this.check();
+    if (this.denied.has(a.userId)) throw new CoreError('access_denied');
+    for (const [id, m] of this.meetings) {
+      if (m.open && m.snapshot.userId === a.userId) { m.open = false; this.closed.push([id, 'node']); }
+    }
+    const snapshot: Snapshot = {
+      meetingId: newId(),
+      userId: a.userId,
+      language: await this.getLanguage(a.userId),
+      context: await this.getContext(a.userId),
+      models: {
+        speech: { key: 'fake-speech', provider: 'fake', model: 'speech-model' },
+        text: {
+          primary: text('fake-smart', 'smart-model'),
+          fallbacks: [text('fake-fast', 'fast-model'), text('fake-backup', 'backup-model')],
+        },
+        vision: {
+          primary: text('fake-vision', 'vision-model'),
+          fallbacks: [text('fake-vision-2', 'vision-model-2'), text('fake-vision-3', 'vision-model-3')],
+        },
+        fast: text('fake-fast', 'fast-model'),
+      },
+      settings: { dualAnswer: false },
+      ...this.snapshotOverrides,
+    };
+    this.meetings.set(snapshot.meetingId, { snapshot, open: true });
+    return snapshot;
+  }
+
+  async resumeMeeting(meetingId: string): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {
+    this.check();
+    const m = this.meetings.get(meetingId);
+    if (!m || !m.open) throw new CoreError('not_resumable');
+    const events = this.events.filter((e) => e.meetingId === meetingId).sort((x, y) => x.at - y.at);
+    return { snapshot: m.snapshot, events };
+  }
+
+  async closeMeeting(meetingId: string, reason: 'user' | 'node'): Promise<void> {
+    this.check();
+    const m = this.meetings.get(meetingId);
+    if (m) m.open = false;
+    this.closed.push([meetingId, reason]);
+  }
+
+  async pushEvents(events: MeetingEvent[]): Promise<void> {
+    this.check();
+    this.batches.push(events);
+    for (const e of events) {
+      if (this.seenEventIds.has(e.id)) continue;
+      this.seenEventIds.add(e.id);
+      this.events.push(e);
+    }
+  }
+
+  async pushLatency(samples: { model: string; firstTokenMs: number; at: number }[]): Promise<void> {
+    this.check();
+    this.latency.push(...samples);
+  }
+
+  async saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
+    this.check();
+    if (this.saveDelayMs > 0) await new Promise((r) => setTimeout(r, this.saveDelayMs));
+    const key = newId();
+    this.files.set(key, a);
+    return { key };
+  }
+
+  async catalog(): Promise<CatalogModelDto[]> {
+    this.check();
+    const row = (key: string, kind: CatalogModelDto['kind'], model: string, fallbacks: string[]): CatalogModelDto => ({
+      key, kind, provider: 'fake', model, title: key, reasoning: 'off', fallbacks,
+      firstTokenDeadlineMs: 3000, enabled: true, medianFirstTokenMs: null,
+    });
+    return [
+      row('fake-speech', 'speech', 'speech-model', []),
+      row('fake-smart', 'text', 'smart-model', ['fake-fast', 'fake-backup']),
+      row('fake-fast', 'text', 'fast-model', []),
+      row('fake-backup', 'text', 'backup-model', []),
+      row('fake-vision', 'vision', 'vision-model', ['fake-vision-2', 'fake-vision-3']),
+      row('fake-vision-2', 'vision', 'vision-model-2', []),
+      row('fake-vision-3', 'vision', 'vision-model-3', []),
+    ];
+  }
+}

@@ -13,7 +13,7 @@ describe.skipIf(!have)('grpc stubs', () => {
   let client: any;
   beforeAll(async () => {
     node = await startNode();
-    conn = connect(node.addr);
+    conn = connect(node.addr, { token: (await node.login()).token });
     client = conn.client;
   });
   afterAll(async () => {
