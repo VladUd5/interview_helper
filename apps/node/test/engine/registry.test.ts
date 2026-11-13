@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import pino from 'pino';
+import { Writable } from 'node:stream';
 import { CoreError } from '@ia/shared';
 import { MeetingEngine, EngineError } from '../../src/engine/engine.js';
 import { msg } from '../../src/engine/messages.js';
@@ -59,5 +60,49 @@ describe('MeetingEngine registry', () => {
     expect(msg('ru', 'cut')).toBe('\n\n— Ответ оборван. Нажмите «Спросить» ещё раз.');
     expect(msg('ru', 'exhausted')).toBe('Модели сейчас недоступны. Попробуйте ещё раз.');
     expect(msg('en', 'no_question')).not.toBe(msg('ru', 'no_question'));
+  });
+  it('два одновременных открытия одного пользователя не оставляют лишней встречи', async () => {
+    const [a, b] = await Promise.all([
+      engine.openMeeting({ userId: 'u1', title: 'a', autoAnswer: true }),
+      engine.openMeeting({ userId: 'u1', title: 'b', autoAnswer: true }),
+    ]);
+    expect(engine.activeMeetings()).toHaveLength(1);
+    const alive = engine.activeMeetings()[0]!.meetingId;
+    expect([a.meetingId, b.meetingId]).toContain(alive);
+    const other = alive === a.meetingId ? b.meetingId : a.meetingId;
+    await expect(engine.ask({ meetingId: other, userId: 'u1', text: 'x', images: [] }))
+      .rejects.toMatchObject({ code: 'session_not_active' });
+    expect(core.closed.some(([id, r]) => id === other && r === 'user')).toBe(true);
+  });
+  it('shutdown не закрывает встречи в ядре, дорожки получают restarting, читатели закрываются', async () => {
+    const a = await engine.openMeeting({ userId: 'u1', title: 'a', autoAnswer: true });
+    let ended: EngineError | undefined | 'no' = 'no';
+    await engine.attachLane({ meetingId: a.meetingId, userId: 'u1', lane: 'me', onUtterance() {}, onEnd: (e) => { ended = e; } });
+    const reader = await engine.ask({ meetingId: a.meetingId, userId: 'u1', text: '', images: [] });
+    await engine.shutdown();
+    expect(core.closed).toEqual([]);
+    expect(ended).toMatchObject({ code: 'restarting' });
+    expect(engine.activeMeetings()).toEqual([]);
+    const parts: string[] = [];
+    for await (const p of reader) parts.push(p);
+    expect(parts).toEqual([]);
+  });
+  it('closeActiveMeeting закрывает встречу в ядре с причиной user', async () => {
+    const a = await engine.openMeeting({ userId: 'u1', title: 'a', autoAnswer: true });
+    await engine.closeActiveMeeting('u1');
+    expect(core.closed).toEqual([[a.meetingId, 'user']]);
+  });
+  it('журнал: открытие, дорожки и закрытие — только идентификаторы', async () => {
+    const lines: Record<string, unknown>[] = [];
+    const sink = new Writable({ write(chunk, _e, cb) { lines.push(JSON.parse(String(chunk))); cb(); } });
+    const e2 = new MeetingEngine({ core, config: loadEngineConfig({}), log: pino({ level: 'info' }, sink) });
+    const a = await e2.openMeeting({ userId: 'u1', title: 'секретное название', autoAnswer: true });
+    const h = await e2.attachLane({ meetingId: a.meetingId, userId: 'u1', lane: 'them', onUtterance() {}, onEnd() {} });
+    h.close();
+    await e2.closeActiveMeeting('u1');
+    expect(lines.map((l) => l.msg)).toEqual(['meeting opened', 'lane attached', 'lane detached', 'meeting closed']);
+    expect(lines[3]).toMatchObject({ meetingId: a.meetingId, userId: 'u1', reason: 'user' });
+    expect(lines[1]).toMatchObject({ lane: 'them' });
+    expect(JSON.stringify(lines)).not.toContain('секретное');
   });
 });

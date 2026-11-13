@@ -2,7 +2,7 @@ import { CoreError, type Lane, type Snapshot, type Verdict } from '@ia/shared';
 import type { EngineDeps } from './deps.js';
 import { msg } from './messages.js';
 
-export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request';
+export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request' | 'restarting';
 export class EngineError extends Error {
   constructor(public code: EngineErrorCode, message?: string) {
     super(message ?? code);
@@ -18,9 +18,10 @@ export interface ImageIn { mime: 'image/jpeg' | 'image/png'; data: Buffer }
 export interface AnswerReader extends AsyncIterable<string> { close(): void }
 export interface LaneHandle { audio(pcm: Buffer): void; close(): void }
 
-interface LaneRec { onEnd(err?: EngineError): void; ended: boolean }
+interface LaneRec { lane: Lane; onEnd(err?: EngineError): void; ended: boolean }
 interface MeetingRec {
   snapshot: Snapshot; userId: string; startedAt: number; autoAnswer: boolean; lanes: Set<LaneRec>;
+  readers: Set<AnswerReader>;
 }
 
 export class MeetingEngine {
@@ -39,9 +40,14 @@ export class MeetingEngine {
       if (e instanceof CoreError && e.code === 'access_denied') throw new EngineError('access_denied');
       throw e;
     }
-    const rec: MeetingRec = { snapshot, userId: a.userId, startedAt: Date.now(), autoAnswer: a.autoAnswer, lanes: new Set() };
+    // a concurrent open of the same user may have registered a meeting while the core was answering
+    while (this.byUser.has(a.userId)) await this.closeActiveMeeting(a.userId);
+    const rec: MeetingRec = {
+      snapshot, userId: a.userId, startedAt: Date.now(), autoAnswer: a.autoAnswer, lanes: new Set(), readers: new Set(),
+    };
     this.meetings.set(snapshot.meetingId, rec);
     this.byUser.set(a.userId, snapshot.meetingId);
+    this.deps.log.info({ meetingId: snapshot.meetingId, userId: a.userId }, 'meeting opened');
     return { meetingId: snapshot.meetingId, startedAt: rec.startedAt };
   }
 
@@ -51,7 +57,8 @@ export class MeetingEngine {
     const rec = this.meetings.get(id);
     this.byUser.delete(userId);
     this.meetings.delete(id);
-    if (rec) this.endLanes(rec);
+    if (rec) this.release(rec, new EngineError('session_not_active'));
+    this.deps.log.info({ meetingId: id, userId, reason: 'user' }, 'meeting closed');
     try {
       await this.deps.core.closeMeeting(id, 'user');
     } catch (e) {
@@ -68,21 +75,29 @@ export class MeetingEngine {
     onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void;
   }): Promise<LaneHandle> {
     const rec = this.get(a.meetingId, a.userId);
-    const lane: LaneRec = { onEnd: a.onEnd, ended: false };
+    const lane: LaneRec = { lane: a.lane, onEnd: a.onEnd, ended: false };
     rec.lanes.add(lane);
+    this.deps.log.info({ meetingId: a.meetingId, userId: a.userId, lane: a.lane }, 'lane attached');
     return {
       audio() { /* discarded until the lane is implemented */ },
-      close() { rec.lanes.delete(lane); },
+      close: () => {
+        if (!rec.lanes.delete(lane)) return;
+        lane.ended = true;
+        this.deps.log.info({ meetingId: a.meetingId, userId: a.userId, lane: a.lane, reason: 'closed' }, 'lane detached');
+      },
     };
   }
 
   async ask(a: { meetingId: string; userId: string; text: string; images: ImageIn[] }): Promise<AnswerReader> {
     const rec = this.get(a.meetingId, a.userId);
     const text = msg(rec.snapshot.language, 'no_question');
-    return {
-      async *[Symbol.asyncIterator]() { yield text; },
-      close() { /* nothing to release */ },
+    let closed = false;
+    const reader: AnswerReader = {
+      async *[Symbol.asyncIterator]() { if (!closed) yield text; },
+      close() { closed = true; rec.readers.delete(reader); },
     };
+    rec.readers.add(reader);
+    return reader;
   }
 
   activeMeetings(): { meetingId: string; userId: string; startedAt: number }[] {
@@ -90,7 +105,13 @@ export class MeetingEngine {
   }
 
   async shutdown(): Promise<void> {
-    for (const userId of [...this.byUser.keys()]) await this.closeActiveMeeting(userId);
+    // meetings stay open in the core: after a restart the node resumes them from there
+    for (const [id, rec] of [...this.meetings]) {
+      this.meetings.delete(id);
+      this.byUser.delete(rec.userId);
+      this.deps.log.info({ meetingId: id, userId: rec.userId, reason: 'restarting' }, 'meeting released');
+      this.release(rec, new EngineError('restarting'));
+    }
   }
 
   private get(meetingId: string, userId: string): MeetingRec {
@@ -99,12 +120,17 @@ export class MeetingEngine {
     return rec;
   }
 
-  private endLanes(rec: MeetingRec): void {
+  /** Ends the lanes with `err`, closes the answer readers, drops the in-memory state of a meeting. */
+  private release(rec: MeetingRec, err: EngineError): void {
+    const meetingId = rec.snapshot.meetingId;
     for (const lane of rec.lanes) {
       if (lane.ended) continue;
       lane.ended = true;
-      try { lane.onEnd(new EngineError('session_not_active')); } catch { /* a broken sink must not stop the close */ }
+      this.deps.log.info({ meetingId, userId: rec.userId, lane: lane.lane, reason: err.code }, 'lane detached');
+      try { lane.onEnd(err); } catch { /* a broken sink must not stop the close */ }
     }
     rec.lanes.clear();
+    for (const r of [...rec.readers]) { try { r.close(); } catch { /* already closed */ } }
+    rec.readers.clear();
   }
 }

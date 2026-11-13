@@ -30,7 +30,8 @@ export async function verifyToken(jwks: { keys: object[] }, token: string,
   const jwk = (jwks.keys as JWK[]).find((k) => k.kid === header.kid);
   if (!jwk) throw new Error('unknown key id');
   const key = await importJWK(jwk, 'EdDSA');
-  const { payload } = await jwtVerify(token, key, { algorithms: ['EdDSA'], currentDate: new Date(nowSec * 1000) });
+  const { payload } = await jwtVerify(token, key, { algorithms: ['EdDSA'], currentDate: new Date(nowSec * 1000),
+    requiredClaims: ['exp', 'sub'] });
   if (typeof payload.sub !== 'string' || typeof payload.email !== 'string'
     || (payload['role'] !== 'user' && payload['role'] !== 'admin')) throw new Error('malformed token');
   return { userId: payload.sub, email: payload.email, role: payload['role'] };

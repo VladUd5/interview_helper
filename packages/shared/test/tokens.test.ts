@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { SignJWT, importPKCS8 } from 'jose';
 import { generateKeyPair, signToken, verifyToken } from '../src/tokens.js';
 
 describe('tokens', () => {
@@ -15,5 +16,14 @@ describe('tokens', () => {
     const b = await generateKeyPair();
     const t = await signToken(a.privatePem, a.jwk.kid, user, 100, 1000);
     await expect(verifyToken({ keys: [b.jwk] }, t, 1001)).rejects.toThrow();
+  });
+  it('токен без exp или sub отвергается', async () => {
+    const { privatePem, jwk } = await generateKeyPair();
+    const key = await importPKCS8(privatePem, 'EdDSA');
+    const claims = { email: 'a@b.c', role: 'user' };
+    const noExp = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid: jwk.kid }).setSubject('u1').sign(key);
+    const noSub = await new SignJWT(claims).setProtectedHeader({ alg: 'EdDSA', kid: jwk.kid }).setExpirationTime(5000).sign(key);
+    await expect(verifyToken({ keys: [jwk] }, noExp, 1000)).rejects.toThrow();
+    await expect(verifyToken({ keys: [jwk] }, noSub, 1000)).rejects.toThrow();
   });
 });

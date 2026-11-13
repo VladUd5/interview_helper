@@ -393,7 +393,7 @@ it('язык, контекст и быстрые действия', async () => 
 **Интерфейсы — отдаёт** (окончательная форма движка; тела наполняются в этапе 3)
 ```ts
 // engine/engine.ts
-export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request';
+export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request' | 'restarting';
 export class EngineError extends Error { constructor(public code: EngineErrorCode, message?: string) }
 
 export interface UtteranceOut {
@@ -427,6 +427,9 @@ export function msg(language: string, key: MessageKey): string;
 - `toGrpcError`: `session_not_active` → код 9, текст всегда ровно `Session is not active`; `limit` → код 8;
   `access_denied` → код 7; `bad_request` → код 3. Для `limit` и `bad_request` текст — `message` ошибки, если он
   задан; по умолчанию у `limit` — `Достигнут предел встреч на сервере (limit)`, у `bad_request` — `Неверный запрос`.
+  `restarting` → код 14, `Сервер перезапускается`: клиент переподключится сам.
+- `shutdown()` встречи в ядре **не закрывает**: потоки дорожек получают `onEnd(EngineError('restarting'))`,
+  читатели ответов закрываются штатно, память освобождается. После перезапуска узла встреча поднимается из ядра (T34).
 
 **Поведение методов**
 

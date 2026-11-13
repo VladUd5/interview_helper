@@ -5,17 +5,24 @@ import { createGrpcServer } from './compat/server.js';
 import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
 import { createVerifier } from './compat/auth.js';
+import { setErrorLogger } from './compat/errors.js';
 import { MeetingEngine } from './engine/engine.js';
 import { MemoryCore } from './core/memory-core.js';
 import type { CoreApi } from '@ia/shared';
 
 const cfg = loadConfig();
 const log = pino({ level: cfg.logLevel });
+setErrorLogger(log);
 
 let core: CoreApi;
 const coreUrl = process.env.CORE_URL ?? '';
 if (coreUrl === 'memory:') {
-  const mem = new MemoryCore({ fixedCode: process.env.DEV_FIXED_CODE || undefined });
+  const devCodes = !process.env.DEV_FIXED_CODE && process.env.NODE_ENV !== 'production';
+  const mem = new MemoryCore({
+    fixedCode: process.env.DEV_FIXED_CODE || undefined,
+    // the only place where a login code is logged: local development with the in-memory core, never in production
+    ...(devCodes ? { onCode: (email: string, code: string) => log.info({ email, code }, 'dev login code') } : {}),
+  });
   for (const e of (process.env.DEV_ALLOW ?? '').split(',')) if (e.trim()) mem.allow(e);
   core = mem;
 } else {
@@ -24,7 +31,9 @@ if (coreUrl === 'memory:') {
 }
 
 const engine = new MeetingEngine({ core, config: cfg.engine, log });
-const grpcServer = createGrpcServer(buildHandlers(core, cfg, createVerifier(core), engine));
+const verifier = createVerifier(core, Date.now, log);
+await verifier.start();
+const grpcServer = createGrpcServer(buildHandlers(core, cfg, verifier, engine, log));
 const http = createHttpServer({ health: () => ({ ok: true }) });
 
 await new Promise<void>((resolve, reject) =>
@@ -37,6 +46,7 @@ let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  verifier.stop();
   await engine.shutdown();
   const force = setTimeout(() => grpcServer.forceShutdown(), 5000);
   await Promise.all([new Promise<void>((r) => grpcServer.tryShutdown(() => r())), http.close()]);

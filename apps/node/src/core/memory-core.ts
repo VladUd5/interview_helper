@@ -10,6 +10,8 @@ export interface MemoryCoreOptions {
   /** Clock in milliseconds; tests may substitute it. */
   now?: () => number;
   tokenTtlSec?: number;
+  /** Called with every generated (not fixed) login code; for local development only. */
+  onCode?: (email: string, code: string) => void;
 }
 
 interface MeetingRec { snapshot: Snapshot; open: boolean }
@@ -18,6 +20,8 @@ const text = (key: string, model: string, reasoning: TextModel['reasoning'] = 'o
   ({ key, provider: 'fake', model, reasoning, firstTokenDeadlineMs: 3000 });
 
 const CODE_RESEND_MS = 60_000;
+const CODE_TTL_MS = 10 * 60_000;
+const CODE_MAX_WRONG = 5;
 
 /** Full in-memory CoreApi, for tests and local runs. */
 export class MemoryCore implements CoreApi {
@@ -33,7 +37,7 @@ export class MemoryCore implements CoreApi {
   private allowed = new Set<string>();
   private denied = new Set<string>();
   private users = new Map<string, UserDto>();
-  private codes = new Map<string, { code: string; sentAt: number }>();
+  private codes = new Map<string, { code: string; sentAt: number; wrong: number }>();
   private languages = new Map<string, string>();
   private contexts = new Map<string, string>();
   private meetings = new Map<string, MeetingRec>();
@@ -42,9 +46,11 @@ export class MemoryCore implements CoreApi {
   private readonly now: () => number;
   private readonly fixedCode: string | undefined;
   private readonly tokenTtlSec: number;
+  private readonly onCode: ((email: string, code: string) => void) | undefined;
 
   constructor(opts: MemoryCoreOptions = {}) {
     this.fixedCode = opts.fixedCode;
+    this.onCode = opts.onCode;
     this.now = opts.now ?? Date.now;
     this.tokenTtlSec = opts.tokenTtlSec ?? 30 * 24 * 3600;
   }
@@ -54,6 +60,8 @@ export class MemoryCore implements CoreApi {
   }
 
   allow(email: string): void { this.allowed.add(MemoryCore.normalize(email)); }
+  disallow(email: string): void { this.allowed.delete(MemoryCore.normalize(email)); }
+  /** Test helper: refuses the user's meetings regardless of the allow-list. */
   deny(userId: string): void { this.denied.add(userId); }
   lastCode(email: string): string | undefined { return this.codes.get(MemoryCore.normalize(email))?.code; }
 
@@ -85,7 +93,8 @@ export class MemoryCore implements CoreApi {
     const prev = this.codes.get(e);
     if (prev && this.now() - prev.sentAt < CODE_RESEND_MS) throw new CoreError('code_already_sent');
     const code = this.fixedCode ?? String(randomInt(0, 1_000_000)).padStart(6, '0');
-    this.codes.set(e, { code, sentAt: this.now() });
+    this.codes.set(e, { code, sentAt: this.now(), wrong: 0 });
+    if (this.fixedCode === undefined) this.onCode?.(e, code);
   }
 
   async confirmLogin(email: string, code: string): Promise<{ token: string; user: UserDto }> {
@@ -93,7 +102,10 @@ export class MemoryCore implements CoreApi {
     const e = MemoryCore.normalize(email);
     if (!this.allowed.has(e)) throw new CoreError('not_allowed');
     const rec = this.codes.get(e);
-    if (!rec || rec.code !== code.trim()) throw new CoreError('invalid_code');
+    if (!rec) throw new CoreError('invalid_code');
+    if (this.now() - rec.sentAt >= CODE_TTL_MS) { this.codes.delete(e); throw new CoreError('invalid_code'); }
+    if (rec.wrong >= CODE_MAX_WRONG) throw new CoreError('invalid_code');
+    if (rec.code !== code.trim()) { rec.wrong++; throw new CoreError('invalid_code'); }
     this.codes.delete(e);
     return { token: await this.issueToken(e), user: this.userByEmail(e) };
   }
@@ -119,8 +131,10 @@ export class MemoryCore implements CoreApi {
   async openMeeting(a: { userId: string; title: string }): Promise<Snapshot> {
     this.check();
     if (this.denied.has(a.userId)) throw new CoreError('access_denied');
+    const known = [...this.users.values()].find((u) => u.id === a.userId);
+    if (known && !this.allowed.has(known.email)) throw new CoreError('access_denied');
     for (const [id, m] of this.meetings) {
-      if (m.open && m.snapshot.userId === a.userId) { m.open = false; this.closed.push([id, 'node']); }
+      if (m.open && m.snapshot.userId === a.userId) { m.open = false; this.closed.push([id, 'user']); }
     }
     const snapshot: Snapshot = {
       meetingId: newId(),

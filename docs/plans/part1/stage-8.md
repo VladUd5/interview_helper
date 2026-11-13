@@ -27,6 +27,9 @@ T37 и T38 выполняются без сервера — на локальн�
 
 - Тома: данные базы, файлы ядра (`FILES_DIR`), данные Caddy.
 - Проверки живости: `core` и `node` — `GET /healthz`; `db` — `pg_isready`. `node` ждёт `core`, `core` ждёт `db`.
+- Общие пакеты (`@ia/shared`) сейчас отдают исходники (`src/index.ts`) — это работает под vitest и tsx, но не
+  под обычным Node. Для образов: в `exports` пакета два условия — `development` → `src/index.ts`,
+  по умолчанию → `dist/index.js`; vitest и скрипты разработки запускаются с условием `development`.
 - Образы: сборка `npm ci` и `npm run build`, запуск `node dist/main.js` от непривилегированного пользователя;
   в образ узла входят `apps/node/prompts`, `config/quick-actions.yaml`, `proto/`; в образ ядра — `config/catalog.yaml`.
 - `Caddyfile`: домен из `DOMAIN`; запросы с `Content-Type: application/grpc*` — на `h2c://node:50051` с немедленной

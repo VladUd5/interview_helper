@@ -25,7 +25,7 @@ describe('MemoryCore', () => {
     const s1 = await c.openMeeting({ userId: 'u', title: '' });
     expect(s1.models.text.primary.key).toBe('fake-smart');
     const s2 = await c.openMeeting({ userId: 'u', title: '' });
-    expect(c.closed).toEqual([[s1.meetingId, 'node']]);
+    expect(c.closed).toEqual([[s1.meetingId, 'user']]);
     await expect(c.resumeMeeting(s1.meetingId)).rejects.toMatchObject({ code: 'not_resumable' });
     await c.pushEvents([ev('2', 20, s2.meetingId), ev('1', 10, s2.meetingId)]);
     await c.pushEvents([ev('1', 10, s2.meetingId)]);
@@ -38,5 +38,43 @@ describe('MemoryCore', () => {
     const c = new MemoryCore();
     c.failing = true;
     await expect(c.jwks()).rejects.toMatchObject({ code: 'unavailable' });
+  });
+  it('код живёт 10 минут', async () => {
+    let t = 0;
+    const c = new MemoryCore({ now: () => t });
+    c.allow('a@b.c');
+    await c.startLogin('a@b.c');
+    const code = c.lastCode('a@b.c')!;
+    t = 10 * 60_000 + 1;
+    await expect(c.confirmLogin('a@b.c', code)).rejects.toMatchObject({ code: 'invalid_code' });
+    await c.startLogin('a@b.c');
+    t += 9 * 60_000;
+    await expect(c.confirmLogin('a@b.c', c.lastCode('a@b.c')!)).resolves.toBeDefined();
+  });
+  it('после 5 неверных попыток верный код тоже отвергается', async () => {
+    const c = new MemoryCore();
+    c.allow('a@b.c');
+    await c.startLogin('a@b.c');
+    const code = c.lastCode('a@b.c')!;
+    for (let i = 0; i < 5; i++) await expect(c.confirmLogin('a@b.c', 'x')).rejects.toMatchObject({ code: 'invalid_code' });
+    await expect(c.confirmLogin('a@b.c', code)).rejects.toMatchObject({ code: 'invalid_code' });
+  });
+  it('4 неверные попытки не мешают верному коду, успешный вход гасит код', async () => {
+    const c = new MemoryCore();
+    c.allow('a@b.c');
+    await c.startLogin('a@b.c');
+    const code = c.lastCode('a@b.c')!;
+    for (let i = 0; i < 4; i++) await expect(c.confirmLogin('a@b.c', 'x')).rejects.toMatchObject({ code: 'invalid_code' });
+    await c.confirmLogin('a@b.c', code);
+    await expect(c.confirmLogin('a@b.c', code)).rejects.toMatchObject({ code: 'invalid_code' });
+  });
+  it('почта, убранная из списка, больше не открывает встречи', async () => {
+    const c = new MemoryCore();
+    c.allow('a@b.c');
+    const { user } = await (async () => { await c.startLogin('a@b.c'); return c.confirmLogin('a@b.c', c.lastCode('a@b.c')!); })();
+    await c.openMeeting({ userId: user.id, title: '' });
+    c.disallow(' A@b.c ');
+    await expect(c.openMeeting({ userId: user.id, title: '' })).rejects.toMatchObject({ code: 'access_denied' });
+    await expect(c.startLogin('a@b.c')).rejects.toMatchObject({ code: 'not_allowed' });
   });
 });

@@ -700,7 +700,10 @@ it('новый поток той же дорожки заменяет прежн
 - Закрытие встречи: `meeting.close()` (потоки дорожек получают `onEnd(EngineError('session_not_active'))`),
   служебное событие `meeting_close` с причиной, `core.closeMeeting(id, reason)`. Сбой ядра при закрытии
   пишется в журнал и не мешает закрытию.
-- `closeActiveMeeting(userId)` — причина `user`. `shutdown()` закрывает все встречи с причиной `node`.
+- `closeActiveMeeting(userId)` — причина `user`.
+- `shutdown()` — остановка узла, а не конец встреч: `core.closeMeeting` не вызывается, событие `meeting_close`
+  не пишется; потоки дорожек получают `onEnd(EngineError('restarting'))` (клиенту уходит код 14, и он
+  переподключается), идущие ходы завершаются `cancelled`, очередь событий досылается (проект 5.11, 10).
 - Сбой `core.openMeeting` с `access_denied` → `EngineError('access_denied')`; с `unavailable` — пробрасывается.
 
 **Проверки**
@@ -728,6 +731,13 @@ it('встреча дольше 4 часов закрывается, поток 
   await engine.attachLane({ meetingId: a.meetingId, userId: 'u1', lane: 'me', onUtterance() {}, onEnd: (e) => ends.push(e) });
   await vi.advanceTimersByTimeAsync(4 * 3600_000 + 60_000);
   expect(ends[0]).toMatchObject({ code: 'session_not_active' });
+});
+it('остановка узла не закрывает встречи в ядре, потоки получают restarting', async () => {
+  const a = await engine.openMeeting({ userId: 'u1', title: 't', autoAnswer: true }); const ends: any[] = [];
+  await engine.attachLane({ meetingId: a.meetingId, userId: 'u1', lane: 'me', onUtterance() {}, onEnd: (e) => ends.push(e) });
+  await engine.shutdown();
+  expect(ends[0]).toMatchObject({ code: 'restarting' }); expect(core.closed).toEqual([]);
+  expect(service().map((e) => e.kind)).not.toContain('meeting_close');
 });
 it('недоступное ядро не мешает закрыть встречу', async () => {
   await engine.openMeeting({ userId: 'u1', title: 't', autoAnswer: true }); core.failing = true;

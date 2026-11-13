@@ -10,8 +10,9 @@ export type MeetingEvent = Base & (
   | { type: 'service'; kind: 'meeting_open' | 'meeting_close' | 'alive' | 'auto_answer' | 'lane_reconnect'
         | 'provider_error' | 'prep_cancelled'; data: Record<string, string | number | boolean> }
 );
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 /** id and at are added by the node queue. */
-export type MeetingEventInput = Omit<MeetingEvent, 'id' | 'at'>;
+export type MeetingEventInput = DistributiveOmit<MeetingEvent, 'id' | 'at'>;
 
 const base = { id: z.string(), meetingId: z.string(), at: z.number() };
 const laneSchema = z.enum(['me', 'them']);

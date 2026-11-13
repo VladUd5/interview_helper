@@ -37,7 +37,7 @@ export function userHandlers(core: CoreApi, cfg: NodeConfig, verifier: Verifier)
       user: toUserMsg({ id: u.userId, email: u.email, role: u.role }),
       limit: { usageLimitSeconds: 0, usageSeconds: 0, audioBlocked: false },
       showReferralSourceSurvey: false,
-      showTracker: cfg.showTracker,
+      showTracker: cfg.engine.showTracker,
       aiCheckboxesEnabled: false,
       welcomeMessage: '',
       clientPortraitEnabled: false,

@@ -56,7 +56,7 @@ export function audioHandlers(engine: MeetingEngine, verifier: Verifier): Handle
               },
               onEnd: (err?: EngineError) => finish(err),
             });
-            if (finished) { h.close(); return; }
+            if (finished || call.cancelled) { finished = true; h.close(); return; }
             handle = h;
           } catch (e) {
             return finish(e);
@@ -66,6 +66,7 @@ export function audioHandlers(engine: MeetingEngine, verifier: Verifier): Handle
         if (c.isLast) finish();
       };
 
+      if (call.cancelled) finished = true; // the client left while the token was being verified
       call.on('data', (c: Chunk) => { queue = queue.then(() => onChunk(c)).catch((e) => finish(e)); });
       call.on('end', () => { queue = queue.then(() => finish()); });
       call.on('cancelled', () => { finished = true; release(); });

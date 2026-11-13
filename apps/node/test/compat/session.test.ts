@@ -1,9 +1,18 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { bundleAvailable } from '@ia/bundle-tools/loader';
 import { newId } from '@ia/shared';
 import { audioStream, call, collect, firstError, startNode } from '../harness.js';
 
 const have = bundleAvailable();
+
+/** Waits until the engine has attached `n` lanes through attachLane (the spy sees every call, so it is set once per engine). */
+const spies = new WeakMap<object, ReturnType<typeof vi.spyOn>>();
+async function attached(engine: any, n: number): Promise<void> {
+  let spy = spies.get(engine);
+  if (!spy) { spy = vi.spyOn(engine, 'attachLane'); spies.set(engine, spy); }
+  await vi.waitFor(() => expect(spy!.mock.calls.length).toBeGreaterThanOrEqual(n));
+  await Promise.all(spy.mock.results.map((r: { value: unknown }) => r.value));
+}
 
 describe.skipIf(!have)('session methods', () => {
   let node: Awaited<ReturnType<typeof startNode>>;
@@ -42,7 +51,7 @@ describe.skipIf(!have)('session methods', () => {
   });
   it('после закрытия встречи звуковая дорожка заканчивается кодом 9', async () => {
     const s = audioStream(authed, { sessionId, speaker: 'system', format: 'pcm' });
-    await new Promise((r) => setTimeout(r, 100));
+    await attached(node.deps.engine, 1);
     await call(authed, 'completeSession', {});
     const e = await firstError(s);
     expect(e.code).toBe(9);
@@ -54,5 +63,24 @@ describe.skipIf(!have)('session methods', () => {
     const id = (await call(authed, 'createSession', { title: 'x', autoDetectionEnabled: true, resumeSessionId: '' })).id;
     expect(await collect(authed.sendManualMessage({ sessionId: id, text: '', ragEnabled: false })))
       .toEqual({ text: 'Собеседник пока ничего не спросил.', error: null });
+  });
+});
+
+describe.skipIf(!have)('restart of the node', () => {
+  it('открытый поток звука заканчивается кодом 14 при остановке движка, встреча в ядре остаётся', async () => {
+    const node = await startNode();
+    try {
+      const { client } = await node.login('user@mail.ru');
+      const id = (await call(client, 'createSession', { title: 'x', autoDetectionEnabled: true, resumeSessionId: '' })).id;
+      const s = audioStream(client, { sessionId: id, speaker: 'user', format: 'pcm' });
+      await attached(node.deps.engine, 1);
+      await node.deps.engine.shutdown();
+      const e: any = await firstError(s);
+      expect(e.code).toBe(14);
+      expect(e.details).toBe('Сервер перезапускается');
+      expect(node.deps.core.closed).toEqual([]);
+    } finally {
+      await node.stop();
+    }
   });
 });

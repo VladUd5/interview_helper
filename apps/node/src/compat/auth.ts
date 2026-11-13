@@ -1,39 +1,82 @@
 import * as grpc from '@grpc/grpc-js';
+import pino, { type Logger } from 'pino';
 import { CoreError, verifyToken, type AuthUser, type CoreApi } from '@ia/shared';
 import { grpcError, toGrpcError } from './errors.js';
 
 export interface Verifier {
   verify(token: string): Promise<AuthUser>;
+  /** Loads the keys once; when the core is down, keeps retrying in the background. Resolves after the first attempt. */
+  start(retryMs?: number): Promise<void>;
+  /** Stops the background retries. */
+  stop(): void;
   /** Drops the cached keys (for tests). */
   reset(): void;
 }
 
 const REFRESH_MS = 10 * 60 * 1000;
+const FETCH_GAP_MS = 60 * 1000;
 
-/** Verifies tokens against the core's keys; keys are cached, re-read every 10 minutes and on an unknown kid. */
-export function createVerifier(core: CoreApi, now: () => number = Date.now): Verifier {
+const kidOf = (token: string): string | undefined => {
+  try {
+    const kid = (JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString()) as { kid?: unknown }).kid;
+    return typeof kid === 'string' ? kid : undefined;
+  } catch { return undefined; }
+};
+
+/**
+ * Verifies tokens against the core's keys. The keys are cached; they are re-read every 10 minutes and when a token
+ * names an unknown kid, but never more often than once a minute. A failed refresh keeps the previous keys, so a core
+ * outage does not log users out; only a node that never loaded any keys answers 14.
+ */
+export function createVerifier(core: CoreApi, now: () => number = Date.now, log: Logger = pino({ level: 'silent' })): Verifier {
   let keys: { keys: object[] } | null = null;
   let fetchedAt = 0;
-  let inflight: Promise<{ keys: object[] }> | null = null;
+  let lastAttempt = -Infinity;
+  let inflight: Promise<boolean> | null = null;
+  let retry: NodeJS.Timeout | null = null;
 
-  const load = (): Promise<{ keys: object[] }> => {
-    inflight ??= core.jwks().then(
-      (k) => { keys = k; fetchedAt = now(); inflight = null; return k; },
-      (e) => { inflight = null; throw e; },
-    );
+  /** One attempt to read the keys; true when they were loaded. Without any keys the error propagates. */
+  const load = (): Promise<boolean> => {
+    inflight ??= (async () => {
+      lastAttempt = now();
+      try {
+        keys = await core.jwks();
+        fetchedAt = now();
+        return true;
+      } catch (e) {
+        if (!keys) throw e;
+        log.warn({ err: (e as Error).message }, 'refreshing token keys failed, using the previous keys');
+        return false;
+      } finally {
+        inflight = null;
+      }
+    })();
     return inflight;
   };
+  const gapPassed = () => now() - lastAttempt >= FETCH_GAP_MS;
 
   return {
-    reset() { keys = null; fetchedAt = 0; },
+    reset() { keys = null; fetchedAt = 0; lastAttempt = -Infinity; },
+    stop() { if (retry) clearTimeout(retry); retry = null; },
+    async start(retryMs = 5000) {
+      const attempt = async (): Promise<void> => {
+        try { await load(); retry = null; } catch (e) {
+          log.warn({ err: (e as Error).message }, 'loading token keys failed, will retry');
+          retry = setTimeout(() => void attempt(), retryMs);
+          retry.unref();
+        }
+      };
+      await attempt();
+    },
     async verify(token) {
-      let current = keys && now() - fetchedAt < REFRESH_MS ? keys : await load();
-      const kid = (() => {
-        try { return (JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString()) as { kid?: string }).kid; }
-        catch { return undefined; }
-      })();
-      if (!(current.keys as { kid?: string }[]).some((k) => k.kid === kid)) current = await load();
-      return verifyToken(current, token, Math.floor(now() / 1000));
+      const kid = kidOf(token);
+      if (kid === undefined) throw new Error('malformed token');
+      if (!keys) await load();
+      else if (now() - fetchedAt >= REFRESH_MS && gapPassed()) await load();
+      const known = () => (keys!.keys as { kid?: string }[]).some((k) => k.kid === kid);
+      if (!known() && gapPassed()) await load();
+      if (!known()) throw new Error('unknown key id');
+      return verifyToken(keys!, token, Math.floor(now() / 1000));
     },
   };
 }

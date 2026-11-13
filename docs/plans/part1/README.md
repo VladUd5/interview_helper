@@ -181,7 +181,8 @@ export type MeetingEvent = Base & (
   | { type: 'service'; kind: 'meeting_open' | 'meeting_close' | 'alive' | 'auto_answer' | 'lane_reconnect'
         | 'provider_error' | 'prep_cancelled'; data: Record<string, string | number | boolean> }
 );
-export type MeetingEventInput = Omit<MeetingEvent, 'id' | 'at'>;   // id и at добавляет очередь узла
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type MeetingEventInput = DistributiveOmit<MeetingEvent, 'id' | 'at'>;   // id и at добавляет очередь узла
 export const meetingEventSchema: z.ZodType<MeetingEvent>;
 ```
 

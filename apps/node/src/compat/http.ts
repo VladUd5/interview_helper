@@ -6,6 +6,6 @@ export function createHttpServer(a: { health(): object }): FastifyInstance {
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
   app.get('/healthz', async () => a.health());
   app.get('/api/v1/audio/capabilities', async () => ({ opus: false }));
-  app.post('/api/v1/devices/save', async () => ({ ok: true }));
+  app.post('/api/v1/devices/save', async () => ({}));
   return app;
 }

@@ -63,7 +63,6 @@ export interface NodeConfig {
   grpcPort: number;
   httpPort: number;
   logLevel: string;
-  showTracker: boolean;
   quickActionsFile: string;
 }
 
@@ -81,10 +80,9 @@ function repoRoot(): string {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): NodeConfig {
   return {
     engine: loadEngineConfig(env),
-    grpcPort: Number(env.GRPC_PORT ?? 50051),
-    httpPort: Number(env.HTTP_PORT ?? 8080),
-    logLevel: env.LOG_LEVEL ?? 'info',
-    showTracker: !['0', 'false', 'no', 'off'].includes((env.SHOW_TRACKER ?? 'true').toLowerCase()),
-    quickActionsFile: path.resolve(repoRoot(), env.QUICK_ACTIONS_FILE ?? 'config/quick-actions.yaml'),
+    grpcPort: num(env, 'GRPC_PORT', 50051),
+    httpPort: num(env, 'HTTP_PORT', 8080),
+    logLevel: env.LOG_LEVEL?.trim() || 'info',
+    quickActionsFile: path.resolve(repoRoot(), env.QUICK_ACTIONS_FILE?.trim() || 'config/quick-actions.yaml'),
   };
 }

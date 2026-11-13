@@ -1,11 +1,47 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { bundleAvailable } from '@ia/bundle-tools/loader';
 import { CoreError } from '@ia/shared';
-import { toGrpcError } from '../../src/compat/errors.js';
+import { EngineError } from '../../src/engine/engine.js';
+import pino from 'pino';
+import { Writable } from 'node:stream';
+import { setErrorLogger, toGrpcError } from '../../src/compat/errors.js';
+import { createVerifier } from '../../src/compat/auth.js';
+import { MemoryCore } from '../../src/core/memory-core.js';
 import { call, startNode } from '../harness.js';
 
 const have = bundleAvailable();
 if (!have) console.warn('GHOSTGPT_MAIN_JS bundle not found: auth tests are skipped');
+
+describe('EngineError mapping', () => {
+  it('коды и тексты', () => {
+    const limit = toGrpcError(new EngineError('limit'));
+    expect(limit.code).toBe(8);
+    expect(limit.details).toContain('limit');
+    expect(toGrpcError(new EngineError('limit', 'Мало места')).details).toBe('Мало места');
+    const bad = toGrpcError(new EngineError('bad_request'));
+    expect([bad.code, bad.details]).toEqual([3, 'Неверный запрос']);
+    expect(toGrpcError(new EngineError('bad_request', 'Пустой текст')).details).toBe('Пустой текст');
+    const na = toGrpcError(new EngineError('session_not_active', 'custom'));
+    expect([na.code, na.details]).toEqual([9, 'Session is not active']);
+    expect(toGrpcError(new EngineError('access_denied')).code).toBe(7);
+    const rs = toGrpcError(new EngineError('restarting'));
+    expect([rs.code, rs.details]).toEqual([14, 'Сервер перезапускается']);
+  });
+  it('непредвиденная ошибка идёт в журнал с именем и стеком и становится кодом 13', () => {
+    const lines: Record<string, any>[] = [];
+    setErrorLogger(pino({ level: 'info' }, new Writable({ write(c, _e, cb) { lines.push(JSON.parse(String(c))); cb(); } })));
+    try {
+      expect(toGrpcError(new TypeError('boom')).code).toBe(13);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ level: 40, errName: 'TypeError' });
+      expect(lines[0]!.stack).toContain('boom');
+      toGrpcError(new EngineError('limit'));
+      expect(lines).toHaveLength(1);
+    } finally {
+      setErrorLogger(pino({ level: 'silent' }));
+    }
+  });
+});
 
 describe('error texts', () => {
   it('ни один текст ошибки не содержит двоеточия и «Пользователь не найден»', () => {
@@ -94,6 +130,28 @@ describe.skipIf(!have)('login', () => {
       expect((await call(node.connect(fresh).client, 'getUserInfo', {}).catch((e) => e)).code).toBe(14);
     } finally {
       node.deps.core.failing = false;
+    }
+  });
+});
+
+describe.skipIf(!have)('keys and outages over grpc', () => {
+  it('GetUserInfo отвечает через 11 минут простоя ядра; мусорные токены дают 16, а не 14', async () => {
+    const clock = { t: Date.now() };
+    const core = new MemoryCore();
+    const node = await startNode({ core, verifier: createVerifier(core, () => clock.t) });
+    try {
+      const { client } = await node.login('user@mail.ru');
+      clock.t += 11 * 60_000;
+      core.failing = true;
+      expect((await call(client, 'getUserInfo', {})).user.email).toBe('user@mail.ru');
+      const spy = vi.spyOn(core, 'jwks');
+      const junk = Buffer.from(JSON.stringify({ alg: 'EdDSA', kid: 'nope' })).toString('base64url') + '.e30.sig';
+      for (let i = 0; i < 20; i++) {
+        expect((await call(node.connect(junk).client, 'getUserInfo', {}).catch((e) => e)).code).toBe(16);
+      }
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(1);
+    } finally {
+      await node.stop();
     }
   });
 });

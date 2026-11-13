@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bundleAvailable } from '@ia/bundle-tools/loader';
 import { connect } from '@ia/testclient/raw';
-import { call, startNode } from '../harness.js';
+import { audioStream, call, chunk, startNode } from '../harness.js';
 
 const have = bundleAvailable();
 if (!have) console.warn('GHOSTGPT_MAIN_JS bundle not found: stub tests are skipped');
@@ -54,8 +54,23 @@ describe.skipIf(!have)('grpc stubs', () => {
     const e = await call(client, 'getSession', { sessionId: 'x' }).catch((x) => x);
     expect(e.code).toBe(12);
   });
-  it.skipIf(!process.env.SLOW)('соединение переживает 25 с простоя с keepalive клиента', async () => {
+  it.skipIf(!process.env.SLOW)('поток звука и одиночные вызовы переживают 25 с молчания', async () => {
+    const { client: c, userId } = await node.login('slow@mail.ru');
+    const sessionId = (await call(c, 'createSession', { title: 'k', autoDetectionEnabled: true, resumeSessionId: '' })).id;
+    expect(userId).toBeTruthy();
+    const s = audioStream(c, { sessionId, speaker: 'user', format: 'pcm', data: Buffer.alloc(320) });
+    let ended: unknown = 'open';
+    s.on('data', () => {});
+    s.on('error', (e: unknown) => { ended = e; });
+    s.on('end', () => { ended = null; });
     await sleep(25_000);
-    expect(await call(client, 'getTrackerStages', {})).toEqual({ stages: [] });
-  }, 40_000);
+    expect(ended).toBe('open');
+    const written = await new Promise<Error | null | undefined>((resolve) =>
+      s.write(chunk({ sessionId, data: Buffer.alloc(320) }), (e?: Error | null) => resolve(e)));
+    expect(written ?? null).toBeNull();
+    await sleep(200);
+    expect(ended).toBe('open');
+    expect(await call(c, 'getTrackerStages', {})).toEqual({ stages: [] });
+    s.cancel();
+  }, 60_000);
 });

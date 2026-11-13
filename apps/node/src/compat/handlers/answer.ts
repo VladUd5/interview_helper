@@ -12,10 +12,12 @@ export function answerHandlers(engine: MeetingEngine, verifier: Verifier): Handl
       let gone = false;
       const release = () => { gone = true; try { reader?.close(); } catch { /* ignore */ } };
       call.on('cancelled', release);
+      if (call.cancelled) gone = true; // the client left while the token was being verified
       call.on('close', () => { if (!call.writableEnded) release(); });
       (async () => {
+        if (gone) return;
         reader = await engine.ask({ meetingId: sessionId, userId: user.userId, text, images: [] });
-        if (gone) { reader.close(); return; }
+        if (gone || call.cancelled) { release(); return; }
         for await (const content of reader) {
           if (gone) break;
           call.write({ sessionId, content, isDone: false, error: '' });

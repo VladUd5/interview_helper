@@ -23,6 +23,7 @@ export async function startNode(overrides: Partial<NodeDeps> = {}) {
   const config = overrides.config ?? loadConfig({});
   const verifier = overrides.verifier ?? createVerifier(core);
   const engine = overrides.engine ?? new MeetingEngine({ core, config: config.engine, log: pino({ level: 'silent' }) });
+  await verifier.start();
   const deps: NodeDeps = { core, config, verifier, engine, handlers: buildHandlers(core, config, verifier, engine), ...overrides };
   const conns: { close(): void }[] = [];
   const grpcServer = createGrpcServer(deps.handlers);
@@ -43,7 +44,7 @@ export async function startNode(overrides: Partial<NodeDeps> = {}) {
       conns.push(c);
       return { ...c, token };
     },
-    /** Logs the email in through the login methods; the keys are cached by one authenticated call. */
+    /** Logs the email in through the login methods. */
     async login(email = 'user@mail.ru') {
       deps.core.allow(email);
       const anon = connect(`127.0.0.1:${port}`);
@@ -51,10 +52,10 @@ export async function startNode(overrides: Partial<NodeDeps> = {}) {
       await call(anon.client, 'startEmailLogin', { email, timezone: '' });
       const r = await call(anon.client, 'confirmEmailLogin', { email, code: deps.core.lastCode(email), timezone: '', referralCode: '' });
       const c = this.connect(r.token as string);
-      await call(c.client, 'getUserInfo', {});
       return { client: c.client, token: r.token as string, userId: r.user.id as string };
     },
     async stop() {
+      deps.verifier.stop();
       await deps.engine.shutdown();
       for (const c of conns) c.close();
       grpcServer.forceShutdown();
