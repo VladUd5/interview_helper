@@ -1,5 +1,6 @@
 import * as grpc from '@grpc/grpc-js';
 import { CoreError } from '@ia/shared';
+import { EngineError } from '../engine/engine.js';
 
 export function grpcError(code: grpc.status, text: string): grpc.ServiceError {
   return Object.assign(new Error(text), {
@@ -24,6 +25,18 @@ export function toGrpcError(err: unknown): grpc.ServiceError {
         return grpcError(grpc.status.UNAVAILABLE, 'Сервер временно недоступен');
       default:
         return grpcError(grpc.status.INTERNAL, 'Внутренняя ошибка');
+    }
+  }
+  if (err instanceof EngineError) {
+    switch (err.code) {
+      case 'session_not_active':
+        return grpcError(grpc.status.FAILED_PRECONDITION, 'Session is not active');
+      case 'limit':
+        return grpcError(grpc.status.RESOURCE_EXHAUSTED, err.message !== err.code ? err.message : 'Достигнут предел встреч на сервере (limit)');
+      case 'access_denied':
+        return grpcError(grpc.status.PERMISSION_DENIED, 'Доступ закрыт. Почта не в списке разрешённых');
+      case 'bad_request':
+        return grpcError(grpc.status.INVALID_ARGUMENT, err.message !== err.code ? err.message : 'Неверный запрос');
     }
   }
   const e = err as { code?: unknown; details?: unknown } | null;

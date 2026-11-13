@@ -479,11 +479,11 @@ it('SendManualMessage отдаёт текст и закрывается без �
 `audioStream`, `firstError`, `collect` — помощники в `harness.ts`.
 
 **Шаги**
-- [ ] Написать проверки
-- [ ] Убедиться, что падают: методы не объявлены
-- [ ] Реализовать
-- [ ] `npm test`, `npm run typecheck`
-- [ ] Коммит: `feat(node): meeting registry, session methods and audio intake`
+- [x] Написать проверки
+- [x] Убедиться, что падают: методы не объявлены
+- [x] Реализовать
+- [x] `npm test`, `npm run typecheck`
+- [x] Коммит: `feat(node): meeting registry, session methods and audio intake`
 
 ---
 

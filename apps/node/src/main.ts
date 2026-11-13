@@ -5,6 +5,7 @@ import { createGrpcServer } from './compat/server.js';
 import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
 import { createVerifier } from './compat/auth.js';
+import { MeetingEngine } from './engine/engine.js';
 import { MemoryCore } from './core/memory-core.js';
 import type { CoreApi } from '@ia/shared';
 
@@ -22,7 +23,8 @@ if (coreUrl === 'memory:') {
   process.exit(1);
 }
 
-const grpcServer = createGrpcServer(buildHandlers(core, cfg, createVerifier(core)));
+const engine = new MeetingEngine({ core, config: cfg.engine, log });
+const grpcServer = createGrpcServer(buildHandlers(core, cfg, createVerifier(core), engine));
 const http = createHttpServer({ health: () => ({ ok: true }) });
 
 await new Promise<void>((resolve, reject) =>
@@ -35,6 +37,7 @@ let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  await engine.shutdown();
   const force = setTimeout(() => grpcServer.forceShutdown(), 5000);
   await Promise.all([new Promise<void>((r) => grpcServer.tryShutdown(() => r())), http.close()]);
   clearTimeout(force);

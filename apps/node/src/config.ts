@@ -2,7 +2,64 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export interface EngineConfig {
+  pauseMs: number; utteranceEndMs: number; watchdogMs: number; confirmTimerMs: number;
+  announceTtlMs: number; readerGraceMs: number; earlyStart: boolean;
+  classifierEnabled: boolean; classifierTimeoutMs: number; raceOnDeadline: boolean;
+  transcriptChars: number; qaPairs: number; qaAnswerChars: number; shortMaxTokens: number;
+  audioBufferMs: number; maxChunkBytes: number; maxImageBytes: number; maxImages: number;
+  maxMeetings: number; asksPerMinute: number; maxMeetingMs: number; noStreamCloseMs: number;
+  aliveMs: number; outboxFlushMs: number; outboxBatch: number; outboxMax: number;
+  probeIntervalMs: number; showTracker: boolean;
+}
+
+const num = (env: NodeJS.ProcessEnv, name: string, def: number): number => {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return def;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : def;
+};
+const flag = (env: NodeJS.ProcessEnv, name: string, def: boolean): boolean => {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return def;
+  return !['0', 'false', 'no', 'off'].includes(raw.trim().toLowerCase());
+};
+
+export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
+  return {
+    pauseMs: num(env, 'PAUSE_MS', 200),
+    utteranceEndMs: num(env, 'UTTERANCE_END_MS', 1000),
+    watchdogMs: num(env, 'WATCHDOG_MS', 2000),
+    confirmTimerMs: num(env, 'CONFIRM_TIMER_MS', 1000),
+    announceTtlMs: num(env, 'ANNOUNCE_TTL_MS', 5000),
+    readerGraceMs: num(env, 'READER_GRACE_MS', 1000),
+    earlyStart: flag(env, 'EARLY_START', false),
+    classifierEnabled: flag(env, 'CLASSIFIER', true),
+    classifierTimeoutMs: num(env, 'CLASSIFIER_TIMEOUT_MS', 400),
+    raceOnDeadline: flag(env, 'RACE_ON_DEADLINE', false),
+    transcriptChars: num(env, 'TRANSCRIPT_CHARS', 6000),
+    qaPairs: num(env, 'QA_PAIRS', 2),
+    qaAnswerChars: num(env, 'QA_ANSWER_CHARS', 600),
+    shortMaxTokens: num(env, 'SHORT_MAX_TOKENS', 120),
+    audioBufferMs: num(env, 'AUDIO_BUFFER_MS', 5000),
+    maxChunkBytes: 1_048_576,
+    maxImageBytes: 10_485_760,
+    maxImages: 5,
+    maxMeetings: num(env, 'MAX_MEETINGS', 40),
+    asksPerMinute: num(env, 'ASKS_PER_MINUTE', 30),
+    maxMeetingMs: num(env, 'MAX_MEETING_MS', 14_400_000),
+    noStreamCloseMs: num(env, 'NO_STREAM_CLOSE_MS', 600_000),
+    aliveMs: 60_000,
+    outboxFlushMs: 1000,
+    outboxBatch: 50,
+    outboxMax: num(env, 'OUTBOX_MAX', 10_000),
+    probeIntervalMs: num(env, 'PROBE_INTERVAL_MS', 1_800_000),
+    showTracker: flag(env, 'SHOW_TRACKER', true),
+  };
+}
+
 export interface NodeConfig {
+  engine: EngineConfig;
   grpcPort: number;
   httpPort: number;
   logLevel: string;
@@ -23,6 +80,7 @@ function repoRoot(): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): NodeConfig {
   return {
+    engine: loadEngineConfig(env),
     grpcPort: Number(env.GRPC_PORT ?? 50051),
     httpPort: Number(env.HTTP_PORT ?? 8080),
     logLevel: env.LOG_LEVEL ?? 'info',
