@@ -56,12 +56,12 @@ it('токен подписывается и проверяется, истёк�
 ```
 
 **Шаги**
-- [ ] Подготовка: Node.js 24, `git init`, `.gitignore`; первый коммит существующих `docs/` и `research/` — `docs: architecture, part 1 design and plan`
-- [ ] Написать проверки
-- [ ] Убедиться, что падают: модулей ещё нет
-- [ ] Реализовать
-- [ ] `npm test`, `npm run typecheck`
-- [ ] Коммит: `chore: repository skeleton and shared types`
+- [x] Подготовка: Node.js 24, `git init`, `.gitignore`; первый коммит существующих `docs/` и `research/` — `docs: architecture, part 1 design and plan`
+- [x] Написать проверки
+- [x] Убедиться, что падают: модулей ещё нет
+- [x] Реализовать
+- [x] `npm test`, `npm run typecheck`
+- [x] Коммит: `chore: repository skeleton and shared types`
 
 ---
 
