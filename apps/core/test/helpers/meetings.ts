@@ -24,10 +24,10 @@ export const answer = (
   meetingId: string,
   a: {
     model: string; outcome: 'done' | 'cut' | 'cancelled' | 'superseded' | 'failed'; at?: number; id?: number;
-    request?: number; modelFirst?: number; marks?: AnswerMarks;
+    request?: number; modelFirst?: number; marks?: AnswerMarks; fallbackIndex?: number;
   },
 ): MeetingEvent => ({
-  id: newId(), meetingId, at: a.at ?? T0.getTime(), type: 'answer', turnId: newId(), model: a.model, fallbackIndex: 0,
+  id: newId(), meetingId, at: a.at ?? T0.getTime(), type: 'answer', turnId: newId(), model: a.model, fallbackIndex: a.fallbackIndex ?? 0,
   text: 'ответ', outcome: a.outcome, usage: null,
   marks: a.marks ?? { request: a.request, modelFirst: a.modelFirst },
 });
@@ -36,6 +36,6 @@ export const request = (meetingId: string, kind: 'auto' | 'ask' | 'text', at = T
   id: newId(), meetingId, at, type: 'request', turnId: newId(), kind, text: 'вопрос', fileKeys: [],
 });
 
-export const service = (meetingId: string, kind: 'prep_cancelled' | 'alive', at = T0.getTime(), data: Record<string, unknown> = {}): MeetingEvent => ({
+export const service = (meetingId: string, kind: 'prep_cancelled' | 'alive', at = T0.getTime(), data: Record<string, string | number | boolean> = {}): MeetingEvent => ({
   id: newId(), meetingId, at, type: 'service', kind, data,
 });

@@ -36,6 +36,15 @@ describe('latency report', () => {
     expect(rows[0]!.steps.pause).toEqual({ p50: 300, p90: 300 });
     expect(rows[0]!.steps.decision).toBeNull();
   });
+  it('добавка узла считается только по ответам основной модели', async () => {
+    const marks = { speechEnd: 0, pause: 300, confirm: 1100, modelFirst: 4000, clientFirst: 4100 };
+    await ingestEvents(db, [
+      answer(m, { model: 'fake-smart', outcome: 'done', marks: { ...marks, request: 310 } }),
+      answer(m, { model: 'fake-smart', outcome: 'done', fallbackIndex: 1, marks: { ...marks, request: 3300 } }),
+    ], t0);
+    const { rows } = await latencyReport(db, { from: plus(-60), to: plus(60) });
+    expect(rows[0]).toMatchObject({ answers: 2, overheadP95: 10 });
+  });
   it('ответы без speechEnd и неудачные в отчёт не входят', async () => {
     await ingestEvents(db, [answer(m, { model: 'x', outcome: 'done', marks: { request: 1, modelFirst: 2, clientFirst: 3 } }),
       answer(m, { model: 'x', outcome: 'failed', marks: { speechEnd: 0, clientFirst: 5 } })], t0);

@@ -41,7 +41,7 @@ const spread = (values: number[]): { p50: number; p90: number } | null =>
 /** Auto-answer timing per model (answers that finished or were cut and carry `speechEnd`) and the share of cancelled preparations (only the interviewer continuing: reasons `speech` and `replaced`). */
 export async function latencyReport(db: Db, a: { from: Date; to: Date }): Promise<{ rows: LatencyRow[]; announced: number; prepCancelled: number }> {
   const answers = await db.query(
-    `select payload->>'model' as model, payload->'marks' as marks from meeting_events
+    `select payload->>'model' as model, payload->'marks' as marks, (payload->>'fallbackIndex')::int as fallback_index from meeting_events
      where type = 'answer' and at >= $1 and at <= $2 and payload->>'outcome' in ('done', 'cut')
        and payload->'marks' ? 'speechEnd' order by at, id`, [a.from, a.to]);
   const counts = await db.query(
@@ -50,13 +50,14 @@ export async function latencyReport(db: Db, a: { from: Date; to: Date }): Promis
                            and payload->'data'->>'reason' in ('speech', 'replaced'))::int as prep_cancelled
      from meeting_events where at >= $1 and at <= $2`, [a.from, a.to]);
 
-  const byModel = new Map<string, Record<string, number>[]>();
-  for (const r of answers.rows) byModel.set(r.model, [...(byModel.get(r.model) ?? []), r.marks]);
+  const byModel = new Map<string, { marks: Record<string, number>; primary: boolean }[]>();
+  for (const r of answers.rows) byModel.set(r.model, [...(byModel.get(r.model) ?? []), { marks: r.marks, primary: r.fallback_index === 0 }]);
   const rows = [...byModel.entries()].sort(([x], [y]) => (x < y ? -1 : 1)).map(([model, list]): LatencyRow => {
-    const since = (step: Step | 'clientFirst') => list.flatMap((m) => (m[step] === undefined ? [] : [m[step]! - m.speechEnd!]));
+    const since = (step: Step | 'clientFirst') => list.flatMap(({ marks: m }) => (m[step] === undefined ? [] : [m[step]! - m.speechEnd!]));
     const totals = since('clientFirst');
-    const overheads = list.flatMap((m) => {
-      if (m.request === undefined) return [];
+    // a hedged answer's request starts late by the deadline of the models before it: that is not the node's overhead
+    const overheads = list.flatMap(({ marks: m, primary }) => {
+      if (!primary || m.request === undefined) return [];
       const t = [m.pause, m.confirm].filter((x): x is number => x !== undefined && x <= m.request!);
       return t.length === 0 ? [] : [m.request - Math.max(...t)];
     });
