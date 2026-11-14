@@ -46,14 +46,21 @@ describe('latency report', () => {
     expect((await latencyReport(db, { from: plus(1), to: plus(60) })).rows).toEqual([]);
   });
   it('доля отменённых подготовок', async () => {
-    await ingestEvents(db, [request(m, 'auto'), request(m, 'auto'), request(m, 'ask'), service(m, 'prep_cancelled')], t0);
+    await ingestEvents(db, [request(m, 'auto'), request(m, 'auto'), request(m, 'ask'), service(m, 'prep_cancelled', t0.getTime(), { reason: 'speech' })], t0);
     expect(await latencyReport(db, { from: plus(-60), to: plus(60) })).toMatchObject({ announced: 2, prepCancelled: 1 });
+  });
+  it('в отмены входят только продолжения речи: speech и replaced', async () => {
+    const at = t0.getTime();
+    await ingestEvents(db, [request(m, 'auto'),
+      ...['speech', 'replaced', 'classifier', 'ask', 'auto_off'].map((reason) => service(m, 'prep_cancelled', at, { reason })),
+      service(m, 'prep_cancelled', at)], t0);
+    expect(await latencyReport(db, { from: plus(-60), to: plus(60) })).toMatchObject({ announced: 1, prepCancelled: 2 });
   });
   it('команда печатает строку по модели и строку отмен', async () => {
     const now = Date.now();
     await ingestEvents(db, [
       answer(m, { model: 'fake-smart', outcome: 'done', at: now, marks: { speechEnd: 0, pause: 300, request: 310, modelFirst: 900, confirm: 1100, clientFirst: 1500, end: 3000 } }),
-      request(m, 'auto', now), request(m, 'auto', now), service(m, 'prep_cancelled', now)], t0);
+      request(m, 'auto', now), request(m, 'auto', now), service(m, 'prep_cancelled', now, { reason: 'speech' })], t0);
     const out: string[] = [];
     const signer = await createSigner((await generateKeyPair()).privatePem);
     const code = await runCli(['latency', 'report', '--days', '1'], { db, signer, out: (l) => out.push(l) });

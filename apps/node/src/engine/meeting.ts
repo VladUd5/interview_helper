@@ -94,7 +94,10 @@ export class Meeting {
     };
   }
 
-  setAutoAnswer(on: boolean): void { this.autoAnswer = on; }
+  setAutoAnswer(on: boolean): void {
+    this.autoAnswer = on;
+    if (!on) this.prep.cancel('auto_off'); // nothing is announced for an utterance whose preparation is still unannounced
+  }
 
   streamCount(): number { return [...this.lanes.values()].filter((l) => l.stream).length; }
 
@@ -108,7 +111,7 @@ export class Meeting {
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
-    this.prep.cancel('replaced');
+    this.prep.cancel('ask');
     const taken = this.prep.hidden && same(this.prep.hidden) ? this.prep.hidden : null;
     if (taken) { this.prep.hidden = null; return this.makeVisible(taken); }
     if (this.visible?.kind === 'auto' && this.visible.turn.canAttach(now) && same(this.visible)) return this.visible.turn.attach();

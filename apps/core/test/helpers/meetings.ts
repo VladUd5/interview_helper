@@ -36,6 +36,6 @@ export const request = (meetingId: string, kind: 'auto' | 'ask' | 'text', at = T
   id: newId(), meetingId, at, type: 'request', turnId: newId(), kind, text: 'вопрос', fileKeys: [],
 });
 
-export const service = (meetingId: string, kind: 'prep_cancelled' | 'alive', at = T0.getTime()): MeetingEvent => ({
-  id: newId(), meetingId, at, type: 'service', kind, data: {},
+export const service = (meetingId: string, kind: 'prep_cancelled' | 'alive', at = T0.getTime(), data: Record<string, unknown> = {}): MeetingEvent => ({
+  id: newId(), meetingId, at, type: 'service', kind, data,
 });

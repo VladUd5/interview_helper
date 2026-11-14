@@ -38,7 +38,7 @@ const percentile = (values: number[], p: number): number => {
 const spread = (values: number[]): { p50: number; p90: number } | null =>
   values.length === 0 ? null : { p50: percentile(values, 0.5), p90: percentile(values, 0.9) };
 
-/** Auto-answer timing per model (answers that finished or were cut and carry `speechEnd`) and the share of cancelled preparations. */
+/** Auto-answer timing per model (answers that finished or were cut and carry `speechEnd`) and the share of cancelled preparations (only the interviewer continuing: reasons `speech` and `replaced`). */
 export async function latencyReport(db: Db, a: { from: Date; to: Date }): Promise<{ rows: LatencyRow[]; announced: number; prepCancelled: number }> {
   const answers = await db.query(
     `select payload->>'model' as model, payload->'marks' as marks from meeting_events
@@ -46,7 +46,8 @@ export async function latencyReport(db: Db, a: { from: Date; to: Date }): Promis
        and payload->'marks' ? 'speechEnd' order by at, id`, [a.from, a.to]);
   const counts = await db.query(
     `select count(*) filter (where type = 'request' and payload->>'kind' = 'auto')::int as announced,
-            count(*) filter (where type = 'service' and payload->>'kind' = 'prep_cancelled')::int as prep_cancelled
+            count(*) filter (where type = 'service' and payload->>'kind' = 'prep_cancelled'
+                           and payload->'data'->>'reason' in ('speech', 'replaced'))::int as prep_cancelled
      from meeting_events where at >= $1 and at <= $2`, [a.from, a.to]);
 
   const byModel = new Map<string, Record<string, number>[]>();

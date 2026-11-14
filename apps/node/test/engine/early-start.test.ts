@@ -103,6 +103,16 @@ describe('ранний старт', () => {
     expect(joined(await r1)).toBe('долгий ответ из многих слов подряд');
   });
 
+  it('автоответ выключен во время подготовки вопроса — подготовка оборвана, причина auto_off, объявления нет', async () => {
+    piece('them', 'Что такое индекс?'); pause('them'); await vi.advanceTimersByTimeAsync(300);
+    meeting.setAutoAnswer(false);
+    expect(fake.calls[0]!.aborted).toBe(true);
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toEqual([expect.objectContaining({ data: { reason: 'auto_off' } })]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(out.at(-1)).toMatchObject({ autoTriggered: false });
+    expect(events('request')).toHaveLength(0); expect(events('answer')).toHaveLength(0);
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toHaveLength(1);
+  });
   it('повторная пауза с тем же текстом ничего не меняет', async () => {
     piece('them', 'Что такое индекс?'); pause('them'); await vi.advanceTimersByTimeAsync(600); pause('them');
     expect(fake.calls).toHaveLength(1); expect(fake.calls[0]!.aborted).toBe(false); expect(service()).toHaveLength(0);

@@ -172,12 +172,24 @@ describe('проверка сомнительных реплик во встре
     await vi.advanceTimersByTimeAsync(0); // the aborted check clears its own timer one microtask later
     expect(vi.getTimerCount()).toBe(0);
   });
-  it('запрос клиента обрывает проверку, подготовка — replaced', async () => {
+  it('запрос клиента обрывает проверку, подготовка — ask', async () => {
     fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
     void read(meeting.ask('другой вопрос', []));
     expect(fake.calls.find((c) => c.model === 'fast-model')!.aborted).toBe(true);
-    expect(service().find((e) => e.kind === 'prep_cancelled')).toMatchObject({ data: { reason: 'replaced' } });
+    expect(service().find((e) => e.kind === 'prep_cancelled')).toMatchObject({ data: { reason: 'ask' } });
+  });
+  it('автоответ выключен во время подготовки — подготовка и проверка оборваны сразу, причина auto_off', async () => {
+    fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
+    meeting.setAutoAnswer(false);
+    expect(fake.calls.find((c) => c.model === 'fast-model')!.aborted).toBe(true);
+    expect(fake.calls.find((c) => c.model === 'smart-model')!.aborted).toBe(true);
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toEqual([expect.objectContaining({ data: { reason: 'auto_off' } })]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(out.at(-1)).toMatchObject({ text: UNSURE, autoTriggered: false });
+    expect(events('request')).toHaveLength(0); expect(events('answer')).toHaveLength(0);
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toHaveLength(1);
   });
   it('проверка выключена — быстрая модель не вызывается', async () => {
     meeting.close(); meeting = make({ classifierEnabled: false }); piece('them', UNSURE); pause('them');
