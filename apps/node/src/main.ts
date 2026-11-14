@@ -9,6 +9,7 @@ import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
 import { loadPrompts } from './engine/prompt.js';
 import { MeetingEngine } from './engine/engine.js';
+import { Outbox } from './engine/outbox.js';
 import { createProviders } from './providers/registry.js';
 import { MemoryCore } from './core/memory-core.js';
 import { HttpCore } from './core/http-core.js';
@@ -42,11 +43,11 @@ if (coreUrl === 'memory:') {
 }
 
 const providers = createProviders(process.env);
-// stand-in until the event queue (T22) exists
+const outbox = new Outbox({ core, config: cfg.engine, log });
 const engine = new MeetingEngine({
   core, config: cfg.engine, log,
   speech: providers.speech, text: providers.text,
-  sink: { push: () => {} },
+  sink: outbox,
   prompts: loadPrompts(process.env.PROMPTS_DIR ?? fileURLToPath(new URL('../prompts', import.meta.url))),
 });
 const verifier = createVerifier(core, Date.now, log);
@@ -66,6 +67,7 @@ async function stop(): Promise<void> {
   stopping = true;
   verifier.stop();
   await engine.shutdown();
+  await outbox.stop();
   const force = setTimeout(() => grpcServer.forceShutdown(), 5000);
   await Promise.all([new Promise<void>((r) => grpcServer.tryShutdown(() => r())), http.close()]);
   clearTimeout(force);
