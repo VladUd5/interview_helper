@@ -7,28 +7,40 @@ const FIRST_RUN_MS = 60_000;
 const PROBE_DEADLINE_MS = 30_000;
 const MAX_PARALLEL = 3;
 
-/** One tiny request: resolves with the time to the first fragment; the request is aborted right after it. */
-async function probeOne(text: TextProviders, m: CatalogModelDto): Promise<number> {
+/**
+ * One tiny request: resolves with the time to the first fragment; the request is aborted right after it.
+ * Aborted by the deadline or by `stop`; the wait itself is raced against the abort, so a provider that
+ * ignores the signal cannot hold the probe (and its worker slot) past the deadline.
+ */
+async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSignal): Promise<number> {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), PROBE_DEADLINE_MS);
+  const timer = setTimeout(() => ac.abort(new Error('timeout')), PROBE_DEADLINE_MS);
+  const onStop = (): void => ac.abort(new Error('stopped'));
+  if (stop.aborted) onStop(); else stop.addEventListener('abort', onStop, { once: true });
+  const aborted = new Promise<never>((_, reject) => {
+    const fail = (): void => reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error('aborted'));
+    if (ac.signal.aborted) fail(); else ac.signal.addEventListener('abort', fail, { once: true });
+  });
+  aborted.catch(() => undefined);
   const started = Date.now();
+  let it: AsyncIterator<unknown> | undefined;
   try {
     const stream = text(m.provider).stream({
       model: m.model, reasoning: m.reasoning, system: 'Reply with one word.',
       messages: [{ role: 'user', parts: [{ type: 'text', text: 'ping' }] }], maxTokens: 5, signal: ac.signal,
     });
-    for await (const ev of stream) {
-      if (ev.type === 'delta') {
-        const ms = Date.now() - started;
-        ac.abort(); // before the stream is closed, so the provider sees the abort
-        return ms;
-      }
-      if (ac.signal.aborted) break;
+    const iter = stream[Symbol.asyncIterator]();
+    it = iter;
+    for (;;) {
+      const r = await Promise.race([iter.next(), aborted]);
+      if (r.done) throw new Error('no output');
+      if (r.value.type === 'delta') return Date.now() - started;
     }
-    throw new Error(ac.signal.aborted ? 'timeout' : 'no output');
   } finally {
     clearTimeout(timer);
-    ac.abort();
+    stop.removeEventListener('abort', onStop);
+    ac.abort(); // the provider sees the abort before the stream is closed
+    void Promise.resolve(it?.return?.()).catch(() => undefined); // not awaited: a stuck stream must not block
   }
 }
 
@@ -37,6 +49,7 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
   { runOnce(): Promise<void>; stop(): void } {
   const { core, text, log } = a;
   let stopped = false;
+  const stopAc = new AbortController();
   let first: NodeJS.Timeout | null = null;
   let every: NodeJS.Timeout | null = null;
 
@@ -54,10 +67,12 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
       const worker = async (): Promise<void> => {
         for (let group = queue.shift(); group && !stopped; group = queue.shift()) {
           try {
-            const firstTokenMs = await probeOne(text, group[0]!);
+            // the group's first entry supplies `reasoning`: keys sharing a provider+model pair may differ in it
+            const firstTokenMs = await probeOne(text, group[0]!, stopAc.signal);
             const at = Date.now();
             for (const m of group) samples.push({ model: m.key, firstTokenMs, at });
           } catch (e) {
+            if (stopped) return; // interrupted by stop: no sample, no warning
             for (const m of group) log.warn({ model: m.key, err: e instanceof Error ? e.name : 'error' }, 'latency probe skipped');
           }
         }
@@ -80,6 +95,7 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
     runOnce,
     stop(): void {
       stopped = true;
+      stopAc.abort();
       if (first) clearTimeout(first);
       if (every) clearInterval(every);
     },

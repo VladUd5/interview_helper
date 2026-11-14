@@ -1,5 +1,5 @@
 import pino from 'pino';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryCore } from '../src/core/memory-core.js';
 import { buildNode } from '../src/node.js';
 
@@ -24,5 +24,14 @@ describe('buildNode', () => {
     await new Promise((r) => setTimeout(r, 50)); // let closed sockets be released
     const after = resources();
     for (const [kind, n] of Object.entries(after)) expect(n, kind).toBeLessThanOrEqual(before[kind] ?? 0);
+  });
+  it('после stop() таймера проб не остаётся', async () => {
+    vi.useFakeTimers();
+    try {
+      const node = buildNode({ core: new MemoryCore(), env: { GRPC_PORT: '0', HTTP_PORT: '0' }, log: pino({ level: 'silent' }) });
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      await node.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 });

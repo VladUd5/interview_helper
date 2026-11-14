@@ -56,4 +56,28 @@ describe('startProbes', () => {
     await vi.advanceTimersByTimeAsync(2_000); expect(spy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1_800_000); expect(spy).toHaveBeenCalledTimes(2); p.stop();
   });
+  it('stop() обрывает идущие пробы: запрос прерван, замера и предупреждения нет, таймеров нет', async () => {
+    fake.behaviors['*'] = { hang: true };
+    const warn = vi.fn(); const quiet = { warn } as unknown as typeof log;
+    probes.stop();
+    const spy = vi.spyOn(core, 'pushLatency');
+    const p2 = startProbes({ core, text, config: { probeIntervalMs: 1_800_000 }, log: quiet });
+    const run = p2.runOnce(); await vi.advanceTimersByTimeAsync(1000);
+    expect(fake.calls.length).toBe(3); expect(fake.calls.every((c) => !c.aborted)).toBe(true);
+    p2.stop(); await run;
+    expect(fake.calls.every((c) => c.aborted)).toBe(true);
+    expect(fake.calls.length).toBe(3); expect(spy).not.toHaveBeenCalled(); expect(warn).not.toHaveBeenCalled();
+    expect(core.latency.length).toBe(0); expect(vi.getTimerCount()).toBe(0);
+  });
+  it('провайдер, игнорирующий сигнал, не держит слот: через 30 с модель пропущена, runOnce завершается', async () => {
+    const stuck = { stream: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }) }) };
+    const mixed = { stream: (req: Parameters<FakeText['stream']>[0]) => (req.model === 'backup-model' ? stuck.stream() : fake.stream(req)) };
+    probes.stop();
+    const p2 = startProbes({ core, text: () => mixed, config: { probeIntervalMs: 1_800_000 }, log });
+    let done = false; const run = p2.runOnce().then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(31_000); await run;
+    expect(done).toBe(true);
+    expect(core.latency.some((s) => s.model === 'fake-backup')).toBe(false); expect(core.latency.length).toBeGreaterThan(0);
+    p2.stop();
+  });
 });
