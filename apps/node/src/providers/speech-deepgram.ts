@@ -10,6 +10,9 @@ const BUFFER_SEC = 5;
 const KEEPALIVE_MS = 5000;
 const KEEPALIVE_CHECK_MS = 1000;
 const CLOSE_GRACE_MS = 2000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Audio was sent and nothing came back for this long: Deepgram answers steadily while audio flows, so the socket is dead. */
+const RECEIVE_WATCHDOG_MS = 10_000;
 
 interface DeepgramMessage {
   type?: string; is_final?: boolean; speech_final?: boolean; last_word_end?: number;
@@ -18,7 +21,7 @@ interface DeepgramMessage {
 
 /** Streaming speech recognition over the Deepgram live WebSocket. Never logs transcript text or the key. */
 export class DeepgramSpeech implements SpeechProvider {
-  constructor(private readonly a: { apiKey: string; url?: string; config: Pick<EngineConfig, 'pauseMs' | 'utteranceEndMs'>; log: Logger }) {}
+  constructor(private readonly a: { apiKey: string; url?: string; config: Pick<EngineConfig, 'pauseMs' | 'utteranceEndMs'>; log: Logger; handshakeTimeoutMs?: number }) {}
 
   open(o: SpeechOpen): SpeechStream {
     return new DeepgramStream(this.a, o);
@@ -33,6 +36,7 @@ class DeepgramStream implements SpeechStream {
   private closing = false;
   private done = false;
   private lastSent = Date.now();
+  private awaitingSince: number | null = null;
   private readonly timer: NodeJS.Timeout;
 
   constructor(private readonly a: ConstructorParameters<typeof DeepgramSpeech>[0], private readonly o: SpeechOpen) {
@@ -42,9 +46,9 @@ class DeepgramStream implements SpeechStream {
       smart_format: 'true', punctuate: 'true', vad_events: 'true',
     });
     for (const t of o.terms) q.append('keyterm', t);
-    this.ws = new WebSocket(`${a.url ?? DEFAULT_URL}?${q.toString()}`, { headers: { Authorization: `Token ${a.apiKey}` } });
+    this.ws = new WebSocket(`${a.url ?? DEFAULT_URL}?${q.toString()}`, { headers: { Authorization: `Token ${a.apiKey}` }, handshakeTimeout: a.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS });
     this.ws.on('open', () => this.onOpen());
-    this.ws.on('message', (d, isBinary) => { if (!isBinary) this.onMessage(d.toString()); });
+    this.ws.on('message', (d, isBinary) => { this.awaitingSince = null; if (!isBinary) this.onMessage(d.toString()); });
     this.ws.on('error', (e) => this.finish(this.closing ? undefined : new Error(`Deepgram connection failed ${(e as NodeJS.ErrnoException).code ?? e.message}`)));
     this.ws.on('close', (code) => this.finish(this.closing ? undefined : new Error(`Deepgram connection closed with code ${code}`)));
     this.timer = setInterval(() => this.keepAlive(), KEEPALIVE_CHECK_MS);
@@ -97,11 +101,17 @@ class DeepgramStream implements SpeechStream {
   private sendAudio(pcm: Buffer): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.lastSent = Date.now();
+    this.awaitingSince ??= this.lastSent;
     this.ws.send(pcm);
   }
 
   private keepAlive(): void {
     if (!this.opened || this.closing || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.awaitingSince !== null && Date.now() - this.awaitingSince >= RECEIVE_WATCHDOG_MS) {
+      this.finish(new Error('Deepgram stopped answering'));
+      this.ws.terminate();
+      return;
+    }
     if (Date.now() - this.lastSent < KEEPALIVE_MS) return;
     this.lastSent = Date.now();
     this.ws.send('{"type":"KeepAlive"}');

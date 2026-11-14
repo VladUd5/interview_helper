@@ -173,6 +173,45 @@ describe('DeepgramSpeech', () => {
     expect(last.error?.message).not.toContain('test-key');
   });
 
+  it('сервер не принял соединение за время рукопожатия — closed с ошибкой', async () => {
+    await setup();
+    server.delayAccept(1_000);
+    const p = new DeepgramSpeech({ apiKey: 'test-key', url: server.url, config: { pauseMs: 200, utteranceEndMs: 1000 }, log: pino({ level: 'silent' }), handshakeTimeoutMs: 30 });
+    streams.push(p.open({ lane: 'me', model: 'nova-3', language: 'multi', terms: [], onSignal: (x) => signals.push(x) }));
+    await settle(); await settle();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toMatchObject({ kind: 'closed', error: expect.any(Error) });
+    expect((signals[0] as { error: Error }).error.message).not.toContain('test-key');
+  });
+
+  it('звук уходит, ответа нет 10 секунд — closed с ошибкой', async () => {
+    await setup();
+    vi.useFakeTimers({ toFake: ['setInterval', 'setTimeout', 'Date'] });
+    const s = open({}); const c = await server.nextConnection(); await settle();
+    s.write(Buffer.alloc(3200, 1)); await c.nextBinary();
+    await vi.advanceTimersByTimeAsync(9_000); expect(signals).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toMatchObject({ kind: 'closed', error: expect.any(Error) });
+  });
+
+  it('ответы приходят — watchdog молчит; после close он не срабатывает', async () => {
+    await setup();
+    vi.useFakeTimers({ toFake: ['setInterval', 'setTimeout', 'Date'] });
+    const s = open({}); const c = await server.nextConnection(); await settle();
+    for (let i = 0; i < 4; i++) {
+      s.write(Buffer.alloc(3200, 1)); await c.nextBinary();
+      await vi.advanceTimersByTimeAsync(4_000);
+      c.send(results({ is_final: false, transcript: '' })); await settle();
+    }
+    expect(signals).toEqual([]);
+    s.write(Buffer.alloc(3200, 1)); await c.nextBinary();
+    s.close(); await settle();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(signals).toEqual([{ kind: 'closed' }]);
+    expect(c.ws.readyState).toBe(3);
+  });
+
   it('close во время подключения — один closed без ошибки', async () => {
     await setup();
     server.delayAccept(200);
