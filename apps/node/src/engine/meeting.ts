@@ -94,10 +94,10 @@ export class Meeting {
     return this.start('ask', question, now);
   }
 
-  close(): void {
+  close(err?: EngineError): void {
     if (this.closed) return;
     this.closed = true;
-    for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s); } }
+    for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
   }
 

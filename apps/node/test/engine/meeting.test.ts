@@ -3,7 +3,7 @@ import pino from 'pino';
 import type { CoreApi, MeetingEvent, MeetingEventInput, Snapshot, TextModel } from '@ia/shared';
 import { loadEngineConfig } from '../../src/config.js';
 import { EMPTY_PROMPTS, type EngineDeps } from '../../src/engine/deps.js';
-import type { AnswerReader, LaneHandle, UtteranceOut } from '../../src/engine/engine.js';
+import { EngineError, type AnswerReader, type LaneHandle, type UtteranceOut } from '../../src/engine/engine.js';
 import { Meeting } from '../../src/engine/meeting.js';
 import { FakeSpeech } from '../../src/providers/speech-fake.js';
 import { FakeText } from '../../src/providers/text-fake.js';
@@ -58,6 +58,26 @@ beforeEach(() => {
   meeting = build(); attach(meeting);
 });
 afterEach(() => { meeting.close(); vi.useRealTimers(); });
+
+describe('close с ошибкой', () => {
+  it('поток дорожки получает переданную ошибку, без аргумента — без ошибки', () => {
+    const ends: unknown[] = [];
+    meeting.close(); meeting = build();
+    meeting.attachLane('me', () => {}, (e) => ends.push(e));
+    meeting.close(new EngineError('restarting'));
+    expect(ends).toHaveLength(1); expect(ends[0]).toMatchObject({ code: 'restarting' });
+    meeting = build(); ends.length = 0;
+    meeting.attachLane('me', () => {}, (e) => ends.push(e));
+    meeting.close();
+    expect(ends).toEqual([undefined]);
+  });
+  it('идущий ход завершается cancelled', async () => {
+    say('them', 'Как работает сборщик мусора?');
+    meeting.close(new EngineError('session_not_active'));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(events('answer').at(-1)).toMatchObject({ outcome: 'cancelled' });
+  });
+});
 
 describe('автоответ и запросы', () => {
   it('вопрос собеседника объявляет ход; пустой запрос получает ответ', async () => {
