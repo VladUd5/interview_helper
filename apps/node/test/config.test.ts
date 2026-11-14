@@ -20,7 +20,7 @@ describe('config', () => {
     expect(c.engine.pauseMs).toBe(200);
     expect(c.engine.showTracker).toBe(true);
     expect(c.engine.classifierEnabled).toBe(true);
-    expect(c.engine.earlyStart).toBe(false);
+    expect(c.engine.earlyStart).toBe(true);
   });
   it('заданные значения применяются', () => {
     const c = loadConfig({ GRPC_PORT: '6000', SHOW_TRACKER: '0', PAUSE_MS: '50', EARLY_START: 'true' });

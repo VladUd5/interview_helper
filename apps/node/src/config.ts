@@ -33,7 +33,7 @@ export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
     confirmTimerMs: num(env, 'CONFIRM_TIMER_MS', 1000),
     announceTtlMs: num(env, 'ANNOUNCE_TTL_MS', 5000),
     readerGraceMs: num(env, 'READER_GRACE_MS', 1000),
-    earlyStart: flag(env, 'EARLY_START', false),
+    earlyStart: flag(env, 'EARLY_START', true),
     classifierEnabled: flag(env, 'CLASSIFIER', true),
     classifierTimeoutMs: num(env, 'CLASSIFIER_TIMEOUT_MS', 400),
     raceOnDeadline: flag(env, 'RACE_ON_DEADLINE', false),
