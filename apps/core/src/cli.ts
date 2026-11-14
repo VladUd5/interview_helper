@@ -14,6 +14,7 @@ import { setDualAnswer, setLanguage, setModel } from './settings.js';
 import { getContext, setContextTerms, setContextText } from './contexts.js';
 import { listActive } from './meetings.js';
 import { meetingFeed } from './events.js';
+import { latencyReport, type LatencyRow } from './latency.js';
 
 export type Signer = Awaited<ReturnType<typeof createSigner>>;
 /** `err` receives the failure line (defaults to `out`); the entry point points it at stderr. */
@@ -148,7 +149,27 @@ function buildProgram(a: CliDeps): Command {
       out(`${iso(e.at)} ${oneLineText(what)}`);
     }
   });
+
+  const latency = group(program, 'latency');
+  configure(latency.command('report')).option('--days <n>', 'период в днях', '7').action(async (o: { days: string }) => {
+    const days = Number(o.days);
+    if (!Number.isFinite(days) || days <= 0) throw invalid('Число дней должно быть положительным');
+    const to = now();
+    const r = await latencyReport(db, { from: new Date(to.getTime() - days * 86_400_000), to });
+    out(['модель', 'ответов', 'итог', 'пауза', 'решение', 'запрос', 'первый токен', 'подтверждение', 'клиенту', 'добавка узла'].join('\t'));
+    for (const row of r.rows) out(reportLine(row));
+    out(`отменённых подготовок: ${r.prepCancelled} из ${r.announced + r.prepCancelled}`);
+  });
   return program;
+}
+
+const fmt = (s: { p50: number; p90: number } | null): string => (s ? `${s.p50}/${s.p90}` : '-');
+/** Medians and 90th percentiles in milliseconds, "p50/p90". */
+function reportLine(r: LatencyRow): string {
+  const total = r.totalP50 === null ? '-' : `${r.totalP50}/${r.totalP90}`;
+  const { pause, decision, request, modelFirst, confirm, clientFirst } = r.steps;
+  return [r.model, r.answers, total, fmt(pause), fmt(decision), fmt(request), fmt(modelFirst), fmt(confirm), fmt(clientFirst),
+    r.overheadP95 === null ? '-' : r.overheadP95].join('\t');
 }
 
 /** Runs one admin command; returns the exit code and prints output through `a.out` and the failure line through `a.err` (default `a.out`). */

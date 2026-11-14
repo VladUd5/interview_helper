@@ -18,7 +18,7 @@ describe('buildNode', () => {
     const { httpPort, grpcPort } = await node.start();
     expect(grpcPort).toBeGreaterThan(0);
     const res = await fetch(`http://127.0.0.1:${httpPort}/healthz`);
-    expect(await res.json()).toEqual({ ok: true });
+    expect(await res.json()).toEqual({ ok: true, meetings: 0, core: 'ok', outbox: 0 });
     expect(node.providers.speech).toBeDefined();
     await node.stop(); await node.stop();
     await new Promise((r) => setTimeout(r, 50)); // let closed sockets be released

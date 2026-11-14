@@ -22,10 +22,11 @@ export async function startSystem(o: { script?: FakeUtterance[]; email?: string;
     core: httpCore, log: pino({ level: 'silent' }),
     env: { GRPC_PORT: '0', HTTP_PORT: '0', FAKE_SPEECH_SCRIPT: scriptFile },
   });
-  const { addr } = await node.start();
+  const { addr, httpPort } = await node.start();
   let stopped = false;
   return {
     addr,
+    httpUrl: `http://127.0.0.1:${httpPort}`,
     /** Sends what the node's event queue still holds to the core. */
     flush: (): Promise<void> => node.outbox.stop(),
     feed: (id: string): Promise<MeetingEvent[]> => meetingFeed(core.db, id),

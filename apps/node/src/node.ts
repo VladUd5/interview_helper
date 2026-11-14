@@ -10,6 +10,7 @@ import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
 import { loadPrompts } from './engine/prompt.js';
 import { MeetingEngine } from './engine/engine.js';
+import { trackCore } from './core/tracked.js';
 import { Outbox } from './engine/outbox.js';
 import { FakeSpeech } from './providers/speech-fake.js';
 import { createProviders } from './providers/registry.js';
@@ -18,7 +19,9 @@ const SERVER_STOP_CAP_MS = 5000;
 
 /** The whole node on top of a core client: providers, event queue, engine, auth and the two servers. */
 export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logger }) {
-  const { core, env, log } = a;
+  const { env, log } = a;
+  const tracked = trackCore(a.core);
+  const core = tracked.core;
   const cfg = loadConfig(env);
   setErrorLogger(log);
   const providers = createProviders(env, { config: cfg.engine, log });
@@ -30,7 +33,9 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   });
   const verifier = createVerifier(core, Date.now, log);
   const grpcServer = createGrpcServer(buildHandlers(core, cfg, verifier, engine, log));
-  const http = createHttpServer({ health: () => ({ ok: true }) });
+  const http = createHttpServer({
+    health: () => ({ ok: true, meetings: engine.activeMeetings().length, core: tracked.state(), outbox: outbox.size() }),
+  });
   let stopping: Promise<void> | null = null;
 
   return {

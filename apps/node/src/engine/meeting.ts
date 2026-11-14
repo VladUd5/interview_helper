@@ -292,6 +292,10 @@ export class Meeting {
       type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text,
       outcome, marks: { ...run.turn.marks }, usage: run.usage,
     });
+    // an announced answer that no client took: counted by the latency report
+    if (run.kind === 'auto' && (outcome === 'cancelled' || outcome === 'superseded') && !run.turn.pickedUp) {
+      this.emit({ type: 'service', kind: 'prep_cancelled', data: { turnId: run.turn.id } });
+    }
   }
 
   private emit(e: WithoutMeeting<MeetingEventInput>): void {

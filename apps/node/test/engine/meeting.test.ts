@@ -221,6 +221,7 @@ describe('готовый ход, который никто не забрал', (
     say('them', askQ); await vi.advanceTimersByTimeAsync(6000);
     expect(events('answer')).toHaveLength(1);
     expect(events('answer')[0]).toMatchObject({ outcome: 'cancelled', model: 'fake-smart', fallbackIndex: 0, text: 'Ответ smart-model' });
+    expect(events('service').filter((e) => e.kind === 'prep_cancelled')).toHaveLength(1);
     read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
     expect(JSON.stringify(fake.calls[1]!.req.messages)).not.toContain('Ответ smart-model');
   });
@@ -230,6 +231,8 @@ describe('готовый ход, который никто не забрал', (
     await vi.advanceTimersByTimeAsync(6000);
     expect(fake.calls).toHaveLength(1); expect(events('answer')).toHaveLength(1);
     const a = events('answer')[0]!;
+    expect(events('service').filter((e) => e.kind === 'prep_cancelled')).toHaveLength(0);
+    expect(a.marks.clientFirst! <= a.marks.end!).toBe(true);
     expect(a.outcome).toBe('done'); expect(a.marks.clientFirst).toBeDefined(); expect(a.marks.modelFirst! <= a.marks.clientFirst!).toBe(true);
     read(meeting.ask('Дальше', [])); await vi.advanceTimersByTimeAsync(3000);
     expect(JSON.stringify(fake.calls[1]!.req.messages)).toContain('Ответ smart-model');

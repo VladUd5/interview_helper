@@ -56,10 +56,18 @@ export class Turn {
     if (this.firstAttachAt === null) this.firstAttachAt = Date.now();
     if (this.state === 'announced') this.state = 'streaming';
     this.deliver(reader, this.text);
-    if (this.state === 'finished') reader.end();
+    if (this.state === 'finished') {
+      // a finished answer reaches the reader in one piece: delivery ends no earlier than it began
+      const first = this.marks.clientFirst;
+      if (first !== undefined && this.marks.end !== undefined && this.marks.end < first) this.marks.end = first;
+      reader.end();
+    }
     else this.reader = reader;
     return reader;
   }
+
+  /** A reader has taken this turn at least once. */
+  get pickedUp(): boolean { return this.firstAttachAt !== null; }
 
   canAttach(now: number): boolean {
     if (this.state === 'preparing') return false;
