@@ -1,0 +1,59 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
+import { MemoryCore } from '../../src/core/memory-core.js';
+import { startProbes } from '../../src/engine/probes.js';
+import { FakeText } from '../../src/providers/text-fake.js';
+
+describe('startProbes', () => {
+  let core: MemoryCore; let fake: FakeText;
+  let probes: ReturnType<typeof startProbes>;
+  const text = (): FakeText => fake;
+  const log = pino({ level: 'silent' });
+  beforeEach(() => {
+    vi.useFakeTimers(); core = new MemoryCore(); fake = new FakeText();
+    probes = startProbes({ core, text, config: { probeIntervalMs: 1_800_000 }, log });
+  });
+  afterEach(() => { probes.stop(); vi.useRealTimers(); });
+
+  it('проба меряет время первых слов каждой включённой модели', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 900 }; fake.behaviors['fast-model'] = { firstTokenMs: 400 };
+    const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(2000); await p;
+    expect(core.latency.map((s) => [s.model, s.firstTokenMs]).sort()).toEqual(expect.arrayContaining([['fake-fast', 400], ['fake-smart', 900]]));
+    expect(core.latency.some((s) => s.model === 'fake-speech')).toBe(false);
+  });
+  it('запрос пробы короткий и обрывается после первого фрагмента', async () => {
+    const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(2000); await p;
+    expect(fake.calls[0]!.req).toMatchObject({ maxTokens: 5, system: 'Reply with one word.' });
+    expect(fake.calls.every((c) => c.aborted)).toBe(true);
+  });
+  it('молчащая модель пропущена через 30 с, остальные записаны', async () => {
+    fake.behaviors['backup-model'] = { hang: true }; const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(31_000); await p;
+    expect(core.latency.some((s) => s.model === 'fake-backup')).toBe(false); expect(core.latency.length).toBeGreaterThan(0);
+  });
+  it('одновременно не больше трёх проб', async () => {
+    fake.behaviors['*'] = { hang: true };
+    const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(1000);
+    expect(fake.calls.length).toBe(3);
+    await vi.advanceTimersByTimeAsync(100_000); await p;
+  });
+  it('одна проба на пару провайдер + модель, замер идёт на каждый ключ каталога', async () => {
+    const base = await core.catalog();
+    const fast = base.find((m) => m.key === 'fake-fast')!;
+    vi.spyOn(core, 'catalog').mockResolvedValue([fast, { ...fast, key: 'fake-fast-vision', kind: 'vision' }]);
+    const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(2000); await p;
+    expect(fake.calls.length).toBe(1);
+    expect(core.latency.map((s) => s.model).sort()).toEqual(['fake-fast', 'fake-fast-vision']);
+  });
+  it('reasoning пробы берётся из записи каталога', async () => {
+    const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(2000); await p;
+    expect(fake.calls.find((c) => c.model === 'smart-model')!.req.reasoning).toBe('medium');
+  });
+  it('недоступное ядро не роняет пробы', async () => { core.failing = true; await expect(probes.runOnce()).resolves.toBeUndefined(); });
+  it('расписание: через 60 с и далее каждые 30 минут', async () => {
+    probes.stop();
+    const spy = vi.spyOn(core, 'catalog'); const p = startProbes({ core, text, config: { probeIntervalMs: 1_800_000 }, log });
+    await vi.advanceTimersByTimeAsync(59_000); expect(spy).toHaveBeenCalledTimes(0);
+    await vi.advanceTimersByTimeAsync(2_000); expect(spy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_800_000); expect(spy).toHaveBeenCalledTimes(2); p.stop();
+  });
+});

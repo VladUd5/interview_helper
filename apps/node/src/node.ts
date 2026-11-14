@@ -11,6 +11,7 @@ import { setErrorLogger } from './compat/errors.js';
 import { loadPrompts } from './engine/prompt.js';
 import { MeetingEngine } from './engine/engine.js';
 import { trackCore } from './core/tracked.js';
+import { startProbes } from './engine/probes.js';
 import { Outbox } from './engine/outbox.js';
 import { FakeSpeech } from './providers/speech-fake.js';
 import { createProviders } from './providers/registry.js';
@@ -31,6 +32,7 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
     core, config: cfg.engine, log, speech: providers.speech, text: providers.text, sink: outbox,
     prompts: loadPrompts(env.PROMPTS_DIR?.trim() || path.resolve(repoRoot(), 'apps/node/prompts')),
   });
+  const probes = startProbes({ core, text: providers.text, config: cfg.engine, log });
   const verifier = createVerifier(core, Date.now, log);
   const grpcServer = createGrpcServer(buildHandlers(core, cfg, verifier, engine, log));
   const http = createHttpServer({
@@ -52,6 +54,7 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
     },
     stop(): Promise<void> {
       return (stopping ??= (async () => {
+        probes.stop();
         verifier.stop();
         await engine.shutdown();
         await outbox.stop();
