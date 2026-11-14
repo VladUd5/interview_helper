@@ -24,6 +24,18 @@ beforeEach(async () => {
 });
 
 describe('meetings', () => {
+  it('сбой при сборке снимка откатывает открытие, прежняя встреча остаётся активной', async () => {
+    const a = await openMeeting(db, { userId, title: 'a', now: t0 });
+    const saved = (await db.query('select name, model_key from app_defaults')).rows;
+    await db.query('delete from app_defaults');
+    try {
+      await expect(openMeeting(db, { userId, title: 'b', now: plus(60) })).rejects.toThrow();
+    } finally {
+      for (const d of saved) await db.query('insert into app_defaults (name, model_key) values ($1, $2)', [d.name, d.model_key]);
+    }
+    expect((await listActive(db)).map((m) => m.id)).toEqual([a.meetingId]);
+    expect(await row(db, a.meetingId)).toMatchObject({ state: 'active' });
+  });
   it('вторая встреча закрывает первую с причиной user', async () => {
     const a = await openMeeting(db, { userId, title: 'a', now: t0 });
     const b = await openMeeting(db, { userId, title: 'b', now: plus(60) });

@@ -11,7 +11,7 @@ const textModel = (r: Row): TextModel => ({
   key: r.key, provider: r.provider, model: r.model, reasoning: r.reasoning, firstTokenDeadlineMs: r.first_token_deadline_ms,
 });
 
-export async function buildSnapshot(db: Db, userId: string, meetingId: string): Promise<Snapshot> {
+export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meetingId: string): Promise<Snapshot> {
   const [cat, defs, set, user, context] = await Promise.all([
     db.query('select * from catalog_models where enabled'),
     db.query('select name, model_key from app_defaults'),

@@ -25,14 +25,16 @@ export async function openMeeting(db: Db, a: { userId: string; title: string; no
     await client.query(
       `insert into meetings (id, user_id, title, started_at, state, last_event_at) values ($1, $2, $3, $4, 'active', $4)`,
       [id, a.userId, a.title, a.now]);
+    // Built before commit: a failure (e.g. no default models) must roll back, leaving the previous meeting active.
+    const snapshot = await buildSnapshot(client, a.userId, id);
     await client.query('commit');
+    return snapshot;
   } catch (e) {
     await client.query('rollback');
     throw e;
   } finally {
     client.release();
   }
-  return buildSnapshot(db, a.userId, id);
 }
 
 export async function resumeMeeting(db: Db, meetingId: string, now: Date): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {

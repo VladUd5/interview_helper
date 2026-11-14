@@ -55,6 +55,20 @@ describe('auth codes', () => {
     for (let i = 0; i < 5; i++) await expect(confirmCode(db, 'a@b.c', 'x', plus(1))).rejects.toMatchObject({ code: 'invalid_code' });
     await expect(confirmCode(db, 'a@b.c', code, plus(2))).rejects.toMatchObject({ code: 'invalid_code' });
   });
+  it('повторная отправка не возвращает потраченные попытки, пока прежний код жив', async () => {
+    await allowEmail(db, 'a@b.c'); await requestCode(db, 'a@b.c', t0);
+    for (let i = 0; i < 5; i++) await expect(confirmCode(db, 'a@b.c', 'x', plus(1))).rejects.toMatchObject({ code: 'invalid_code' });
+    const { code: c2 } = await requestCode(db, 'a@b.c', plus(61));
+    await expect(confirmCode(db, 'a@b.c', c2, plus(62))).rejects.toMatchObject({ code: 'invalid_code' });
+    const { code: c3 } = await requestCode(db, 'a@b.c', plus(700));
+    await expect(confirmCode(db, 'a@b.c', c3, plus(701))).resolves.toMatchObject({ email: 'a@b.c' });
+  });
+  it('code issue заменяет код и возвращает 5 попыток', async () => {
+    await allowEmail(db, 'a@b.c'); await requestCode(db, 'a@b.c', t0);
+    for (let i = 0; i < 5; i++) await expect(confirmCode(db, 'a@b.c', 'x', plus(1))).rejects.toMatchObject({ code: 'invalid_code' });
+    const { code } = await requestCode(db, 'a@b.c', plus(2), undefined, true);
+    await expect(confirmCode(db, 'a@b.c', code, plus(3))).resolves.toMatchObject({ email: 'a@b.c' });
+  });
   it('исключённая почта не получает код', async () => {
     await allowEmail(db, 'a@b.c'); await disallowEmail(db, 'a@b.c');
     await expect(requestCode(db, 'a@b.c', t0)).rejects.toMatchObject({ code: 'not_allowed' });

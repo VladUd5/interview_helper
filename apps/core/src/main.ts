@@ -14,8 +14,10 @@ const log = pino({ level: process.env.LOG_LEVEL ?? 'info' });
 if (!config.nodeSecret) throw new Error('NODE_SECRET is not set');
 if (!config.jwtPrivateKey) throw new Error('JWT_PRIVATE_KEY is not set');
 
-const db = createDb(config.databaseUrl);
+const db = createDb(config.databaseUrl, undefined, (code) => log.warn({ code }, 'idle database connection failed'));
 await migrate(db);
+const { rowCount: defaultsCount } = await db.query('select 1 from app_defaults');
+if (!defaultsCount) log.warn('app_defaults is empty, meetings cannot open until a catalog is synced');
 
 // JWT_PRIVATE_KEY is either the PEM itself or the path of a PEM file.
 const pem = config.jwtPrivateKey.includes('BEGIN') ? config.jwtPrivateKey : readFileSync(config.jwtPrivateKey, 'utf8');

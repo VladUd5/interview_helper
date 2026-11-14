@@ -2,10 +2,16 @@ import type { MeetingEvent } from '@ia/shared';
 import type { Db } from './db.js';
 import { addSamples } from './latency.js';
 import { isUuid } from './ids.js';
+import { stripNul } from './nul.js';
+
+const MAX_AT = 8.64e15;
+const MAX_INT = 2_147_483_647;
 
 
-export async function ingestEvents(db: Db, events: MeetingEvent[], now: Date): Promise<{ accepted: number }> {
-  const valid = events.filter((e) => isUuid(e.id) && isUuid(e.meetingId));
+/** One bad event must not fail the batch: events with a bad id or time are skipped, NUL characters are removed. */
+export async function ingestEvents(db: Db, rawEvents: MeetingEvent[], now: Date): Promise<{ accepted: number }> {
+  const valid = rawEvents.map((e) => stripNul(e)).filter((e) =>
+    isUuid(e.id) && isUuid(e.meetingId) && Number.isFinite(e.at) && e.at >= 0 && e.at <= MAX_AT);
   if (valid.length === 0) return { accepted: 0 };
   const known = new Set<string>(
     (await db.query('select id from meetings where id = any($1::uuid[])', [[...new Set(valid.map((e) => e.meetingId))]]))
@@ -35,8 +41,9 @@ export async function ingestEvents(db: Db, events: MeetingEvent[], now: Date): P
     const samples = fresh.flatMap((e) => {
       if (e.type !== 'answer' || !added.has(e.id.toLowerCase()) || e.outcome !== 'done') return [];
       const { request, modelFirst } = e.marks;
-      return request !== undefined && modelFirst !== undefined
-        ? [{ model: e.model, firstTokenMs: modelFirst - request, at: e.at }] : [];
+      if (request === undefined || modelFirst === undefined) return [];
+      const ms = Math.round(modelFirst - request);
+      return ms >= 0 && ms <= MAX_INT ? [{ model: e.model, firstTokenMs: ms, at: e.at }] : [];
     });
     if (samples.length > 0) await addSamples(client, 'answer', samples);
     await client.query('commit');

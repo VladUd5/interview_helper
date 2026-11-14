@@ -76,8 +76,36 @@ describe('events', () => {
   });
   it('сбой при записи замера откатывает и события', async () => {
     const m = await open();
-    const bad = answer(m, { model: 'fake-smart', request: 0, modelFirst: 5e12, outcome: 'done' });
-    await expect(ingestEvents(db, [bad], t0)).rejects.toThrow();
+    await db.query('alter table latency_samples rename to latency_samples_off');
+    try {
+      const ok = answer(m, { model: 'fake-smart', request: 0, modelFirst: 900, outcome: 'done' });
+      await expect(ingestEvents(db, [utter(m, 1, 'x'), ok], t0)).rejects.toThrow();
+    } finally {
+      await db.query('alter table latency_samples_off rename to latency_samples');
+    }
     expect(await meetingFeed(db, m)).toEqual([]);
+  });
+  it('NUL в строках события вырезается, событие сохраняется', async () => {
+    const m = await open();
+    const e = { ...utter(m, 1, 'а\u0000б'), lane: 'them' } as any;
+    expect(await ingestEvents(db, [e], t0)).toEqual({ accepted: 1 });
+    expect((await meetingFeed(db, m)).map((x: any) => x.text)).toEqual(['аб']);
+    const a = answer(m, { model: 'fake\u0000-smart', request: 1, modelFirst: 5, outcome: 'done' });
+    await expect(ingestEvents(db, [a], t0)).resolves.toEqual({ accepted: 1 });
+  });
+  it('событие с недопустимым at пропускается, остальные сохраняются', async () => {
+    const m = await open();
+    const good = utter(m, 5, 'ok');
+    const bad = [utter(m, 1e300, 'big'), utter(m, -1, 'neg'), utter(m, 8.64e15 + 1, 'over')];
+    expect(await ingestEvents(db, [...bad, good], t0)).toEqual({ accepted: 1 });
+    expect((await meetingFeed(db, m)).map((x: any) => x.text)).toEqual(['ok']);
+  });
+  it('замер вне 0..2147483647 пропускается, само событие сохраняется', async () => {
+    const m = await open();
+    const huge = answer(m, { model: 'fake-smart', request: 0, modelFirst: 5e12, outcome: 'done' });
+    const negative = answer(m, { model: 'fake-smart', request: 10, modelFirst: 5, outcome: 'done' });
+    expect(await ingestEvents(db, [huge, negative], t0)).toEqual({ accepted: 2 });
+    expect((await db.query('select 1 from latency_samples')).rowCount).toBe(0);
+    expect(await meetingFeed(db, m)).toHaveLength(2);
   });
 });

@@ -31,7 +31,8 @@ export async function isAllowed(db: Db, email: string): Promise<boolean> {
 
 /**
  * Issues a code; a code sent less than `resendMs` ago is kept (code_already_sent),
- * unless `replace` is set (admin command: the previous code is overwritten).
+ * unless `replace` is set (admin command: the previous code is overwritten, attempts reset).
+ * A resend keeps the attempts already spent on a previous code that has not expired yet.
  */
 export async function requestCode(
   db: Db, email: string, now: Date, fixedCode?: string, replace = false,
@@ -43,7 +44,9 @@ export async function requestCode(
     `insert into login_codes (email, code_hash, expires_at, attempts_left, sent_at)
      values ($1, $2, $3, $4, $5)
      on conflict (email) do update set code_hash = excluded.code_hash, expires_at = excluded.expires_at,
-       attempts_left = excluded.attempts_left, sent_at = excluded.sent_at
+       attempts_left = case when $7 or login_codes.expires_at <= $5 then excluded.attempts_left
+                            else login_codes.attempts_left end,
+       sent_at = excluded.sent_at
      where $7 or login_codes.sent_at <= $6`,
     [addr, hashCode(code), new Date(now.getTime() + cfg.codeTtlMs), cfg.codeAttempts, now,
       new Date(now.getTime() - cfg.resendMs), replace],
@@ -101,7 +104,7 @@ export async function confirmCode(db: Db, email: string, code: string, now: Date
        where email = $1 and attempts_left > 0 and expires_at > $2 returning code_hash`,
       [addr, now],
     );
-    if (spent.rowCount === 0 || spent.rows[0]!.code_hash !== hashCode(code)) {
+    if (spent.rowCount === 0 || spent.rows[0]!.code_hash !== hashCode(code.trim())) {
       await client.query('commit');
       throw new CoreError('invalid_code');
     }
