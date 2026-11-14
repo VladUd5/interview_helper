@@ -165,6 +165,12 @@ export class Meeting {
     this.beginCheck(item.u.text, { speechEnd: item.u.speechEndAt, pause: item.pauseAt ?? undefined, decision: Date.now() });
   }
 
+  /** A closed utterance of the interviewer is waiting for the answer of its check. */
+  private closedWaiting(): boolean {
+    const head = this.lanes.get('them')?.queue[0];
+    return head !== undefined && this.gate.pendingFor(head.u.text);
+  }
+
   private canCheck(text: string): boolean {
     return this.autoAnswer && this.deps.config.classifierEnabled && judge(text, this.recentThem()).verdict === 'unsure' && this.gate.answer(text) === null;
   }
@@ -263,6 +269,7 @@ export class Meeting {
   /** New words of the interviewer: the preparation is void. */
   private onNewWords(): void {
     this.clearConfirmTimer();
+    if (this.closedWaiting()) return; // the new words belong to the next utterance; the closed one keeps waiting for its check
     if (this.hidden && !this.hidden.confirmed) this.dropPrep('speech');
     this.gate.abort(); this.gate.forget();
   }

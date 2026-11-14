@@ -129,6 +129,26 @@ describe('проверка сомнительных реплик во встре
     const f = fake.calls.find((c) => c.model === 'fast-model')!; expect(f.aborted).toBe(true);
     expect(service().at(-1)).toMatchObject({ kind: 'prep_cancelled', data: { reason: 'speech' } });
   });
+  it('новые слова после закрытия реплики проверку не обрывают: реплика ждёт ответа', async () => {
+    fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100); end('them');
+    await vi.advanceTimersByTimeAsync(50); draft('them', 'новые слова');
+    expect(fake.calls.find((c) => c.model === 'fast-model')!.aborted).toBe(false);
+    expect(fake.calls.find((c) => c.model === 'smart-model')!.aborted).toBe(false);
+    expect(out).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ text: UNSURE, verdict: 'question', autoTriggered: true });
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toHaveLength(0);
+    expect(events('request')).toHaveLength(1);
+  });
+  it('закрытая реплика, новые слова, проверка «нет» — реплика выходит как unsure', async () => {
+    fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'no' };
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100); end('them');
+    await vi.advanceTimersByTimeAsync(50); draft('them', 'новые слова'); await vi.advanceTimersByTimeAsync(200);
+    expect(out.at(-1)).toMatchObject({ verdict: 'unsure', autoTriggered: false });
+    expect(service().at(-1)).toMatchObject({ data: { reason: 'classifier' } });
+  });
   it('запрос клиента обрывает проверку, подготовка — replaced', async () => {
     fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
