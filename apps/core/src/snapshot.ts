@@ -12,13 +12,12 @@ const textModel = (r: Row): TextModel => ({
 });
 
 export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meetingId: string): Promise<Snapshot> {
-  const [cat, defs, set, user, context] = await Promise.all([
-    db.query('select * from catalog_models where enabled'),
-    db.query('select name, model_key from app_defaults'),
-    db.query('select * from user_settings where user_id = $1', [userId]),
-    db.query('select language from users where id = $1', [userId]),
-    getContext(db, userId),
-  ]);
+  // one after another: openMeeting passes a single transaction client, which must not run queries concurrently
+  const cat = await db.query('select * from catalog_models where enabled');
+  const defs = await db.query('select name, model_key from app_defaults');
+  const set = await db.query('select * from user_settings where user_id = $1', [userId]);
+  const user = await db.query('select language from users where id = $1', [userId]);
+  const context = await getContext(db, userId);
   const enabled = new Map<string, Row>(cat.rows.map((r: Row) => [r.key, r]));
   const defaults = Object.fromEntries(defs.rows.map((r) => [r.name, r.model_key as string])) as Record<string, string>;
   const chosen: Record<string, string | null> = {
