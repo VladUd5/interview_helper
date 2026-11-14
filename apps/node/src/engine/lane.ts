@@ -1,0 +1,217 @@
+import type { Lane, SpeechModel } from '@ia/shared';
+import type { EngineConfig } from '../config.js';
+import type { SpeechProvider, SpeechSignal, SpeechStream } from '../providers/speech.js';
+import { EngineError } from './engine.js';
+
+export interface LaneEvents {
+  draft(text: string): void;
+  pause(a: { text: string; speechEndAt: number }): void;
+  utterance(u: { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }): void;
+  reconnect(attempt: number): void;
+}
+
+const BYTES_PER_SEC = 32_000;
+const TABLE_STEP_BYTES = 3_200; // 100 ms of audio
+const BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
+
+interface Piece { text: string; confidence: number; startSec: number; endSec: number }
+interface Arrival { pos: number; at: number }
+interface Buffered { buf: Buffer; at: number }
+
+export class AudioLane {
+  private readonly lane: Lane;
+  private readonly provider: SpeechProvider;
+  private readonly model: SpeechModel;
+  private readonly language: string;
+  private readonly terms: string[];
+  private readonly config: EngineConfig;
+  private readonly events: LaneEvents;
+
+  private stream: SpeechStream | null = null;
+  private gen = 0;
+  private closed = false;
+  private failures = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private watchdog: NodeJS.Timeout | null = null;
+
+  private held: Buffer | null = null;           // odd byte waiting for its pair
+  private sent = 0;                             // bytes sent over the current connection
+  private table: Arrival[] = [];
+  private offline: Buffered[] = [];             // audio that arrived while disconnected
+  private offlineBytes = 0;
+
+  private pieces: Piece[] = [];
+  private draft = '';
+
+  constructor(a: { lane: Lane; provider: SpeechProvider; model: SpeechModel; language: string; terms: string[];
+                   config: EngineConfig; events: LaneEvents }) {
+    this.lane = a.lane; this.provider = a.provider; this.model = a.model; this.language = a.language;
+    this.terms = a.terms; this.config = a.config; this.events = a.events;
+    this.connect();
+  }
+
+  write(pcm: Buffer): void {
+    if (pcm.length > this.config.maxChunkBytes) throw new EngineError('bad_request', 'audio chunk too large');
+    if (this.closed || pcm.length === 0) return;
+    let buf = this.held ? Buffer.concat([this.held, pcm]) : pcm;
+    this.held = null;
+    if (buf.length % 2 === 1) {
+      this.held = Buffer.from(buf.subarray(buf.length - 1));
+      buf = buf.subarray(0, buf.length - 1);
+    }
+    if (buf.length === 0) return;
+    const at = Date.now();
+    if (this.stream) this.send(this.stream, buf, at);
+    else this.keepOffline(Buffer.from(buf), at);
+  }
+
+  commit(): void {
+    this.closeUtterance();
+  }
+
+  openText(): string {
+    return [...this.pieces.map((p) => p.text), ...(this.draft ? [this.draft] : [])].join(' ');
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.gen++;
+    this.clearWatchdog();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    const s = this.stream;
+    this.stream = null;
+    s?.close();
+  }
+
+  private connect(): void {
+    const gen = ++this.gen;
+    let stream: SpeechStream;
+    try {
+      stream = this.provider.open({
+        lane: this.lane, model: this.model.model, language: this.language, terms: this.terms,
+        onSignal: (s) => { if (gen === this.gen && !this.closed) this.onSignal(s); },
+      });
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.stream = stream;
+    this.sent = 0;
+    this.table = [];
+    const queued = this.offline;
+    this.offline = []; this.offlineBytes = 0;
+    for (const b of queued) {
+      if (gen !== this.gen || this.stream !== stream) break; // the connection dropped while replaying
+      this.send(stream, b.buf, b.at);
+    }
+  }
+
+  private send(stream: SpeechStream, buf: Buffer, at: number): void {
+    this.sent += buf.length;
+    const last = this.table[this.table.length - 1];
+    if (!last || this.sent - last.pos >= TABLE_STEP_BYTES) this.table.push({ pos: this.sent, at });
+    this.failures = 0; // audio flows on this connection: a later drop starts the back-off again
+    stream.write(buf);
+  }
+
+  private keepOffline(buf: Buffer, at: number): void {
+    this.offline.push({ buf, at });
+    this.offlineBytes += buf.length;
+    const cap = Math.floor((this.config.audioBufferMs * BYTES_PER_SEC) / 1000 / 2) * 2;
+    for (let head = this.offline[0]; head && this.offlineBytes > cap; head = this.offline[0]) {
+      const excess = this.offlineBytes - cap;
+      if (head.buf.length <= excess) {
+        this.offline.shift();
+        this.offlineBytes -= head.buf.length;
+      } else {
+        const cut = Math.ceil(excess / 2) * 2; // stay on a sample boundary
+        head.buf = head.buf.subarray(cut);
+        this.offlineBytes -= cut;
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed) return;
+    const attempt = ++this.failures;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      this.events.reconnect(attempt);
+      this.connect();
+    }, BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length) - 1]);
+  }
+
+  private onSignal(s: SpeechSignal): void {
+    switch (s.kind) {
+      case 'closed': {
+        this.gen++; // later signals of this connection are stale
+        const old = this.stream;
+        this.stream = null;
+        try { old?.close(); } catch { /* already gone */ }
+        this.scheduleReconnect();
+        return;
+      }
+      case 'draft':
+        this.failures = 0;
+        this.clearWatchdog();
+        if (s.text !== this.draft) {
+          this.draft = s.text;
+          if (s.text) this.events.draft(s.text);
+        }
+        return;
+      case 'piece':
+        this.failures = 0;
+        this.clearWatchdog();
+        this.pieces.push({ text: s.text, confidence: s.confidence, startSec: s.startSec, endSec: s.endSec });
+        this.draft = '';
+        return;
+      case 'pause': {
+        this.failures = 0;
+        const text = this.openText();
+        if (!text) return;
+        this.events.pause({ text, speechEndAt: this.arrivalAt(this.pieces.at(-1)?.endSec) });
+        this.clearWatchdog();
+        this.watchdog = setTimeout(() => { this.watchdog = null; this.closeUtterance(); }, this.config.watchdogMs);
+        return;
+      }
+      case 'utterance_end':
+        this.failures = 0;
+        this.closeUtterance();
+        return;
+    }
+  }
+
+  private closeUtterance(): void {
+    this.clearWatchdog();
+    const pieces = this.pieces;
+    const draft = this.draft;
+    this.pieces = [];
+    this.draft = '';
+    if (pieces.length > 0) {
+      const text = pieces.map((p) => p.text).join(' ');
+      const confidence = pieces.reduce((n, p) => n + p.confidence, 0) / pieces.length;
+      const startSec = pieces[0]!.startSec;
+      const endSec = pieces[pieces.length - 1]!.endSec;
+      this.events.utterance({ text, confidence, startSec, endSec, speechEndAt: this.arrivalAt(endSec) });
+    } else if (draft) {
+      this.events.utterance({ text: draft, confidence: 0, startSec: 0, endSec: 0, speechEndAt: this.arrivalAt(undefined) });
+    }
+  }
+
+  /** Arrival time of the audio at `endSec` of the current connection; undefined means the latest audio. */
+  private arrivalAt(endSec: number | undefined): number {
+    if (this.table.length === 0) return Date.now();
+    if (endSec !== undefined) {
+      const bytes = endSec * BYTES_PER_SEC;
+      const hit = this.table.find((e) => e.pos >= bytes);
+      if (hit) return hit.at;
+    }
+    return this.table[this.table.length - 1]!.at;
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdog) { clearTimeout(this.watchdog); this.watchdog = null; }
+  }
+}
