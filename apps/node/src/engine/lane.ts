@@ -111,7 +111,6 @@ export class AudioLane {
     this.sent += buf.length;
     const last = this.table[this.table.length - 1];
     if (!last || this.sent - last.pos >= TABLE_STEP_BYTES) this.table.push({ pos: this.sent, at });
-    this.failures = 0; // audio flows on this connection: a later drop starts the back-off again
     stream.write(buf);
   }
 

@@ -65,6 +65,23 @@ describe('сборка реплик', () => {
   });
 });
 
+describe('закрытие по одному черновику', () => {
+  it('utterance_end выдаёт черновик как реплику с confidence 0, повтор ничего не выдаёт', () => {
+    feed(1); emit({ kind: 'draft', text: 'только черновик' });
+    emit({ kind: 'utterance_end' });
+    expect(utterances).toHaveLength(1);
+    expect(utterances[0]!.text).toBe('только черновик'); expect(utterances[0]!.confidence).toBe(0);
+    emit({ kind: 'utterance_end' }); expect(utterances).toHaveLength(1);
+  });
+  it('commit выдаёт черновик как реплику с confidence 0, повтор ничего не выдаёт', () => {
+    feed(1); emit({ kind: 'draft', text: 'не потерять' });
+    lane.commit();
+    expect(utterances).toHaveLength(1);
+    expect(utterances[0]!.text).toBe('не потерять'); expect(utterances[0]!.confidence).toBe(0);
+    emit({ kind: 'utterance_end' }); expect(utterances).toHaveLength(1);
+  });
+});
+
 describe('сторож', () => {
   it('закрывает реплику через 2 с после паузы', () => {
     feed(1); piece('вопрос'); emit({ kind: 'pause' });
@@ -166,10 +183,23 @@ describe('переподключение', () => {
       vi.advanceTimersByTime(1); expect(speech.streams('them')).toHaveLength(i + 2);
     }
     expect(reconnects).toEqual([1, 2, 3, 4, 5, 6]);
-    lane.write(Buffer.alloc(100));      // звук пошёл по новому соединению
+    emit({ kind: 'draft', text: 'жив' });   // сигнал от провайдера на новом соединении
     last().emit({ kind: 'closed' });
     vi.advanceTimersByTime(500);
     expect(reconnects.at(-1)).toBe(1);
+  });
+  it('запись звука (и досылка буфера) не сбрасывает паузы, пока провайдер молчит', () => {
+    const delays = [500, 1000, 2000, 4000, 8000, 8000];
+    for (const [i, d] of delays.entries()) {
+      lane.write(Buffer.alloc(3200));       // пока соединение закрыто: уходит в буфер и досылается
+      last().emit({ kind: 'closed' });
+      lane.write(Buffer.alloc(3200));
+      vi.advanceTimersByTime(d - 1); expect(speech.streams('them')).toHaveLength(i + 1);
+      vi.advanceTimersByTime(1); expect(speech.streams('them')).toHaveLength(i + 2);
+      expect(last().bytes).toBeGreaterThan(0);
+      lane.write(Buffer.alloc(640));         // живой звук на новом соединении
+    }
+    expect(reconnects).toEqual([1, 2, 3, 4, 5, 6]);
   });
   it('сигнал после close и от старого потока игнорируется', () => {
     const s1 = last();
