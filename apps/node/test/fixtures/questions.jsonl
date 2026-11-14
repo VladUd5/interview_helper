@@ -1,0 +1,192 @@
+{"text": "Расскажите, как работает сборщик мусора в Go?", "label": "question"}
+{"text": "Расскажите о вашем последнем проекте", "label": "question"}
+{"text": "ну расскажите вкратце чем вы занимались на прошлой работе", "label": "question"}
+{"text": "Что такое race condition", "label": "question"}
+{"text": "а что такое дедлок и как его избежать", "label": "question"}
+{"text": "Как вы будете масштабировать этот сервис?", "label": "question"}
+{"text": "как бы вы это масштабировали", "label": "question"}
+{"text": "Почему вы выбрали именно PostgreSQL", "label": "question"}
+{"text": "зачем нужен индекс в базе данных", "label": "question"}
+{"text": "Когда стоит использовать горутины а когда обычные потоки", "label": "question"}
+{"text": "Где вы храните сессии пользователей?", "label": "question"}
+{"text": "Какой у вас опыт работы с Kubernetes", "label": "question"}
+{"text": "какие паттерны проектирования вы используете чаще всего", "label": "question"}
+{"text": "Какую базу данных вы бы выбрали для этой задачи?", "label": "question"}
+{"text": "чем отличается процесс от потока", "label": "question"}
+{"text": "В чём разница между мьютексом и семафором", "label": "question"}
+{"text": "в чем разница между TCP и UDP", "label": "question"}
+{"text": "Объясните, что происходит при вводе адреса в браузере", "label": "question"}
+{"text": "объясни как работает хеш-таблица", "label": "question"}
+{"text": "Опишите архитектуру вашего последнего сервиса", "label": "question"}
+{"text": "Приведите пример использования паттерна наблюдатель", "label": "question"}
+{"text": "Можете ли вы рассказать про транзакции и уровни изоляции", "label": "question"}
+{"text": "Знаете ли вы что такое CAP теорема", "label": "question"}
+{"text": "Иван, расскажите про ваш опыт с очередями сообщений", "label": "question"}
+{"text": "Хорошо, а как вы тестируете такой код", "label": "question"}
+{"text": "Так, а почему не использовали Redis", "label": "question"}
+{"text": "Спасибо, а какой стек вы использовали на последнем месте", "label": "question"}
+{"text": "Напишите функцию разворота списка", "label": "question"}
+{"text": "напишите запрос который найдёт дубликаты в таблице", "label": "question"}
+{"text": "Реализуйте LRU кеш", "label": "question"}
+{"text": "реализуйте очередь на двух стеках", "label": "question"}
+{"text": "Решите задачу про два указателя на массиве", "label": "question"}
+{"text": "Спроектируйте сервис для сокращения ссылок", "label": "question"}
+{"text": "Вы работали с Docker?", "label": "question"}
+{"text": "Вы знакомы с принципами SOLID", "label": "question"}
+{"text": "Сколько времени у вас занял этот проект?", "label": "question"}
+{"text": "а вы пробовали писать на Rust", "label": "question"}
+{"text": "Есть ли у вас опыт настройки CI", "label": "question"}
+{"text": "Ну и какая у вас была роль в этой команде", "label": "question"}
+{"text": "Вы можете рассказать как устроен мьютекс", "label": "question"}
+{"text": "Как устроен мьютекс?", "label": "question"}
+{"text": "И что бы вы сделали в этой ситуации", "label": "question"}
+{"text": "как вы ну это обрабатываете ошибки в горутинах", "label": "question"}
+{"text": "скажите пожалуйста вы умеете оптимизировать запросы", "label": "question"}
+{"text": "Как работает индекс в", "label": "question"}
+{"text": "почему этот код не потокобезопасен", "label": "question"}
+{"text": "Вы использовали шардирование", "label": "question"}
+{"text": "Каким образом вы обеспечиваете идемпотентность", "label": "question"}
+{"text": "В чём заключается разница между REST и gRPC", "label": "question"}
+{"text": "Кто отвечал у вас за деплой", "label": "question"}
+{"text": "Что вы думаете о микросервисах", "label": "question"}
+{"text": "Можно ли здесь обойтись без блокировки", "label": "question"}
+{"text": "Давайте поговорим о базах данных. Как вы проектируете схему", "label": "question"}
+{"text": "угу", "label": "not_question"}
+{"text": "ага", "label": "not_question"}
+{"text": "Хорошо, понятно", "label": "not_question"}
+{"text": "ладно", "label": "not_question"}
+{"text": "да", "label": "not_question"}
+{"text": "Окей, ладно", "label": "not_question"}
+{"text": "так", "label": "not_question"}
+{"text": "Мы сейчас используем Kafka для очередей", "label": "not_question"}
+{"text": "как я уже говорил мы используем Postgres", "label": "not_question"}
+{"text": "Как я уже говорил, мы начинали с монолита", "label": "not_question"}
+{"text": "Когда я работал в банке мы писали на Java", "label": "not_question"}
+{"text": "Где-то в районе трёх лет я занимался бэкендом", "label": "not_question"}
+{"text": "Что-то у меня пропал звук", "label": "not_question"}
+{"text": "Это хороший ответ спасибо", "label": "not_question"}
+{"text": "Отлично, переходим к следующей теме", "label": "not_question"}
+{"text": "Давайте я вам расскажу про нашу команду", "label": "not_question"}
+{"text": "У нас в компании около двухсот инженеров", "label": "not_question"}
+{"text": "Наш сервис обрабатывает примерно десять тысяч запросов в секунду", "label": "not_question"}
+{"text": "Понятно, я это запишу", "label": "not_question"}
+{"text": "нет не совсем", "label": "not_question"}
+{"text": "Я работал над платёжным сервисом и отвечал за API", "label": "not_question"}
+{"text": "Как правило, мы выкатываем по пятницам", "label": "not_question"}
+{"text": "Сейчас я вам покажу экран", "label": "not_question"}
+{"text": "Спасибо за ответ", "label": "not_question"}
+{"text": "Вот это интересно", "label": "not_question"}
+{"text": "Вы меня слышите", "label": "not_question"}
+{"text": "ну в общем это всё что я хотел сказать по этой теме", "label": "not_question"}
+{"text": "Мы используем Go и немного Python для скриптов", "label": "not_question"}
+{"text": "Задача у нас довольно простая нужен кеш и немного логики", "label": "not_question"}
+{"text": "Так что в итоге мы перешли на облако", "label": "not_question"}
+{"text": "Хорошо, тогда я передам слово коллеге", "label": "not_question"}
+{"text": "Эм, ну, это сложный момент", "label": "not_question"}
+{"text": "Через две недели у нас релиз", "label": "not_question"}
+{"text": "Как раз в это время у нас был релиз", "label": "not_question"}
+{"text": "Мне кажется, мы это уже обсуждали", "label": "not_question"}
+{"text": "What is the difference between TCP and UDP", "label": "question"}
+{"text": "Can you walk me through your last project", "label": "question"}
+{"text": "What's the difference between a process and a thread?", "label": "question"}
+{"text": "Could you explain how garbage collection works in Java", "label": "question"}
+{"text": "Tell me about a time you disagreed with your manager", "label": "question"}
+{"text": "tell me how you would design a rate limiter", "label": "question"}
+{"text": "How does a hash map handle collisions", "label": "question"}
+{"text": "how would you scale this service to a million users", "label": "question"}
+{"text": "Why did you choose PostgreSQL over MySQL?", "label": "question"}
+{"text": "Why do we need an index", "label": "question"}
+{"text": "When would you use a message queue instead of direct calls", "label": "question"}
+{"text": "Where do you store the session data?", "label": "question"}
+{"text": "Which database would you pick for this and why", "label": "question"}
+{"text": "which language do you feel most comfortable with", "label": "question"}
+{"text": "Explain the CAP theorem", "label": "question"}
+{"text": "explain how a mutex differs from a semaphore", "label": "question"}
+{"text": "Describe your experience with Kubernetes", "label": "question"}
+{"text": "Describe how you would test this function", "label": "question"}
+{"text": "Write a function that reverses a linked list", "label": "question"}
+{"text": "write a query to find duplicate emails", "label": "question"}
+{"text": "Implement an LRU cache", "label": "question"}
+{"text": "implement a queue using two stacks", "label": "question"}
+{"text": "Design a URL shortener", "label": "question"}
+{"text": "Solve this two pointers problem on an array", "label": "question"}
+{"text": "So, can you tell me a bit about yourself", "label": "question"}
+{"text": "Okay, so how do you handle errors in goroutines", "label": "question"}
+{"text": "Well, what would you do in that situation", "label": "question"}
+{"text": "John, could you describe the architecture of your last service", "label": "question"}
+{"text": "Thanks, now what about caching", "label": "question"}
+{"text": "Do you have any experience with Docker?", "label": "question"}
+{"text": "do you know what a deadlock is", "label": "question"}
+{"text": "Have you worked with distributed systems", "label": "question"}
+{"text": "Are you familiar with the SOLID principles?", "label": "question"}
+{"text": "Is this code thread safe", "label": "question"}
+{"text": "Would you use a monolith for a new project", "label": "question"}
+{"text": "And what happens if the database goes down", "label": "question"}
+{"text": "so how does the browser render a page", "label": "question"}
+{"text": "what was your role in that team", "label": "question"}
+{"text": "How long did it take you to ship it?", "label": "question"}
+{"text": "um so what's your favorite design pattern", "label": "question"}
+{"text": "Can you explain what happens when I type a URL in the browser", "label": "question"}
+{"text": "could you walk me through the code", "label": "question"}
+{"text": "What are the trade offs here?", "label": "question"}
+{"text": "How come you left your previous job", "label": "question"}
+{"text": "What do you think about microservices", "label": "question"}
+{"text": "how do you make an endpoint idempotent", "label": "question"}
+{"text": "Walk me through how you would debug a memory leak", "label": "question"}
+{"text": "Why is this approach better", "label": "question"}
+{"text": "Who owned the deployment pipeline", "label": "question"}
+{"text": "you ever tried writing Rust", "label": "question"}
+{"text": "What is the time complexity of this", "label": "question"}
+{"text": "what's a closure", "label": "question"}
+{"text": "how", "label": "question"}
+{"text": "Alex, tell me what you know about sharding", "label": "question"}
+{"text": "Can you tell me more about that", "label": "question"}
+{"text": "When should I use a goroutine over a thread", "label": "question"}
+{"text": "uh huh", "label": "not_question"}
+{"text": "ok got it", "label": "not_question"}
+{"text": "okay", "label": "not_question"}
+{"text": "right", "label": "not_question"}
+{"text": "sure", "label": "not_question"}
+{"text": "Yes, sure", "label": "not_question"}
+{"text": "no", "label": "not_question"}
+{"text": "Got it, okay", "label": "not_question"}
+{"text": "mm hmm", "label": "not_question"}
+{"text": "We currently use Kafka for our queues", "label": "not_question"}
+{"text": "However, we also use Redis for caching", "label": "not_question"}
+{"text": "Howard works on the infrastructure team", "label": "not_question"}
+{"text": "Whatever the reason is, the service was down for an hour", "label": "not_question"}
+{"text": "When I worked at a bank we wrote everything in Java", "label": "not_question"}
+{"text": "When we deployed the new version it broke the login page", "label": "not_question"}
+{"text": "Where I work we have about two hundred engineers", "label": "not_question"}
+{"text": "What I did was to split the monolith into three services", "label": "not_question"}
+{"text": "How I handled it was by adding a retry with backoff", "label": "not_question"}
+{"text": "That is a great answer, thank you", "label": "not_question"}
+{"text": "Thanks for your time today", "label": "not_question"}
+{"text": "Let's move on to the next topic", "label": "not_question"}
+{"text": "Our system handles about ten thousand requests per second", "label": "not_question"}
+{"text": "I worked on the payments API for about three years", "label": "not_question"}
+{"text": "I think we already talked about that", "label": "not_question"}
+{"text": "Right, that makes sense to me", "label": "not_question"}
+{"text": "Okay, I will write that down", "label": "not_question"}
+{"text": "Good morning everyone", "label": "not_question"}
+{"text": "Sorry, my microphone was muted for a second", "label": "not_question"}
+{"text": "Yeah we use Go and a bit of Python for scripts", "label": "not_question"}
+{"text": "So in the end we moved everything to the cloud", "label": "not_question"}
+{"text": "Sure, I can share my screen in a moment", "label": "not_question"}
+{"text": "It took us roughly six months to ship it", "label": "not_question"}
+{"text": "The task is pretty simple, we need a cache and some logic", "label": "not_question"}
+{"text": "As I said before, we started with a monolith", "label": "not_question"}
+{"text": "Writing tests was a part of my daily work", "label": "not_question"}
+{"text": "Designing the schema took most of the first sprint", "label": "not_question"}
+{"text": "Which is why we ended up choosing Postgres", "label": "not_question"}
+{"text": "The release is in two weeks", "label": "not_question"}
+{"text": "Um, well, that is a tricky one", "label": "not_question"}
+{"text": "Mm, interesting", "label": "not_question"}
+{"text": "And that is basically all I wanted to say about it", "label": "not_question"}
+{"text": "Hello, can you hear me", "label": "not_question"}
+{"text": "I used to explain it to the juniors on my team", "label": "not_question"}
+{"text": "we ran into the same issue last year", "label": "not_question"}
+{"text": "Okay good thanks", "label": "not_question"}
+{"text": "That was the last question I had", "label": "not_question"}
+{"text": "Almost everything runs in docker containers on our side", "label": "not_question"}
+{"text": "ok so", "label": "not_question"}
