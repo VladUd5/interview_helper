@@ -3,6 +3,7 @@ import type { Logger } from 'pino';
 import type { EngineConfig } from '../config.js';
 import type { SpeechOpen, SpeechProvider, SpeechSignal, SpeechStream } from './speech.js';
 
+// recognition is always multilingual; the answer language is not a recognition setting
 const DEFAULT_URL = 'wss://api.deepgram.com/v1/listen';
 const BYTES_PER_SEC = 32_000;
 const BUFFER_SEC = 5;
@@ -36,7 +37,7 @@ class DeepgramStream implements SpeechStream {
 
   constructor(private readonly a: ConstructorParameters<typeof DeepgramSpeech>[0], private readonly o: SpeechOpen) {
     const q = new URLSearchParams({
-      model: o.model, language: o.language === '' ? 'multi' : o.language, encoding: 'linear16', sample_rate: '16000', channels: '1',
+      model: o.model, language: 'multi', encoding: 'linear16', sample_rate: '16000', channels: '1',
       interim_results: 'true', endpointing: String(a.config.pauseMs), utterance_end_ms: String(a.config.utteranceEndMs),
       smart_format: 'true', punctuate: 'true', vad_events: 'true',
     });

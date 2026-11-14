@@ -5,6 +5,8 @@ import type { IncomingMessage } from 'node:http';
 import pino from 'pino';
 import { DeepgramSpeech } from '../../src/providers/speech-deepgram.js';
 import type { SpeechSignal } from '../../src/providers/speech.js';
+import { AudioLane } from '../../src/engine/lane.js';
+import { loadEngineConfig } from '../../src/config.js';
 
 const realSetTimeout = setTimeout;
 
@@ -91,6 +93,18 @@ describe('DeepgramSpeech', () => {
       smart_format: 'true', punctuate: 'true', vad_events: 'true' });
     expect(q.getAll('keyterm')).toEqual(['goroutine', 'Kafka']);
     expect(req.headers.authorization).toBe('Token test-key');
+  });
+
+  it('язык ответа ru не меняет язык распознавания — на проводе multi', async () => {
+    await setup();
+    const provider = new DeepgramSpeech({ apiKey: 'test-key', url: server.url, config: { pauseMs: 200, utteranceEndMs: 1000 }, log: pino({ level: 'silent' }) });
+    const lane = new AudioLane({
+      lane: 'them', provider, model: { key: 'k', provider: 'deepgram', model: 'nova-3' }, language: 'ru', terms: [],
+      config: loadEngineConfig({}), events: { draft: () => {}, pause: () => {}, utterance: () => {}, reconnect: () => {} },
+    });
+    streams.push({ close: () => lane.close() });
+    const q = new URL((await server.nextConnection()).req.url!, 'ws://x').searchParams;
+    expect(q.get('language')).toBe('multi');
   });
 
   it('сообщения провайдера превращаются в сигналы', async () => {
