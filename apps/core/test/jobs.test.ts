@@ -51,6 +51,11 @@ describe('jobs', () => {
     expect(errors.length).toBeGreaterThan(0);
     expect(new Set(errors.map((e) => e.job))).toEqual(new Set(['cleanup', 'silence', 'medians']));
     expect(lines.join('')).not.toContain('secret-user-text');
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    const count = (job: string): number =>
+      lines.map((l) => JSON.parse(l) as { level: number; job?: string }).filter((l) => l.level === 50 && l.job === job).length;
+    expect({ cleanup: count('cleanup'), silence: count('silence'), medians: count('medians') })
+      .toEqual({ cleanup: 2, silence: 4, medians: 2 });
     jobs.stop();
   });
 
