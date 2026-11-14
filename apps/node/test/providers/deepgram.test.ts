@@ -16,11 +16,12 @@ interface Conn {
 class StubServer {
   wss: WebSocketServer;
   private delay = 0;
+  private reject = 0;
   private waiting: ((c: Conn) => void)[] = [];
   private ready: Conn[] = [];
   private sockets = new Set<WebSocket>();
   constructor() {
-    this.wss = new WebSocketServer({ port: 0, host: '127.0.0.1', verifyClient: (_i, cb) => { realSetTimeout(() => cb(true), this.delay); } });
+    this.wss = new WebSocketServer({ port: 0, host: '127.0.0.1', verifyClient: (_i, cb) => { realSetTimeout(() => { if (this.reject) cb(false, this.reject, 'Unauthorized'); else cb(true); }, this.delay); } });
     this.wss.on('connection', (ws, req) => {
       this.sockets.add(ws);
       const text: string[] = []; const bins: Buffer[] = []; const binWaiters: ((b: Buffer) => void)[] = [];
@@ -44,6 +45,7 @@ class StubServer {
   listening(): Promise<void> { return new Promise((r) => this.wss.once('listening', () => r())); }
   get url(): string { return `ws://127.0.0.1:${(this.wss.address() as AddressInfo).port}/v1/listen`; }
   delayAccept(ms: number): void { this.delay = ms; }
+  rejectUpgrade(status: number): void { this.reject = status; }
   nextConnection(): Promise<Conn> {
     const c = this.ready.shift();
     return c ? Promise.resolve(c) : new Promise((r) => this.waiting.push(r));
@@ -154,6 +156,23 @@ describe('DeepgramSpeech', () => {
     await settle(); await settle();
     const last = signals.at(-1) as { kind: string; error?: Error };
     expect(last.kind).toBe('closed');
+    expect(last.error?.message).not.toContain('test-key');
+  });
+
+  it('close во время подключения — один closed без ошибки', async () => {
+    await setup();
+    server.delayAccept(200);
+    const s = open({}); s.close(); await settle(); await settle();
+    expect(signals).toEqual([{ kind: 'closed' }]);
+  });
+
+  it('отказ сервера 401 — closed с ошибкой без ключа', async () => {
+    await setup();
+    server.rejectUpgrade(401);
+    open({}); await settle(); await settle();
+    const last = signals.at(-1) as { kind: string; error?: Error };
+    expect(last.kind).toBe('closed');
+    expect(last.error).toBeInstanceOf(Error);
     expect(last.error?.message).not.toContain('test-key');
   });
 });

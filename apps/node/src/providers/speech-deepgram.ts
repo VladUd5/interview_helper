@@ -44,7 +44,7 @@ class DeepgramStream implements SpeechStream {
     this.ws = new WebSocket(`${a.url ?? DEFAULT_URL}?${q.toString()}`, { headers: { Authorization: `Token ${a.apiKey}` } });
     this.ws.on('open', () => this.onOpen());
     this.ws.on('message', (d, isBinary) => { if (!isBinary) this.onMessage(d.toString()); });
-    this.ws.on('error', (e) => this.finish(new Error(`Deepgram connection failed ${(e as NodeJS.ErrnoException).code ?? e.message}`)));
+    this.ws.on('error', (e) => this.finish(this.closing ? undefined : new Error(`Deepgram connection failed ${(e as NodeJS.ErrnoException).code ?? e.message}`)));
     this.ws.on('close', (code) => this.finish(this.closing ? undefined : new Error(`Deepgram connection closed with code ${code}`)));
     this.timer = setInterval(() => this.keepAlive(), KEEPALIVE_CHECK_MS);
     this.timer.unref();
