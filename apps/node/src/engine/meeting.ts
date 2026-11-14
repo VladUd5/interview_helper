@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { AnswerOutcome, Lane, MeetingEvent, MeetingEventInput, RequestKind, Snapshot, Verdict } from '@ia/shared';
+import { classify } from './classifier.js';
 import { judge, normalizeText } from './detector.js';
 import type { EngineDeps } from './deps.js';
 import { EngineError, type AnswerReader, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
 import { generate } from './generation.js';
 import { AudioLane } from './lane.js';
+import { CheckGate } from './prep.js';
 import { msg } from './messages.js';
 import { buildRequest, type QaPair, type TranscriptItem } from './prompt.js';
 import { Turn } from './turn.js';
@@ -15,7 +17,10 @@ const MINUTE_MS = 60_000;
 
 interface FeedItem extends TranscriptItem { verdict: Verdict | null }
 interface Stream { onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void }
-interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
+interface Closed { u: ClosedUtterance; pauseAt: number | null; started: boolean }
+interface ClosedUtterance { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }
+/** `queue`: closed utterances not yet handed out, in order; the first may wait for the model check. */
+interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null; queue: Closed[] }
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
   kind: RequestKind; usage: { in: number; out: number } | null;
@@ -43,6 +48,7 @@ export class Meeting {
   private readonly qa: QaPair[] = [];
   private hidden: Run | null = null;
   private confirmTimer: NodeJS.Timeout | null = null;
+  private readonly gate = new CheckGate();
   private visible: Run | null = null;
   private readonly live = new Set<Run>();
   private asks: number[] = [];
@@ -100,6 +106,7 @@ export class Meeting {
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
     if (this.hidden && !this.hidden.confirmed) this.dropPrep('replaced');
+    this.gate.abort();
     if (this.hidden && same(this.hidden)) {
       const run = this.hidden;
       this.hidden = null;
@@ -117,6 +124,7 @@ export class Meeting {
     this.closed = true;
     this.clearConfirmTimer();
     if (this.hidden && !this.hidden.confirmed) this.dropPrep(null);
+    this.gate.abort();
     if (this.hidden?.held) { const h = this.hidden; this.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
@@ -127,30 +135,62 @@ export class Meeting {
   }
 
   private openLane(lane: Lane): LaneRec {
-    const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null };
+    const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null, queue: [] };
     rec.audio = new AudioLane({
       lane, provider: this.deps.speech, model: this.snapshot.models.speech, language: this.snapshot.language,
       terms: this.snapshot.context.terms, config: this.deps.config,
       events: {
         draft: () => { if (lane === 'them') this.onNewWords(); },
         pause: (p) => { rec.pauseAt = Date.now(); if (lane === 'them') this.onPause(rec, p); },
-        utterance: (u) => this.onUtterance(lane, rec, u),
+        utterance: (u) => { rec.queue.push({ u, pauseAt: rec.pauseAt, started: false }); rec.pauseAt = null; this.drain(lane, rec); },
         reconnect: (attempt) => this.emit({ type: 'service', kind: 'lane_reconnect', data: { lane, attempt } }),
       },
     });
     return rec;
   }
 
-  private onUtterance(lane: Lane, rec: LaneRec, u: { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }): void {
-    const pauseAt = rec.pauseAt;
-    rec.pauseAt = null;
+  /** Hands out the closed utterances in order; one waits while the model check of its text runs. */
+  private drain(lane: Lane, rec: LaneRec): void {
+    for (let item = rec.queue[0]; item && !this.closed; item = rec.queue[0]) {
+      if (!item.started) { item.started = true; if (lane === 'them') this.checkOnClose(item); }
+      if (lane === 'them' && this.gate.pendingFor(item.u.text)) return;
+      rec.queue.shift();
+      this.onUtterance(lane, rec, item);
+    }
+  }
+
+  /** Without an early start the check of an uncertain utterance begins when it closes, with its preparation. */
+  private checkOnClose(item: Closed): void {
+    if (this.deps.config.earlyStart || !this.canCheck(item.u.text)) return;
+    this.beginCheck(item.u.text, { speechEnd: item.u.speechEndAt, pause: item.pauseAt ?? undefined, decision: Date.now() });
+  }
+
+  private canCheck(text: string): boolean {
+    return this.autoAnswer && this.deps.config.classifierEnabled && judge(text, this.recentThem()).verdict === 'unsure' && this.gate.answer(text) === null;
+  }
+
+  /** An uncertain utterance: the answer preparation and the model check start together. */
+  private beginCheck(text: string, marks: { speechEnd: number; pause?: number; decision: number }): void {
+    this.startAuto(text, marks, true);
+    const run = this.hidden!;
+    const { classifierTimeoutMs: timeoutMs } = this.deps.config;
+    this.gate.start(text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal }),
+      (yes) => {
+        if (this.hidden !== run || run.confirmed) return;
+        if (yes) run.turn.marks.decision = Date.now(); else this.dropPrep('classifier');
+      },
+      () => { const rec = this.lanes.get('them'); if (rec) this.drain('them', rec); });
+  }
+
+  private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
     const decision = Date.now();
     const prep = lane === 'them' ? this.takePrep(u.text) : null;
     let verdict: Verdict | null = null;
     let questionConfidence = 0;
     if (lane === 'them') {
       const j = judge(u.text, this.recentThem());
-      verdict = j.verdict; questionConfidence = j.confidence;
+      verdict = j.verdict === 'unsure' && this.gate.answer(u.text) === true ? 'question' : j.verdict; questionConfidence = j.confidence;
+      this.gate.forget();
     }
     this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
     capped(this.feed, { lane, text: u.text, verdict });
@@ -210,16 +250,21 @@ export class Meeting {
     if (prep && normalizeText(p.text) === normalizeText(prep.turn.question)) return;
     this.clearConfirmTimer();
     if (prep) this.dropPrep('replaced');
+    this.gate.abort();
     this.confirmTimer = setTimeout(() => { this.confirmTimer = null; rec.audio.commit(); }, this.deps.config.confirmTimerMs);
-    if (!this.autoAnswer || judge(p.text, this.recentThem()).verdict !== 'question') return;
+    if (!this.autoAnswer) return;
     const now = Date.now();
-    this.startAuto(p.text, { speechEnd: p.speechEndAt, pause: now, decision: now }, true);
+    const marks = { speechEnd: p.speechEndAt, pause: now, decision: now };
+    const verdict = judge(p.text, this.recentThem()).verdict;
+    if (verdict === 'question') this.startAuto(p.text, marks, true);
+    else if (this.canCheck(p.text)) this.beginCheck(p.text, marks);
   }
 
   /** New words of the interviewer: the preparation is void. */
   private onNewWords(): void {
     this.clearConfirmTimer();
     if (this.hidden && !this.hidden.confirmed) this.dropPrep('speech');
+    this.gate.abort(); this.gate.forget();
   }
 
   /** The utterance closed: the preparation of the same text is taken for announce, a different one is dropped. */
