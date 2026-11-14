@@ -1,10 +1,21 @@
 import type { Logger } from 'pino';
-import type { CoreApi } from '@ia/shared';
+import type { CoreApi, MeetingEventInput } from '@ia/shared';
 import type { EngineConfig } from '../config.js';
+import type { SpeechProvider } from '../providers/speech.js';
+import type { TextProviders } from '../providers/text.js';
 
-/** Dependencies of the meeting engine; later tasks add providers, the event sink and prompts. */
+export interface EventSink { push(e: MeetingEventInput): void }
+
+/** Placeholder until T17 defines the real type in engine/prompt.ts and moves it there. */
+export interface Prompts { base: string; auto: string; manual: string; screenshot: string; short: string; classifier: string }
+
+/** Dependencies of the meeting engine. */
 export interface EngineDeps {
   core: CoreApi;
+  speech: SpeechProvider;
+  text: TextProviders;
+  sink: EventSink;
+  prompts: Prompts;
   config: EngineConfig;
   log: Logger;
 }

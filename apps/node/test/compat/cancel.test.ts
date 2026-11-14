@@ -4,8 +4,8 @@ import { createVerifier, type Verifier } from '../../src/compat/auth.js';
 import { buildHandlers } from '../../src/compat/handlers/index.js';
 import { loadConfig } from '../../src/config.js';
 import { MemoryCore } from '../../src/core/memory-core.js';
+import { testDeps } from '../helpers/deps.js';
 import { MeetingEngine } from '../../src/engine/engine.js';
-import pino from 'pino';
 import { audioStream, call, startNode } from '../harness.js';
 
 const have = bundleAvailable();
@@ -31,7 +31,7 @@ describe.skipIf(!have)('cancel during token verification', () => {
     const config = loadConfig({});
     const real: Verifier = createVerifier(core);
     const verifier: Verifier = { ...real, verify: async (t) => { await gate; return real.verify(t); } };
-    engine = new MeetingEngine({ core, config: config.engine, log: pino({ level: 'silent' }) });
+    engine = new MeetingEngine(testDeps({ core, config: config.engine }));
     const handlers = buildHandlers(core, config, verifier, engine);
     const watch = (h: any) => (call: any, cb: any) => {
       sawCall();

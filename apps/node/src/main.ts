@@ -7,6 +7,7 @@ import { buildHandlers } from './compat/handlers/index.js';
 import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
 import { MeetingEngine } from './engine/engine.js';
+import { createProviders } from './providers/registry.js';
 import { MemoryCore } from './core/memory-core.js';
 import { HttpCore } from './core/http-core.js';
 import type { CoreApi } from '@ia/shared';
@@ -38,7 +39,14 @@ if (coreUrl === 'memory:') {
   process.exit(1);
 }
 
-const engine = new MeetingEngine({ core, config: cfg.engine, log });
+const providers = createProviders(process.env);
+// stand-ins until the event queue (T22) and the prompt loader (T17) exist
+const engine = new MeetingEngine({
+  core, config: cfg.engine, log,
+  speech: providers.speech, text: providers.text,
+  sink: { push: () => {} },
+  prompts: { base: '', auto: '', manual: '', screenshot: '', short: '', classifier: '' },
+});
 const verifier = createVerifier(core, Date.now, log);
 await verifier.start();
 const grpcServer = createGrpcServer(buildHandlers(core, cfg, verifier, engine, log));

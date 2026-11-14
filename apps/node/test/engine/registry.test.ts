@@ -6,13 +6,14 @@ import { MeetingEngine, EngineError } from '../../src/engine/engine.js';
 import { msg } from '../../src/engine/messages.js';
 import { loadEngineConfig } from '../../src/config.js';
 import { MemoryCore } from '../../src/core/memory-core.js';
+import { testDeps } from '../helpers/deps.js';
 
 describe('MeetingEngine registry', () => {
   let core: MemoryCore;
   let engine: MeetingEngine;
   beforeEach(() => {
     core = new MemoryCore();
-    engine = new MeetingEngine({ core, config: loadEngineConfig({}), log: pino({ level: 'silent' }) });
+    engine = new MeetingEngine(testDeps({ core, config: loadEngineConfig({}) }));
   });
 
   it('новая встреча того же пользователя закрывает прежнюю', async () => {
@@ -95,7 +96,7 @@ describe('MeetingEngine registry', () => {
   it('журнал: открытие, дорожки и закрытие — только идентификаторы', async () => {
     const lines: Record<string, unknown>[] = [];
     const sink = new Writable({ write(chunk, _e, cb) { lines.push(JSON.parse(String(chunk))); cb(); } });
-    const e2 = new MeetingEngine({ core, config: loadEngineConfig({}), log: pino({ level: 'info' }, sink) });
+    const e2 = new MeetingEngine(testDeps({ core, config: loadEngineConfig({}), log: pino({ level: 'info' }, sink) }));
     const a = await e2.openMeeting({ userId: 'u1', title: 'секретное название', autoAnswer: true });
     const h = await e2.attachLane({ meetingId: a.meetingId, userId: 'u1', lane: 'them', onUtterance() {}, onEnd() {} });
     h.close();

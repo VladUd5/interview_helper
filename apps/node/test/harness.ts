@@ -7,7 +7,7 @@ import { createVerifier, type Verifier } from '../src/compat/auth.js';
 import { buildHandlers } from '../src/compat/handlers/index.js';
 import { MemoryCore } from '../src/core/memory-core.js';
 import { MeetingEngine } from '../src/engine/engine.js';
-import pino from 'pino';
+import { testDeps } from './helpers/deps.js';
 
 /** Dependencies of the node; later tasks extend it (core, engine, providers). */
 export type NodeDeps = {
@@ -22,7 +22,7 @@ export async function startNode(overrides: Partial<NodeDeps> = {}) {
   const core = overrides.core ?? new MemoryCore();
   const config = overrides.config ?? loadConfig({});
   const verifier = overrides.verifier ?? createVerifier(core);
-  const engine = overrides.engine ?? new MeetingEngine({ core, config: config.engine, log: pino({ level: 'silent' }) });
+  const engine = overrides.engine ?? new MeetingEngine(testDeps({ core, config: config.engine }));
   await verifier.start();
   const deps: NodeDeps = { core, config, verifier, engine, handlers: buildHandlers(core, config, verifier, engine), ...overrides };
   const conns: { close(): void }[] = [];
