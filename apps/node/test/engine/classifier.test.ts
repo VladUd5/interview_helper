@@ -176,6 +176,22 @@ describe('проверка сомнительных реплик во встре
     expect(out.at(-1)).toMatchObject({ verdict: 'unsure', autoTriggered: false });
     expect(service().at(-1)).toMatchObject({ data: { reason: 'classifier' } });
   });
+  it('текст закрытой реплики отличается от текста паузы, вердикт unsure — проверка на закрытии, прежняя оборвана', async () => {
+    fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
+    const closed = `${UNSURE} и Redis для кеша`;
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
+    piece('them', 'и Redis для кеша'); end('them');
+    const fastCalls = (): typeof fake.calls => fake.calls.filter((c) => c.model === 'fast-model');
+    expect(fastCalls()).toHaveLength(2); expect(fastCalls()[0]!.aborted).toBe(true); expect(fastCalls()[1]!.aborted).toBe(false);
+    expect(fastCalls()[1]!.req.messages[0]!.parts[0]).toMatchObject({ text: closed });
+    expect(service().filter((e) => e.kind === 'prep_cancelled')).toEqual([expect.objectContaining({ data: { reason: 'speech' } })]);
+    expect(out).toHaveLength(0); // the closed utterance waits for the new check
+    await vi.advanceTimersByTimeAsync(300);
+    expect(out.at(-1)).toMatchObject({ text: closed, verdict: 'question', autoTriggered: true });
+    expect(events('request')).toHaveLength(1); expect(events('request')[0]).toMatchObject({ text: closed });
+    const smart = fake.calls.filter((c) => c.model === 'smart-model');
+    expect(smart).toHaveLength(2); expect(smart[0]!.aborted).toBe(true); expect(smart[1]!.aborted).toBe(false);
+  });
   it('закрытие встречи: ожидающая реплика попадает в ленту, проверка оборвана, таймеров нет', async () => {
     fake.behaviors['fast-model'] = { hang: true };
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100); end('them');

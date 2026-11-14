@@ -163,9 +163,17 @@ export class Meeting {
     }
   }
 
-  /** Without an early start the check of an uncertain utterance begins when it closes, with its preparation. */
+  /**
+   * The check of an uncertain utterance that closes. Without an early start it begins here, with its preparation. With
+   * one, the pause already started both, unless the closed text differs from the pause text: then that preparation and
+   * its check are stale and the check starts over for the closed text.
+   */
   private checkOnClose(item: Closed): void {
-    if (this.deps.config.earlyStart || !this.canCheck(item.u.text)) return;
+    if (!this.canCheck(item.u.text)) return;
+    if (this.deps.config.earlyStart) {
+      if (!this.prep.pending || this.prep.isPendingText(item.u.text)) return;
+      this.prep.cancel('speech');
+    }
     this.beginCheck(item.u.text, { speechEnd: item.u.speechEndAt, pause: item.pauseAt ?? undefined, decision: Date.now() });
   }
 

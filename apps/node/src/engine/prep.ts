@@ -26,6 +26,7 @@ export class Prep<R extends PrepRun, C extends Closed> {
   private timer: NodeJS.Timeout | null = null;
   private readonly queue: C[] = [];
   private closed = false;
+  private draining = false;
 
   constructor(private readonly hooks: PrepHooks<R, C>, log?: Logger) { this.gate = new CheckGate(log); }
 
@@ -86,12 +87,16 @@ export class Prep<R extends PrepRun, C extends Closed> {
 
   /** Hands out the closed utterances in order; one waits while the model check of its text runs. */
   drain(): void {
-    for (let item = this.queue[0]; item && !this.closed; item = this.queue[0]) {
-      if (!item.started) { item.started = true; this.hooks.begin(item); }
-      if (this.gate.pendingFor(item.u.text)) return;
-      this.queue.shift();
-      this.hooks.deliver(item);
-    }
+    if (this.draining) return; // a check settled inside `begin` or `deliver`: the running loop looks at the queue again
+    this.draining = true;
+    try {
+      for (let item = this.queue[0]; item && !this.closed; item = this.queue[0]) {
+        if (!item.started) { item.started = true; this.hooks.begin(item); }
+        if (this.gate.pendingFor(item.u.text)) return;
+        this.queue.shift();
+        this.hooks.deliver(item);
+      }
+    } finally { this.draining = false; }
   }
 
   /** The meeting closes: no timer, no check, no preparation stays; returns the utterances that were still waiting. */
