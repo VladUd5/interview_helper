@@ -66,9 +66,6 @@ export class Turn {
     return reader;
   }
 
-  /** A reader has taken this turn at least once. */
-  get pickedUp(): boolean { return this.firstAttachAt !== null; }
-
   canAttach(now: number): boolean {
     if (this.state === 'preparing') return false;
     if (this.state === 'announced') return true;

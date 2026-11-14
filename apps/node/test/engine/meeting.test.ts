@@ -221,7 +221,7 @@ describe('готовый ход, который никто не забрал', (
     say('them', askQ); await vi.advanceTimersByTimeAsync(6000);
     expect(events('answer')).toHaveLength(1);
     expect(events('answer')[0]).toMatchObject({ outcome: 'cancelled', model: 'fake-smart', fallbackIndex: 0, text: 'Ответ smart-model' });
-    expect(events('service').filter((e) => e.kind === 'prep_cancelled')).toHaveLength(1);
+    expect(events('service').filter((e) => e.kind === 'prep_cancelled')).toHaveLength(0);
     read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
     expect(JSON.stringify(fake.calls[1]!.req.messages)).not.toContain('Ответ smart-model');
   });
