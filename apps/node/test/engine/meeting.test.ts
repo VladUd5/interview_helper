@@ -100,6 +100,18 @@ describe('автоответ и запросы', () => {
     read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
     expect(fake.calls).toHaveLength(2); expect(events('request').map((e) => e.kind)).toEqual(['auto', 'ask']);
   });
+  it('автоответ закончился до подключения — «Спросить» в окне получает тот же текст без новой генерации', async () => {
+    say('them', 'Что такое индекс?'); await vi.advanceTimersByTimeAsync(2000);
+    expect(events('answer')).toHaveLength(1);
+    expect(joined(await read(meeting.ask('', [])))).toBe('Ответ smart-model');
+    expect(fake.calls).toHaveLength(1); expect(events('request')).toHaveLength(1);
+  });
+  it('автоответ закончился до подключения — «Спросить» после окна запускает новую генерацию', async () => {
+    say('them', 'Что такое индекс?'); await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(4000);
+    read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(fake.calls).toHaveLength(2); expect(events('request').map((e) => e.kind)).toEqual(['auto', 'ask']);
+  });
   it('собеседник молчал — сообщение, модель не вызывается', async () => {
     expect(joined(await read(meeting.ask('', [])))).toBe('Собеседник пока ничего не спросил.'); expect(fake.calls).toHaveLength(0);
     expect(sink).toHaveLength(0);
@@ -200,5 +212,15 @@ describe('дорожки', () => {
     meeting.ask('Объясни', []); await vi.advanceTimersByTimeAsync(10);
     meeting.close();
     expect(ends).toEqual([null]); expect(fake.calls[0]!.aborted).toBe(true); expect(events('answer')[0]!.outcome).toBe('cancelled');
+  });
+  it('после закрытия «Спросить» отклоняется, дорожка не открывается', () => {
+    meeting.close();
+    const calls = fake.calls.length; const streams = speech.streams('me').length;
+    expect(() => meeting.ask('Объясни', [])).toThrowError(expect.objectContaining({ code: 'session_not_active' }));
+    const ends: unknown[] = [];
+    const h = meeting.attachLane('me', () => {}, (e) => ends.push(e));
+    h.audio(Buffer.alloc(32000)); h.close();
+    expect(ends).toHaveLength(1); expect(ends[0]).toMatchObject({ code: 'session_not_active' });
+    expect(fake.calls).toHaveLength(calls); expect(speech.streams('me')).toHaveLength(streams);
   });
 });

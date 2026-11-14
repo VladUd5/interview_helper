@@ -48,6 +48,10 @@ export class Meeting {
   }
 
   attachLane(lane: Lane, onUtterance: (u: UtteranceOut) => void, onEnd: (err?: EngineError) => void): LaneHandle {
+    if (this.closed) {
+      this.end({ onUtterance, onEnd }, new EngineError('session_not_active', 'Session is not active'));
+      return { audio: () => {}, close: () => {} };
+    }
     let rec = this.lanes.get(lane);
     if (!rec) { rec = this.openLane(lane); this.lanes.set(lane, rec); }
     const lr = rec;
@@ -66,6 +70,7 @@ export class Meeting {
   streamCount(): number { return [...this.lanes.values()].filter((l) => l.stream).length; }
 
   ask(text: string, images: ImageIn[]): AnswerReader {
+    if (this.closed) throw new EngineError('session_not_active', 'Session is not active');
     const now = Date.now();
     this.asks = this.asks.filter((t) => now - t < MINUTE_MS);
     if (this.asks.length >= this.deps.config.asksPerMinute) throw new EngineError('limit', 'Слишком много запросов (limit)');
@@ -74,6 +79,9 @@ export class Meeting {
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
+    if (this.hidden && this.hidden.turn.state === 'finished' && now - (this.hidden.turn.marks.confirm ?? 0) > this.deps.config.announceTtlMs) {
+      this.hidden = null;
+    }
     if (this.hidden && same(this.hidden)) {
       const run = this.hidden;
       this.hidden = null;
@@ -221,7 +229,7 @@ export class Meeting {
     run.turn.finish(outcome, tail);
     run.ac.abort();
     this.live.delete(run);
-    if (this.hidden === run) this.hidden = null;
+    if (this.hidden === run && (outcome === 'cancelled' || outcome === 'superseded')) this.hidden = null;
     if (outcome === 'done' || outcome === 'cut') capped(this.qa, { question: run.turn.question, answer });
     this.emit({
       type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text: answer,
