@@ -1,7 +1,7 @@
 import pino from 'pino';
 import { loadEngineConfig } from '../../src/config.js';
 import { MemoryCore } from '../../src/core/memory-core.js';
-import type { EngineDeps, EventSink } from '../../src/engine/deps.js';
+import { EMPTY_PROMPTS, type EngineDeps, type EventSink } from '../../src/engine/deps.js';
 import { createProviders } from '../../src/providers/registry.js';
 
 /** In-memory sink that keeps what was pushed; stand-in until the real event queue exists. */
@@ -18,7 +18,7 @@ export function testDeps(over: Partial<EngineDeps> = {}): EngineDeps {
     speech: providers.speech,
     text: providers.text,
     sink: memorySink(),
-    prompts: { base: '', auto: '', manual: '', screenshot: '', short: '', classifier: '' },
+    prompts: EMPTY_PROMPTS,
     config: loadEngineConfig({}),
     log: pino({ level: 'silent' }),
     ...over,

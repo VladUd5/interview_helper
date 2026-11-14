@@ -85,9 +85,40 @@ describe('FakeText', () => {
     await expect(collectText(t, 'c')).rejects.toMatchObject({ partial: 'раз ' });
   });
 
-  it('поведение «*» для остальных моделей, дельты склеиваются в текст', async () => {
+  it('дельты склеиваются в текст точно, пробелы сохраняются; «*» для остальных моделей', async () => {
     const t = new FakeText(); t.behaviors = { '*': { text: 'а  б в', firstTokenMs: 0, tokenMs: 0 }, x: { text: 'икс' } };
     expect(await collectText(t, 'any')).toBe('а  б в');
+  });
+
+  it('поведение модели главнее «*»', async () => {
+    const t = new FakeText(); t.behaviors = { '*': { text: 'общий', firstTokenMs: 0 }, x: { text: 'свой', firstTokenMs: 0 } };
+    expect(await collectText(t, 'x')).toBe('свой');
+    expect(await collectText(t, 'y')).toBe('общий');
+  });
+
+  it('failAfterChars режет внутри слова: ровно N знаков', async () => {
+    const t = new FakeText(); t.behaviors = { '*': { failAfterChars: 3, firstTokenMs: 0 } };
+    const deltas: string[] = [];
+    const err = await (async () => { for await (const e of t.stream(req('m'))) if (e.type === 'delta') deltas.push(e.text); })().catch((e) => e);
+    expect(deltas).toEqual(['Отв']);
+    expect(err).toMatchObject({ partial: 'Отв' });
+  });
+
+  it('отмена при tokenMs 0 останавливает дельты и usage', async () => {
+    const t = new FakeText(); t.behaviors = { '*': { firstTokenMs: 0, tokenMs: 0 } };
+    const ac = new AbortController(); const seen: string[] = [];
+    await (async () => {
+      for await (const e of t.stream(req('m', ac.signal))) { seen.push(e.type); ac.abort(); }
+    })().catch(() => {});
+    expect(seen).toEqual(['delta']);
+    expect(t.calls[0]?.aborted).toBe(true);
+  });
+
+  it('запрос, отменённый до чтения, помечен aborted', () => {
+    const t = new FakeText(); const ac = new AbortController();
+    t.stream(req('m', ac.signal)); ac.abort();
+    t.stream(req('m', ac.signal));
+    expect(t.calls.map((c) => c.aborted)).toEqual([true, true]);
   });
 
   it('hang молчит до отмены', async () => {

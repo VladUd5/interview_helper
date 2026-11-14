@@ -6,6 +6,7 @@ import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
 import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
+import { EMPTY_PROMPTS } from './engine/deps.js';
 import { MeetingEngine } from './engine/engine.js';
 import { createProviders } from './providers/registry.js';
 import { MemoryCore } from './core/memory-core.js';
@@ -45,7 +46,7 @@ const engine = new MeetingEngine({
   core, config: cfg.engine, log,
   speech: providers.speech, text: providers.text,
   sink: { push: () => {} },
-  prompts: { base: '', auto: '', manual: '', screenshot: '', short: '', classifier: '' },
+  prompts: EMPTY_PROMPTS,
 });
 const verifier = createVerifier(core, Date.now, log);
 await verifier.start();

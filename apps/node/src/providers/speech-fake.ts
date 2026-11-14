@@ -18,6 +18,7 @@ export class FakeSpeech implements SpeechProvider {
 
   constructor(private readonly script: FakeUtterance[] = []) {}
 
+  /** Every newly opened stream replays the script from byte 0: positions are per connection. */
   open(o: SpeechOpen): FakeSpeechStream {
     const steps = this.script.filter((u) => u.lane === o.lane).flatMap(stepsOf).sort((a, b) => a.atByte - b.atByte);
     const stream = new FakeStream(o, steps);

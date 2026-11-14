@@ -9,6 +9,9 @@ export interface EventSink { push(e: MeetingEventInput): void }
 /** Placeholder until T17 defines the real type in engine/prompt.ts and moves it there. */
 export interface Prompts { base: string; auto: string; manual: string; screenshot: string; short: string; classifier: string }
 
+/** Empty prompts for stand-ins and tests until T17. */
+export const EMPTY_PROMPTS: Prompts = { base: '', auto: '', manual: '', screenshot: '', short: '', classifier: '' };
+
 /** Dependencies of the meeting engine. */
 export interface EngineDeps {
   core: CoreApi;
