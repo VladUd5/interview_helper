@@ -1,16 +1,10 @@
 import { Agent, fetch } from 'undici';
 import {
-  CoreError, type CatalogModelDto, type CoreApi, type CoreErrorCode, type MeetingEvent, type Snapshot, type UserDto,
+  CORE_ERROR_STATUS, CoreError, type CatalogModelDto, type CoreApi, type CoreErrorCode, type MeetingEvent, type Snapshot, type UserDto,
 } from '@ia/shared';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const LONG_TIMEOUT_MS = 10_000;
-
-/** Statuses the core documents for each error code; anything else is treated as the core being unavailable. */
-const STATUS: Partial<Record<CoreErrorCode, number>> = {
-  not_allowed: 403, access_denied: 403, code_already_sent: 409, not_resumable: 409,
-  invalid_code: 400, invalid: 400, not_found: 404,
-};
 
 interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean }
 
@@ -57,7 +51,7 @@ export class HttpCore implements CoreApi {
       return json as T;
     }
     const e = json as { error?: unknown; message?: unknown } | undefined;
-    if (e && typeof e.error === 'string' && STATUS[e.error as CoreErrorCode] === status) {
+    if (e && typeof e.error === 'string' && CORE_ERROR_STATUS[e.error as CoreErrorCode] === status) {
       throw new CoreError(e.error as CoreErrorCode, typeof e.message === 'string' ? e.message : undefined);
     }
     throw new CoreError('unavailable');

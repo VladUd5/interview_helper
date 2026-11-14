@@ -1,9 +1,9 @@
 defaults: {speech: fake-speech, text: fake-smart, vision: fake-vision, fast: fake-fast}
 models:
-  - {key: fake-speech, kind: speech, provider: fake, model: speech, title: Подставная речь}
-  - {key: fake-fast, kind: text, provider: fake, model: fast, title: Подставная быстрая, fallbacks: [fake-smart, fake-backup]}
-  - {key: fake-smart, kind: text, provider: fake, model: smart, title: Подставная умная, reasoning: medium, fallbacks: [fake-fast, fake-backup]}
-  - {key: fake-backup, kind: text, provider: fake, model: backup, title: Подставная запасная, fallbacks: [fake-fast, fake-smart]}
-  - {key: fake-vision, kind: vision, provider: fake, model: vision, title: Подставные скриншоты, fallbacks: [fake-vision-2, fake-vision-3]}
-  - {key: fake-vision-2, kind: vision, provider: fake, model: vision2, title: Подставные скриншоты 2, fallbacks: [fake-vision, fake-vision-3]}
-  - {key: fake-vision-3, kind: vision, provider: fake, model: vision3, title: Подставные скриншоты 3, fallbacks: [fake-vision, fake-vision-2]}
+  - {key: fake-speech, kind: speech, provider: fake, model: speech-model, title: Подставная речь}
+  - {key: fake-fast, kind: text, provider: fake, model: fast-model, title: Подставная быстрая, fallbacks: [fake-smart, fake-backup]}
+  - {key: fake-smart, kind: text, provider: fake, model: smart-model, title: Подставная умная, reasoning: medium, fallbacks: [fake-fast, fake-backup]}
+  - {key: fake-backup, kind: text, provider: fake, model: backup-model, title: Подставная запасная, fallbacks: [fake-fast, fake-smart]}
+  - {key: fake-vision, kind: vision, provider: fake, model: vision-model, title: Подставные скриншоты, fallbacks: [fake-vision-2, fake-vision-3]}
+  - {key: fake-vision-2, kind: vision, provider: fake, model: vision-model-2, title: Подставные скриншоты 2, fallbacks: [fake-vision, fake-vision-3]}
+  - {key: fake-vision-3, kind: vision, provider: fake, model: vision-model-3, title: Подставные скриншоты 3, fallbacks: [fake-vision, fake-vision-2]}

@@ -52,6 +52,14 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       await expect(h.core.confirmLogin(email, wrong)).rejects.toMatchObject({ code: 'invalid_code' });
     });
 
+    it('вход: код с пробелами по краям принимается', async () => {
+      const email = `sp${randomUUID().slice(0, 8)}@example.com`;
+      await h.allow(email);
+      await h.core.startLogin(email);
+      const { user } = await h.core.confirmLogin(email, ` ${await h.codeFor(email)} `);
+      expect(user.email).toBe(email);
+    });
+
     it('язык: по умолчанию ru; set en → get en; set xx → invalid', async () => {
       const { user } = await login();
       expect(await h.core.getLanguage(user.id)).toBe('ru');
@@ -67,6 +75,37 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       expect(await h.core.getContext(user.id)).toEqual({ text: 'про Kafka', terms: [] });
       await h.core.clearContext(user.id);
       expect(await h.core.getContext(user.id)).toEqual({ text: '', terms: [] });
+    });
+
+    it('контекст: NUL вырезается, больше 20 000 знаков — invalid', async () => {
+      const { user } = await login();
+      await h.core.setContextText(user.id, 'про\u0000 Kafka');
+      expect((await h.core.getContext(user.id)).text).toBe('про Kafka');
+      await expect(h.core.setContextText(user.id, 'x'.repeat(20_001))).rejects.toMatchObject({ code: 'invalid' });
+      await h.core.setContextText(user.id, 'x'.repeat(20_000));
+    });
+
+    it('снимок нового пользователя совпадает с каталогом для разработки', async () => {
+      const { user } = await login();
+      const s = await h.core.openMeeting({ userId: user.id, title: '' });
+      const brief = (m: { key: string; provider: string; model: string; reasoning?: string; firstTokenDeadlineMs?: number }) =>
+        ({ key: m.key, provider: m.provider, model: m.model, reasoning: m.reasoning, deadline: m.firstTokenDeadlineMs });
+      expect(s.models.speech).toEqual({ key: 'fake-speech', provider: 'fake', model: 'speech-model' });
+      expect(brief(s.models.text.primary)).toEqual(
+        { key: 'fake-smart', provider: 'fake', model: 'smart-model', reasoning: 'medium', deadline: 3000 });
+      expect(s.models.text.fallbacks.map((m) => m.key)).toEqual(['fake-fast', 'fake-backup']);
+      expect(s.models.text.fallbacks.map((m) => m.model)).toEqual(['fast-model', 'backup-model']);
+      expect(brief(s.models.vision.primary)).toEqual(
+        { key: 'fake-vision', provider: 'fake', model: 'vision-model', reasoning: 'off', deadline: 3000 });
+      expect(s.models.vision.fallbacks.map((m) => m.key)).toEqual(['fake-vision-2', 'fake-vision-3']);
+      expect(brief(s.models.fast)).toEqual({ key: 'fake-fast', provider: 'fake', model: 'fast-model', reasoning: 'off', deadline: 3000 });
+    });
+
+    it('catalog отдаёт запасные модели как в каталоге для разработки', async () => {
+      const list = await h.core.catalog();
+      const by = (k: string) => list.find((m) => m.key === k);
+      expect(by('fake-smart')).toMatchObject({ model: 'smart-model', reasoning: 'medium', fallbacks: ['fake-fast', 'fake-backup'] });
+      expect(by('fake-fast')?.fallbacks).toEqual(['fake-smart', 'fake-backup']);
     });
 
     it('openMeeting возвращает снимок с тремя видами моделей и двумя запасными у текста', async () => {
@@ -99,6 +138,15 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       await h.core.pushEvents([e2, e1]);
       const { events } = await h.core.resumeMeeting(m.meetingId);
       expect(events.map((e) => e.id)).toEqual([e1.id, e2.id]);
+    });
+
+    it('реплика с NUL принимается, resume отдаёт её без NUL', async () => {
+      const { user } = await login();
+      const m = await h.core.openMeeting({ userId: user.id, title: '' });
+      const e = { ...utterance(m.meetingId, 1000), text: 'при\u0000вет' };
+      await h.core.pushEvents([e]);
+      const { events } = await h.core.resumeMeeting(m.meetingId);
+      expect(events.map((x) => (x as { text: string }).text)).toEqual(['привет']);
     });
 
     it('события неизвестной встречи отбрасываются, service-события в resume не попадают', async () => {

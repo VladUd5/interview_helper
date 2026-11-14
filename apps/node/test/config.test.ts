@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, loadEngineConfig } from '../src/config.js';
+import { coreStartupError, loadConfig, loadEngineConfig } from '../src/config.js';
 
 describe('config', () => {
   it('пустые значения переменных дают значения по умолчанию', () => {
@@ -28,5 +28,13 @@ describe('config', () => {
     expect(c.engine.showTracker).toBe(false);
     expect(c.engine.pauseMs).toBe(50);
     expect(c.engine.earlyStart).toBe(true);
+  });
+  it('CORE_URL по http без NODE_SECRET — отказ запуска одной строкой', () => {
+    const msg = coreStartupError({ CORE_URL: 'http://core:8090', NODE_SECRET: '' });
+    expect(msg).toContain('NODE_SECRET');
+    expect(msg).not.toContain('\n');
+    expect(coreStartupError({ CORE_URL: 'http://core:8090' })).toBe(msg);
+    expect(coreStartupError({ CORE_URL: 'http://core:8090', NODE_SECRET: 's' })).toBeUndefined();
+    expect(coreStartupError({ CORE_URL: 'memory:' })).toBeUndefined();
   });
 });

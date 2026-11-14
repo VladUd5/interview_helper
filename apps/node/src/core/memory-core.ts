@@ -16,13 +16,30 @@ export interface MemoryCoreOptions {
 
 interface MeetingRec { snapshot: Snapshot; open: boolean }
 
-const text = (key: string, model: string, reasoning: TextModel['reasoning'] = 'off'): TextModel =>
-  ({ key, provider: 'fake', model, reasoning, firstTokenDeadlineMs: 3000 });
+/** Mirrors config/catalog.dev.yaml (model names are defined here and copied there), so both cores give the same snapshots. */
+const CATALOG: CatalogModelDto[] = ([
+  ['fake-speech', 'speech', 'speech-model', 'Подставная речь', 'off', []],
+  ['fake-fast', 'text', 'fast-model', 'Подставная быстрая', 'off', ['fake-smart', 'fake-backup']],
+  ['fake-smart', 'text', 'smart-model', 'Подставная умная', 'medium', ['fake-fast', 'fake-backup']],
+  ['fake-backup', 'text', 'backup-model', 'Подставная запасная', 'off', ['fake-fast', 'fake-smart']],
+  ['fake-vision', 'vision', 'vision-model', 'Подставные скриншоты', 'off', ['fake-vision-2', 'fake-vision-3']],
+  ['fake-vision-2', 'vision', 'vision-model-2', 'Подставные скриншоты 2', 'off', ['fake-vision', 'fake-vision-3']],
+  ['fake-vision-3', 'vision', 'vision-model-3', 'Подставные скриншоты 3', 'off', ['fake-vision', 'fake-vision-2']],
+] as const).map(([key, kind, model, title, reasoning, fallbacks]) => ({
+  key, kind, provider: 'fake', model, title, reasoning, fallbacks: [...fallbacks],
+  firstTokenDeadlineMs: 3000, enabled: true, medianFirstTokenMs: null,
+}));
+
+const text = (key: string): TextModel => {
+  const m = CATALOG.find((c) => c.key === key)!;
+  return { key, provider: m.provider, model: m.model, reasoning: m.reasoning, firstTokenDeadlineMs: m.firstTokenDeadlineMs };
+};
 
 const CODE_RESEND_MS = 60_000;
 const CODE_TTL_MS = 10 * 60_000;
 const CODE_MAX_WRONG = 5;
 const RESUME_EVENTS = 200;
+const MAX_CONTEXT_CHARS = 20_000;
 const MAX_FILE_BYTES = 10_485_760;
 const FILE_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png' };
 
@@ -126,14 +143,19 @@ export class MemoryCore implements CoreApi {
   async getLanguage(userId: string): Promise<string> { this.check(); return this.languages.get(userId) ?? 'ru'; }
   async setLanguage(userId: string, language: string): Promise<void> {
     this.check();
-    if (language !== 'ru' && language !== 'en') throw new CoreError('invalid', 'unknown language');
+    if (language !== 'ru' && language !== 'en') throw new CoreError('invalid', 'Язык должен быть ru или en');
     this.languages.set(userId, language);
   }
   async getContext(userId: string): Promise<{ text: string; terms: string[] }> {
     this.check();
     return { text: this.contexts.get(userId) ?? '', terms: [] };
   }
-  async setContextText(userId: string, t: string): Promise<void> { this.check(); this.contexts.set(userId, t); }
+  async setContextText(userId: string, t: string): Promise<void> {
+    this.check();
+    const clean = t.replaceAll('\u0000', '');
+    if (clean.length > MAX_CONTEXT_CHARS) throw new CoreError('invalid', 'Контекст слишком длинный. Не больше 20 000 знаков');
+    this.contexts.set(userId, clean);
+  }
   async clearContext(userId: string): Promise<void> { this.check(); this.contexts.delete(userId); }
 
   async openMeeting(a: { userId: string; title: string }): Promise<Snapshot> {
@@ -151,15 +173,9 @@ export class MemoryCore implements CoreApi {
       context: await this.getContext(a.userId),
       models: {
         speech: { key: 'fake-speech', provider: 'fake', model: 'speech-model' },
-        text: {
-          primary: text('fake-smart', 'smart-model'),
-          fallbacks: [text('fake-fast', 'fast-model'), text('fake-backup', 'backup-model')],
-        },
-        vision: {
-          primary: text('fake-vision', 'vision-model'),
-          fallbacks: [text('fake-vision-2', 'vision-model-2'), text('fake-vision-3', 'vision-model-3')],
-        },
-        fast: text('fake-fast', 'fast-model'),
+        text: { primary: text('fake-smart'), fallbacks: [text('fake-fast'), text('fake-backup')] },
+        vision: { primary: text('fake-vision'), fallbacks: [text('fake-vision-2'), text('fake-vision-3')] },
+        fast: text('fake-fast'),
       },
       settings: { dualAnswer: false },
       ...this.snapshotOverrides,
@@ -189,7 +205,8 @@ export class MemoryCore implements CoreApi {
   async pushEvents(events: MeetingEvent[]): Promise<void> {
     this.check();
     this.batches.push(events);
-    for (const e of events) {
+    for (const raw of events) {
+      const e = JSON.parse(JSON.stringify(raw).replaceAll('\\u0000', '')) as MeetingEvent;
       if (!this.meetings.has(e.meetingId) || this.seenEventIds.has(e.id)) continue;
       this.seenEventIds.add(e.id);
       this.events.push(e);
@@ -215,18 +232,8 @@ export class MemoryCore implements CoreApi {
 
   async catalog(): Promise<CatalogModelDto[]> {
     this.check();
-    const row = (key: string, kind: CatalogModelDto['kind'], model: string, fallbacks: string[]): CatalogModelDto => ({
-      key, kind, provider: 'fake', model, title: key, reasoning: 'off', fallbacks,
-      firstTokenDeadlineMs: 3000, enabled: true, medianFirstTokenMs: null,
-    });
-    return [
-      row('fake-speech', 'speech', 'speech-model', []),
-      row('fake-smart', 'text', 'smart-model', ['fake-fast', 'fake-backup']),
-      row('fake-fast', 'text', 'fast-model', []),
-      row('fake-backup', 'text', 'backup-model', []),
-      row('fake-vision', 'vision', 'vision-model', ['fake-vision-2', 'fake-vision-3']),
-      row('fake-vision-2', 'vision', 'vision-model-2', []),
-      row('fake-vision-3', 'vision', 'vision-model-3', []),
-    ].filter((m) => !this.disabledModels.has(m.key));
+    return CATALOG
+      .map((m) => ({ ...m, fallbacks: [...m.fallbacks] }))
+      .filter((m) => !this.disabledModels.has(m.key));
   }
 }

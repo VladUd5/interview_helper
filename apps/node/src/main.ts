@@ -1,6 +1,6 @@
 import * as grpc from '@grpc/grpc-js';
 import pino from 'pino';
-import { loadConfig } from './config.js';
+import { coreStartupError, loadConfig } from './config.js';
 import { createGrpcServer } from './compat/server.js';
 import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
@@ -11,6 +11,11 @@ import { MemoryCore } from './core/memory-core.js';
 import { HttpCore } from './core/http-core.js';
 import type { CoreApi } from '@ia/shared';
 
+const startupError = coreStartupError();
+if (startupError) {
+  console.error(startupError);
+  process.exit(1);
+}
 const cfg = loadConfig();
 const log = pino({ level: cfg.logLevel });
 setErrorLogger(log);

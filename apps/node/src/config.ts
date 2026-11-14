@@ -86,3 +86,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NodeConfig {
     quickActionsFile: path.resolve(repoRoot(), env.QUICK_ACTIONS_FILE?.trim() || 'config/quick-actions.yaml'),
   };
 }
+
+/** One-line reason why the node must not start with this core setting, or undefined when it may. */
+export function coreStartupError(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const url = env.CORE_URL ?? '';
+  return /^https?:\/\//.test(url) && !env.NODE_SECRET
+    ? 'NODE_SECRET не задан. Он нужен при CORE_URL=http, иначе ядро отклонит все запросы узла'
+    : undefined;
+}
