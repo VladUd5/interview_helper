@@ -122,15 +122,17 @@ describe('автоответ и запросы', () => {
   });
   it('автоответ закончился до подключения — «Спросить» в окне получает тот же текст без новой генерации', async () => {
     say('them', 'Что такое индекс?'); await vi.advanceTimersByTimeAsync(2000);
-    expect(events('answer')).toHaveLength(1);
+    expect(events('answer')).toHaveLength(0); // held back until a client takes the turn or the window passes
     expect(joined(await read(meeting.ask('', [])))).toBe('Ответ smart-model');
     expect(fake.calls).toHaveLength(1); expect(events('request')).toHaveLength(1);
+    expect(events('answer')).toHaveLength(1);
   });
   it('автоответ закончился до подключения — «Спросить» после окна запускает новую генерацию', async () => {
     say('them', 'Что такое индекс?'); await vi.advanceTimersByTimeAsync(2000);
     await vi.advanceTimersByTimeAsync(4000);
     read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
     expect(fake.calls).toHaveLength(2); expect(events('request').map((e) => e.kind)).toEqual(['auto', 'ask']);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['cancelled', 'done']);
   });
   it('собеседник молчал — сообщение, модель не вызывается', async () => {
     expect(joined(await read(meeting.ask('', [])))).toBe('Собеседник пока ничего не спросил.'); expect(fake.calls).toHaveLength(0);
@@ -213,6 +215,69 @@ describe('автоответ и запросы', () => {
   });
 });
 
+describe('готовый ход, который никто не забрал', () => {
+  const askQ = 'Что такое индекс?';
+  it('окно прошло — один answer cancelled, в следующий запрос он не попадает', async () => {
+    say('them', askQ); await vi.advanceTimersByTimeAsync(6000);
+    expect(events('answer')).toHaveLength(1);
+    expect(events('answer')[0]).toMatchObject({ outcome: 'cancelled', model: 'fake-smart', fallbackIndex: 0, text: 'Ответ smart-model' });
+    read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(JSON.stringify(fake.calls[1]!.req.messages)).not.toContain('Ответ smart-model');
+  });
+  it('клиент подключился в окне — один answer done с clientFirst', async () => {
+    say('them', askQ); await vi.advanceTimersByTimeAsync(2000);
+    expect(joined(await read(meeting.ask('', [])))).toBe('Ответ smart-model');
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(fake.calls).toHaveLength(1); expect(events('answer')).toHaveLength(1);
+    const a = events('answer')[0]!;
+    expect(a.outcome).toBe('done'); expect(a.marks.clientFirst).toBeDefined(); expect(a.marks.modelFirst! <= a.marks.clientFirst!).toBe(true);
+    read(meeting.ask('Дальше', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(JSON.stringify(fake.calls[1]!.req.messages)).toContain('Ответ smart-model');
+  });
+  it('вытеснен текстовым запросом — superseded, затем ответ нового хода', async () => {
+    say('them', askQ); await vi.advanceTimersByTimeAsync(2000);
+    read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['superseded', 'done']);
+  });
+  it('вытеснен новым автоответом — cancelled, и без qa', async () => {
+    say('them', askQ); await vi.advanceTimersByTimeAsync(2000);
+    say('them', 'Что такое транзакция?'); await vi.advanceTimersByTimeAsync(2000);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['cancelled']);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['cancelled', 'cancelled']);
+  });
+  it('закрытие встречи — cancelled, таймеров не остаётся', async () => {
+    say('them', askQ); await vi.advanceTimersByTimeAsync(2000);
+    meeting.close();
+    expect(events('answer').map((e) => e.outcome)).toEqual(['cancelled']);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(events('answer')).toHaveLength(1);
+  });
+});
+
+describe('сбой модели', () => {
+  it('основная упала, ответила запасная — warn без текста и служебное событие provider_error', async () => {
+    const warns: Record<string, unknown>[] = [];
+    meeting.close();
+    const log = pino({ level: 'warn' }, { write: (l: string) => { warns.push(JSON.parse(l)); } });
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log,
+    };
+    meeting = new Meeting({ snapshot, autoAnswer: true, deps }); attach(meeting);
+    fake.behaviors['smart-model'] = { failBeforeFirst: true };
+    const r = read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(joined(await r)).toBe('Ответ fast-model');
+    const svc = sink.filter((e) => e.type === 'service' && e.kind === 'provider_error');
+    expect(svc).toHaveLength(1);
+    expect(svc[0]).toMatchObject({ data: { model: 'fake-smart', fallbackIndex: 0, error: expect.any(String) } });
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toMatchObject({ model: 'fake-smart', fallbackIndex: 0 });
+    expect(JSON.stringify(warns)).not.toContain('Объясни');
+  });
+});
+
 describe('дорожки', () => {
   it('разрыв с распознаванием попадает в ленту служебным событием', () => {
     speech.streams('them')[0]!.emit({ kind: 'closed', error: new Error('net') });
@@ -223,6 +288,20 @@ describe('дорожки', () => {
     meeting.close(); speech = new FakeSpeech(); meeting = build(); const ends: unknown[] = [];
     meeting.attachLane('me', () => {}, (e) => ends.push(e ?? null)); meeting.attachLane('me', () => {}, () => {});
     expect(ends).toEqual([null]); expect(meeting.streamCount()).toBe(1); expect(speech.streams('me')).toHaveLength(1);
+  });
+  it('замена потока отбрасывает придержанный нечётный байт старого потока', () => {
+    meeting.close(); speech = new FakeSpeech(); meeting = build();
+    const a = meeting.attachLane('me', () => {}, () => {});
+    const written: Buffer[] = [];
+    const stream = speech.streams('me')[0]!; const orig = stream.write.bind(stream);
+    stream.write = (b: Buffer) => { written.push(Buffer.from(b)); orig(b); };
+    a.audio(Buffer.alloc(3201, 1));
+    const b = meeting.attachLane('me', () => {}, () => {});
+    b.audio(Buffer.alloc(3200, 2));
+    const all = Buffer.concat(written);
+    expect(all.length).toBe(6400);
+    expect(all.subarray(0, 3200).every((x) => x === 1)).toBe(true);
+    expect(all.subarray(3200).every((x) => x === 2)).toBe(true);
   });
   it('закрытие встречи завершает потоки без ошибки и обрывает ходы', async () => {
     fake.behaviors['smart-model'] = { hang: true };

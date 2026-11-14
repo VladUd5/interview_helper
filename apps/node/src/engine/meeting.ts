@@ -19,6 +19,8 @@ interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | n
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
   kind: RequestKind; usage: { in: number; out: number } | null;
+  /** A finished hidden turn nobody has taken yet: its answer event and qa entry wait for the announce window. */
+  held: { outcome: AnswerOutcome; text: string } | null; holdTimer: NodeJS.Timeout | null;
 }
 
 type WithoutMeeting<T> = T extends unknown ? Omit<T, 'meetingId'> : never;
@@ -58,7 +60,7 @@ export class Meeting {
     const old = lr.stream;
     const stream: Stream = { onUtterance, onEnd };
     lr.stream = stream;
-    if (old) this.end(old);
+    if (old) { lr.audio.resetInput(); this.end(old); }
     return {
       audio: (pcm) => lr.audio.write(pcm),
       close: () => { if (lr.stream === stream) { lr.stream = null; } },
@@ -79,9 +81,6 @@ export class Meeting {
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
-    if (this.hidden && this.hidden.turn.state === 'finished' && now - (this.hidden.turn.marks.confirm ?? 0) > this.deps.config.announceTtlMs) {
-      this.hidden = null;
-    }
     if (this.hidden && same(this.hidden)) {
       const run = this.hidden;
       this.hidden = null;
@@ -97,6 +96,7 @@ export class Meeting {
   close(err?: EngineError): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.hidden?.held) { const h = this.hidden; this.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
   }
@@ -160,7 +160,7 @@ export class Meeting {
   }
 
   private startAuto(question: string, marks: { speechEnd: number; pause?: number; decision: number }): void {
-    if (this.hidden) this.finish(this.hidden, 'cancelled');
+    if (this.hidden) this.displaceHidden('cancelled');
     const run = this.newRun('auto', question, 'preparing');
     Object.assign(run.turn.marks, marks);
     this.hidden = run;
@@ -173,7 +173,7 @@ export class Meeting {
   private start(kind: 'ask' | 'text', question: string, now: number): AnswerReader {
     const run = this.newRun(kind, question, 'streaming');
     run.turn.marks.decision = now;
-    if (this.hidden) { const h = this.hidden; this.hidden = null; this.finish(h, 'superseded'); }
+    if (this.hidden) this.displaceHidden('superseded');
     const reader = this.makeVisible(run);
     this.requestEvent(run);
     this.generation(run);
@@ -184,12 +184,43 @@ export class Meeting {
     const prev = this.visible;
     this.visible = run;
     if (prev && prev !== run) this.finish(prev, 'superseded');
-    return run.turn.attach();
+    const reader = run.turn.attach();
+    if (run.held) this.releaseHeld(run);
+    return reader;
+  }
+
+  /** The hidden turn is replaced by another one before anyone took it. */
+  private displaceHidden(outcome: 'cancelled' | 'superseded'): void {
+    const h = this.hidden!;
+    this.hidden = null;
+    if (h.held) this.settleHeld(h, outcome);
+    else this.finish(h, outcome);
+  }
+
+  /** A reader took a held turn: its answer goes out with the real outcome, after the attach set the client mark. */
+  private releaseHeld(run: Run): void {
+    const h = run.held!;
+    this.clearHold(run);
+    if (h.outcome === 'done' || h.outcome === 'cut') capped(this.qa, { question: run.turn.question, answer: h.text });
+    this.pushAnswer(run, h.outcome, h.text);
+  }
+
+  /** A held turn ends without a reader: the answer event goes out with `outcome`, no qa entry. */
+  private settleHeld(run: Run, outcome: AnswerOutcome): void {
+    const h = run.held!;
+    this.clearHold(run);
+    if (this.hidden === run) this.hidden = null;
+    this.pushAnswer(run, outcome, h.text);
+  }
+
+  private clearHold(run: Run): void {
+    run.held = null;
+    if (run.holdTimer) { clearTimeout(run.holdTimer); run.holdTimer = null; }
   }
 
   private newRun(kind: RequestKind, question: string, state: 'preparing' | 'streaming'): Run {
     const run: Run = {
-      kind, ac: new AbortController(), model: this.snapshot.models.text.primary.key, fallbackIndex: 0, usage: null,
+      kind, ac: new AbortController(), model: this.snapshot.models.text.primary.key, fallbackIndex: 0, usage: null, held: null, holdTimer: null,
       turn: new Turn({ kind, question, state, config: this.deps.config, onAbandoned: () => this.finish(run, 'cancelled') }),
     };
     this.live.add(run);
@@ -208,11 +239,16 @@ export class Meeting {
       question: turn.question, images: [], prompts: this.deps.prompts, config: this.deps.config,
     });
     void generate({
-      choice: this.snapshot.models.text, body, providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: false,
+      choice: this.snapshot.models.text, body, providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline,
       hooks: {
         onRequest: (m, i) => { run.model = m.key; run.fallbackIndex = i; turn.marks.request = Date.now(); },
         onFirst: () => { turn.marks.modelFirst = Date.now(); },
         onDelta: (t) => turn.push(t),
+        onFailure: (m, i, err) => {
+          const error = err instanceof Error ? err.constructor.name : typeof err;
+          this.deps.log.warn({ meetingId: this.id, model: m.key, fallbackIndex: i, error }, 'text model failed');
+          this.emit({ type: 'service', kind: 'provider_error', data: { model: m.key, fallbackIndex: i, error } });
+        },
       },
     }).then((r) => {
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;
@@ -229,10 +265,21 @@ export class Meeting {
     run.turn.finish(outcome, tail);
     run.ac.abort();
     this.live.delete(run);
-    if (this.hidden === run && (outcome === 'cancelled' || outcome === 'superseded')) this.hidden = null;
+    if (this.hidden === run && outcome !== 'cancelled' && outcome !== 'superseded') {
+      // nobody has taken the announced turn: hold the answer back until a reader attaches or the window passes
+      run.held = { outcome, text: answer };
+      const left = (run.turn.marks.confirm ?? Date.now()) + this.deps.config.announceTtlMs - Date.now();
+      run.holdTimer = setTimeout(() => { run.holdTimer = null; this.settleHeld(run, 'cancelled'); }, Math.max(0, left));
+      return;
+    }
+    if (this.hidden === run) this.hidden = null;
     if (outcome === 'done' || outcome === 'cut') capped(this.qa, { question: run.turn.question, answer });
+    this.pushAnswer(run, outcome, answer);
+  }
+
+  private pushAnswer(run: Run, outcome: AnswerOutcome, text: string): void {
     this.emit({
-      type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text: answer,
+      type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text,
       outcome, marks: { ...run.turn.marks }, usage: run.usage,
     });
   }

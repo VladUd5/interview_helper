@@ -27,11 +27,13 @@ type CloseReason = 'user' | 'node';
 export class MeetingEngine {
   private meetings = new Map<string, MeetingRec>();
   private byUser = new Map<string, string>();
+  private stopped = false;
 
   constructor(private deps: EngineDeps) {}
 
   async openMeeting(a: { userId: string; title: string; autoAnswer: boolean; resumeId?: string }):
     Promise<{ meetingId: string; startedAt: number }> {
+    this.checkRunning();
     await this.closeActiveMeeting(a.userId);
     if (this.meetings.size >= this.deps.config.maxMeetings) {
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
@@ -71,6 +73,7 @@ export class MeetingEngine {
   }
 
   async setAutoAnswer(a: { meetingId: string; userId: string; on: boolean }): Promise<void> {
+    this.checkRunning();
     this.get(a.meetingId, a.userId).meeting.setAutoAnswer(a.on);
   }
 
@@ -78,6 +81,7 @@ export class MeetingEngine {
     meetingId: string; userId: string; lane: Lane;
     onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void;
   }): Promise<LaneHandle> {
+    this.checkRunning();
     const rec = this.get(a.meetingId, a.userId);
     let ended = false;
     const detached = (reason: string): void => {
@@ -102,8 +106,16 @@ export class MeetingEngine {
   }
 
   async ask(a: { meetingId: string; userId: string; text: string; images: ImageIn[] }): Promise<AnswerReader> {
+    this.checkRunning();
     const rec = this.get(a.meetingId, a.userId);
-    const reader = rec.meeting.ask(a.text, a.images);
+    const inner = rec.meeting.ask(a.text, a.images);
+    // the engine keeps a reader only while it is being read: a finished or closed one leaves the set
+    const reader: AnswerReader = {
+      async *[Symbol.asyncIterator]() {
+        try { yield* inner; } finally { rec.readers.delete(reader); }
+      },
+      close: () => { rec.readers.delete(reader); inner.close(); },
+    };
     rec.readers.add(reader);
     return reader;
   }
@@ -113,11 +125,16 @@ export class MeetingEngine {
   }
 
   async shutdown(): Promise<void> {
+    this.stopped = true;
     // meetings stay open in the core: after a restart the node resumes them from there
     for (const [id, rec] of [...this.meetings]) {
       this.release(id, rec, new EngineError('restarting', 'Server is restarting'));
       this.deps.log.info({ meetingId: id, userId: rec.userId, reason: 'restarting' }, 'meeting released');
     }
+  }
+
+  private checkRunning(): void {
+    if (this.stopped) throw new EngineError('restarting', 'Server is restarting');
   }
 
   private get(meetingId: string, userId: string): MeetingRec {

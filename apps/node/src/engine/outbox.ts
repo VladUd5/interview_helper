@@ -42,6 +42,7 @@ export class Outbox implements EventSink {
     this.stopping = true;
     this.clearTimer();
     this.backoff = false;
+    this.failures = 0; // the stop ladder always starts at 1 s
     if (this.queue.length === 0 && !this.running) return;
     const deadline = Date.now() + STOP_CAP_MS;
     let cap: NodeJS.Timeout | undefined;

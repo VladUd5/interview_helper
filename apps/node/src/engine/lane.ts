@@ -65,6 +65,16 @@ export class AudioLane {
     else this.keepOffline(Buffer.from(buf), at);
   }
 
+  /** Forgets the half sample held from the previous client stream; the next stream starts on a sample boundary. */
+  resetInput(): void {
+    this.held = null;
+  }
+
+  /** Size of the arrival-time table (for tests). */
+  tableSize(): number {
+    return this.table.length;
+  }
+
   commit(): void {
     this.closeUtterance();
   }
@@ -154,10 +164,9 @@ export class AudioLane {
       }
       case 'draft':
         this.failures = 0;
-        this.clearWatchdog();
         if (s.text !== this.draft) {
           this.draft = s.text;
-          if (s.text) this.events.draft(s.text);
+          if (s.text) { this.clearWatchdog(); this.events.draft(s.text); }
         }
         return;
       case 'piece':
@@ -194,9 +203,17 @@ export class AudioLane {
       const startSec = pieces[0]!.startSec;
       const endSec = pieces[pieces.length - 1]!.endSec;
       this.events.utterance({ text, confidence, startSec, endSec, speechEndAt: this.arrivalAt(endSec) });
+      this.trimTable(endSec);
     } else if (draft) {
       this.events.utterance({ text: draft, confidence: 0, startSec: 0, endSec: 0, speechEndAt: this.arrivalAt(undefined) });
     }
+  }
+
+  /** The next utterance cannot end before this one did: drop the entries before its end, keep the last one as the fallback. */
+  private trimTable(endSec: number): void {
+    const bytes = endSec * BYTES_PER_SEC;
+    const keep = this.table.findIndex((e) => e.pos >= bytes);
+    this.table = keep === -1 ? this.table.slice(-1) : this.table.slice(keep);
   }
 
   /** Arrival time of the audio at `endSec` of the current connection; undefined means the latest audio. */

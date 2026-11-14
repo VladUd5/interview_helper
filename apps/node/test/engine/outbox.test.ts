@@ -118,6 +118,16 @@ describe('Outbox', () => {
     expect(logged).not.toContain('will retry');
     expect(vi.getTimerCount()).toBe(0);
   });
+  it('stop начинает лесенку с 1 с, даже если до него было много неудач', async () => {
+    core.failing = true; box.push(ev('a'));
+    await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000 + 8000 + 100); // four failed attempts, the next pause is 16 s
+    expect(box.size()).toBe(1);
+    const recoverAt = Date.now() + 1500;
+    const orig = core.pushEvents.bind(core);
+    core.pushEvents = async (e) => { core.failing = Date.now() < recoverAt; return orig(e); };
+    const p = box.stop(); await vi.advanceTimersByTimeAsync(5000); await p;
+    expect(core.events).toHaveLength(1); expect(box.size()).toBe(0);
+  });
   it('invalid: пачка отбрасывается без повторов, число событий в журнале без текста', async () => {
     const warn = vi.fn();
     const b = new Outbox({ core, config: cfg, log: { warn, error: warn } as any });

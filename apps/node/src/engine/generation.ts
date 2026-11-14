@@ -1,7 +1,14 @@
 import type { TextChoice, TextModel } from '@ia/shared';
 import type { ChatMessage, TextProviders } from '../providers/text.js';
 
-export interface GenerationHooks { onRequest(model: TextModel, index: number): void; onFirst(): void; onDelta(text: string): void }
+export interface GenerationHooks {
+  onRequest(model: TextModel, index: number): void;
+  onFirst(): void;
+  onDelta(text: string): void;
+  /** A model failed or returned nothing before its first fragment (not called on abort). */
+  onFailure?(model: TextModel, index: number, err: unknown): void;
+}
+export class EmptyStreamError extends Error {}
 export interface GenerationResult {
   outcome: 'done' | 'cut' | 'failed' | 'aborted'; model: string; fallbackIndex: number;
   usage: { in: number; out: number } | null;
@@ -29,13 +36,15 @@ export async function generate(a: {
           a.hooks.onDelta(ev.text);
         } else usage = { in: ev.in, out: ev.out };
       }
-    } catch {
+    } catch (err) {
       if (a.signal.aborted) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
       if (first) return { outcome: 'cut', model: m.key, fallbackIndex: index, usage: null };
+      a.hooks.onFailure?.(m, index, err);
       continue;
     }
     if (a.signal.aborted) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
     if (first) return { outcome: 'done', model: m.key, fallbackIndex: index, usage };
+    a.hooks.onFailure?.(m, index, new EmptyStreamError('empty stream'));
   }
   return { outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null };
 }

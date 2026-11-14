@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadEngineConfig } from '../../src/config.js';
 import { MemoryCore } from '../../src/core/memory-core.js';
-import { MeetingEngine } from '../../src/engine/engine.js';
+import { MeetingEngine, type AnswerReader } from '../../src/engine/engine.js';
+import { Meeting } from '../../src/engine/meeting.js';
 import { memorySink, testDeps } from '../helpers/deps.js';
 
 describe('MeetingEngine limits, auto-close and service events', () => {
@@ -14,7 +15,7 @@ describe('MeetingEngine limits, auto-close and service events', () => {
     core = new MemoryCore(); sink = memorySink();
     engine = new MeetingEngine(testDeps({ core, sink, config: loadEngineConfig({}) }));
   });
-  afterEach(async () => { await engine.shutdown(); vi.useRealTimers(); });
+  afterEach(async () => { await engine.shutdown(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it('41-я встреча отклоняется', async () => {
     for (let i = 0; i < 40; i++) await engine.openMeeting({ userId: 'u' + i, title: 't', autoAnswer: true });
@@ -62,5 +63,33 @@ describe('MeetingEngine limits, auto-close and service events', () => {
   it('исключённый из списка получает access_denied', async () => {
     core.deny('u9');
     await expect(engine.openMeeting({ userId: 'u9', title: 't', autoAnswer: true })).rejects.toMatchObject({ code: 'access_denied' });
+  });
+  it('закончившиеся читатели ответа не копятся: остановка не закрывает их повторно', async () => {
+    const closes = vi.fn();
+    const readers: AnswerReader[] = [];
+    vi.spyOn(Meeting.prototype, 'ask').mockImplementation(() => {
+      const r: AnswerReader = { async *[Symbol.asyncIterator]() { yield 'x'; }, close: closes };
+      readers.push(r);
+      return r;
+    });
+    const { meetingId } = await engine.openMeeting({ userId: 'u1', title: 't', autoAnswer: true });
+    const finished = await engine.ask({ meetingId, userId: 'u1', text: 'a', images: [] });
+    for await (const part of finished) void part;
+    const closed = await engine.ask({ meetingId, userId: 'u1', text: 'b', images: [] });
+    closed.close();
+    const open = await engine.ask({ meetingId, userId: 'u1', text: 'c', images: [] });
+    expect(closes).toHaveBeenCalledTimes(1); // only the explicit close() of the second reader, passed through
+    await engine.shutdown();
+    expect(closes).toHaveBeenCalledTimes(2); // the shutdown closed just the reader that was still open
+    void open;
+  });
+  it('после начала остановки открытие, подключение дорожки, запрос и автоответ отклоняются как restarting', async () => {
+    const { meetingId } = await engine.openMeeting({ userId: 'u1', title: 't', autoAnswer: true });
+    await engine.shutdown();
+    const restarting = { code: 'restarting', message: 'Server is restarting' };
+    await expect(engine.openMeeting({ userId: 'u2', title: 't', autoAnswer: true })).rejects.toMatchObject(restarting);
+    await expect(engine.attachLane({ meetingId, userId: 'u1', lane: 'me', onUtterance() {}, onEnd() {} })).rejects.toMatchObject(restarting);
+    await expect(engine.ask({ meetingId, userId: 'u1', text: 'a', images: [] })).rejects.toMatchObject(restarting);
+    await expect(engine.setAutoAnswer({ meetingId, userId: 'u1', on: false })).rejects.toMatchObject(restarting);
   });
 });

@@ -114,6 +114,9 @@ export function collect(stream: any): Promise<{ text: string; error: any }> {
   });
 }
 
+/** A stream the test or the server already closed: writing to it is expected to fail, any other write error is a real one. */
+const gone = (st: any): boolean => Boolean(st.destroyed || st.writableEnded || st.writableFinished);
+
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** Resolves when the stream ended; error is null on a normal end. */
@@ -179,10 +182,10 @@ export async function session(opts: SessionOpts = {}) {
       const lane = speaker === 'user' ? 'me' : 'them';
       const lead = Math.max(0, ...(opts.script ?? []).filter((u) => u.lane === lane)
         .map((u) => u.atSec + 0.3 * u.text.split(/\s+/).filter(Boolean).length));
-      try { st.write(chunk({ sessionId: id, speaker, data: Buffer.alloc(Math.round(lead * 32_000)) })); } catch { return; }
+      try { st.write(chunk({ sessionId: id, speaker, data: Buffer.alloc(Math.round(lead * 32_000)) })); } catch (e) { if (gone(st)) return; throw e; }
       for (let i = 0; i < Math.round(sec * 10); i++) {
         if (st.destroyed || st.writableEnded) return;
-        try { st.write(chunk({ sessionId: id, speaker, data: Buffer.alloc(3200) })); } catch { return; }
+        try { st.write(chunk({ sessionId: id, speaker, data: Buffer.alloc(3200) })); } catch (e) { if (gone(st)) return; throw e; }
         await sleep(100);
       }
     },

@@ -111,6 +111,12 @@ describe('сторож', () => {
     emit({ kind: 'pause' }); emit({ kind: 'draft', text: 'в' });
     vi.advanceTimersByTime(5000); expect(utterances).toHaveLength(0);
   });
+  it('тот же или пустой черновик после паузы сторожа не отменяет', () => {
+    piece('а'); emit({ kind: 'draft', text: 'в' }); emit({ kind: 'pause' });
+    emit({ kind: 'draft', text: 'в' }); emit({ kind: 'draft', text: '' });
+    vi.advanceTimersByTime(1999); expect(utterances).toHaveLength(0);
+    vi.advanceTimersByTime(1); expect(utterances).toHaveLength(1);
+  });
   it('close отменяет все таймеры', () => {
     piece('а'); emit({ kind: 'pause' });
     emit({ kind: 'closed' });
@@ -148,6 +154,17 @@ describe('время прихода звука', () => {
     expect(last().bytes).toBe(3202);
     piece('x', 0, 0.1); emit({ kind: 'utterance_end' });
     expect(utterances[0]!.speechEndAt).toBe(2_000);
+  });
+});
+
+describe('таблица времени прихода', () => {
+  it('после закрытых реплик остаётся ограниченной, поиск для следующих верен', () => {
+    for (let i = 0; i < 60; i++) {
+      for (let j = 0; j < 10; j++) { vi.setSystemTime(1_000 + i * 1000 + j * 100); lane.write(Buffer.alloc(3200)); }
+      piece('x', i, i + 0.5); emit({ kind: 'utterance_end' });
+    }
+    expect(lane.tableSize()).toBeLessThan(20);
+    for (const [i, u] of utterances.entries()) expect(u.speechEndAt).toBe(1_000 + i * 1000 + 400);
   });
 });
 
@@ -232,10 +249,10 @@ describe('переподключение', () => {
     const s2 = speech.streams('them')[1]!;
     expect(s2.bytes).toBe(32000 * 5);
     expect(s2.bytes % 2).toBe(0);
-    s2.emit({ kind: 'piece', text: 'x', confidence: 1, startSec: 4.5, endSec: 4.9 }); s2.emit({ kind: 'utterance_end' });
-    expect(utterances[0]!.speechEndAt).toBe(3_000);
     s2.emit({ kind: 'piece', text: 'y', confidence: 1, startSec: 0, endSec: 0.1 }); s2.emit({ kind: 'utterance_end' });
-    expect(utterances[1]!.speechEndAt).toBe(2_000);
+    expect(utterances[0]!.speechEndAt).toBe(2_000);
+    s2.emit({ kind: 'piece', text: 'x', confidence: 1, startSec: 4.5, endSec: 4.9 }); s2.emit({ kind: 'utterance_end' });
+    expect(utterances[1]!.speechEndAt).toBe(3_000);
     lane.write(Buffer.alloc(1));        // придержанный байт жив после разрыва: пара с этим
     expect(s2.bytes).toBe(32000 * 5 + 2);
   });

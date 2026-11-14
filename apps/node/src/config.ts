@@ -67,7 +67,7 @@ export interface NodeConfig {
 }
 
 /** Repository root: the nearest parent directory holding proto/interview.proto. */
-function repoRoot(): string {
+export function repoRoot(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
   for (;;) {
     if (fs.existsSync(path.join(dir, 'proto', 'interview.proto'))) return dir;

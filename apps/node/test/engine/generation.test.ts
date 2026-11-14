@@ -15,18 +15,20 @@ describe('generate', () => {
   beforeEach(() => { vi.useFakeTimers(); fake = new FakeText(); ac = new AbortController(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  async function run(c: TextChoice = choice): Promise<{ result: GenerationResult; text: string; requests: [string, number][]; firsts: number }> {
+  async function run(c: TextChoice = choice): Promise<{ result: GenerationResult; text: string; requests: [string, number][]; firsts: number; failures: [string, number, string][] }> {
     let text = '';
+    const failures: [string, number, string][] = [];
     let firsts = 0;
     const requests: [string, number][] = [];
     const p = generate({
       choice: c, body: { system: 's', messages: [{ role: 'user', parts: [{ type: 'text', text: 'q' }] }] },
       providers: () => fake, signal: ac.signal, raceOnDeadline: false,
-      hooks: { onRequest: (m, i) => requests.push([m.key, i]), onFirst: () => { firsts++; }, onDelta: (t) => { text += t; } },
+      hooks: { onRequest: (m, i) => requests.push([m.key, i]), onFirst: () => { firsts++; }, onDelta: (t) => { text += t; },
+        onFailure: (m, i, err) => failures.push([m.key, i, (err as Error).constructor.name]) },
     });
     await vi.runAllTimersAsync();
     const result = await p;
-    return { result, text, requests, firsts };
+    return { result, text, requests, firsts, failures };
   }
 
   it('основная отвечает', async () => {
@@ -70,5 +72,19 @@ describe('generate', () => {
     fake.behaviors['smart-model'] = { failBeforeFirst: true };
     const r = await run(same);
     expect(r.result).toMatchObject({ outcome: 'done', model: 'fake-backup', fallbackIndex: 2 }); expect(fake.calls.map((c) => c.model)).toEqual(['smart-model', 'smart-model', 'backup-model']);
+  });
+  it('onFailure: один вызов на каждую упавшую модель, пустой ответ тоже', async () => {
+    fake.behaviors['smart-model'] = { failBeforeFirst: true }; fake.behaviors['fast-model'] = { empty: true };
+    const r = await run();
+    expect(r.result).toMatchObject({ outcome: 'done', model: 'fake-backup' });
+    expect(r.failures.map(([k, i]) => [k, i])).toEqual([['fake-smart', 0], ['fake-fast', 1]]);
+    expect(r.failures.every(([, , name]) => typeof name === 'string' && name !== '')).toBe(true);
+  });
+  it('onFailure не вызывается при отмене и при обрыве после первых слов', async () => {
+    fake.behaviors['smart-model'] = { hang: true };
+    const p = run(); await vi.advanceTimersByTimeAsync(100); ac.abort();
+    expect((await p).failures).toEqual([]);
+    ac = new AbortController(); fake.behaviors['smart-model'] = { text: 'раз два три', failAfterChars: 4 };
+    expect((await run()).failures).toEqual([]);
   });
 });
