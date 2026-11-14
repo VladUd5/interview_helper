@@ -2,7 +2,7 @@ import type { Db } from './db.js';
 import { loadCoreConfig } from './config.js';
 
 export async function addSamples(
-  db: Db, source: 'probe' | 'answer', samples: { model: string; firstTokenMs: number; at: number }[],
+  db: Pick<Db, 'query'>, source: 'probe' | 'answer', samples: { model: string; firstTokenMs: number; at: number }[],
 ): Promise<void> {
   if (samples.length === 0) return;
   await db.query(

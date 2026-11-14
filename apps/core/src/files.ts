@@ -1,24 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile as readDisk, writeFile } from 'node:fs/promises';
+import { mkdir, rm, readFile as readDisk, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CoreError } from '@ia/shared';
 import type { Db } from './db.js';
+import { isUuid } from './ids.js';
 
 const MAX_BYTES = 10_485_760;
 const EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png' };
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function saveFile(db: Db, dir: string, a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
   const ext = EXT[a.mime];
   if (!ext) throw new CoreError('invalid', 'Допустимы только изображения jpeg и png');
   if (a.data.length > MAX_BYTES) throw new CoreError('invalid', 'Файл слишком большой. Не больше 10 МБ');
-  const meeting = UUID.test(a.meetingId) ? await db.query('select 1 from meetings where id = $1', [a.meetingId]) : null;
+  const meeting = isUuid(a.meetingId) ? await db.query('select 1 from meetings where id = $1', [a.meetingId]) : null;
   if (!meeting?.rowCount) throw new CoreError('not_found', 'Встреча не найдена');
   const key = `${a.meetingId}/${randomUUID()}.${ext}`;
   const path = join(dir, key);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, a.data);
-  await db.query('insert into files (key, meeting_id, mime, size) values ($1, $2, $3, $4)', [key, a.meetingId, a.mime, a.data.length]);
+  try {
+    await db.query('insert into files (key, meeting_id, mime, size) values ($1, $2, $3, $4)', [key, a.meetingId, a.mime, a.data.length]);
+  } catch (e) {
+    await rm(path, { force: true });
+    throw e;
+  }
   return { key };
 }
 

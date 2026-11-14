@@ -54,4 +54,25 @@ describe('meetings', () => {
     await closeMeeting(db, a.meetingId, 'user', plus(2));
     expect(await row(db, a.meetingId)).toMatchObject({ close_reason: 'node' });
   });
+  it('одновременные открытия оставляют одну активную встречу', async () => {
+    await Promise.all([1, 2, 3].map((i) => openMeeting(db, { userId, title: `m${i}`, now: plus(i) })));
+    expect(await listActive(db)).toHaveLength(1);
+  });
+  it('одновременные продолжение и закрытие пользователем оставляют встречу в согласованном состоянии', async () => {
+    const a = await openMeeting(db, { userId, title: 'a', now: t0 });
+    await closeSilent(db, plus(2 * 3600 + 1), 2 * 3600 * 1000);
+    await Promise.allSettled([resumeMeeting(db, a.meetingId, plus(7300)), closeMeeting(db, a.meetingId, 'user', plus(7300))]);
+    const r = await row(db, a.meetingId);
+    // either order is valid, but the state must be consistent
+    expect([{ state: r.state, reason: r.close_reason, ended: r.ended_at === null }]).toSatisfy((x: any[]) =>
+      (x[0].state === 'active' && x[0].reason === null && x[0].ended) || (x[0].state === 'closed' && x[0].reason === 'user'));
+    expect((await listActive(db)).length).toBe(r.state === 'active' ? 1 : 0);
+  });
+  it('одновременные продолжения и открытие оставляют одну активную встречу', async () => {
+    const a = await openMeeting(db, { userId, title: 'a', now: t0 });
+    await closeSilent(db, plus(2 * 3600 + 1), 2 * 3600 * 1000);
+    await Promise.allSettled([resumeMeeting(db, a.meetingId, plus(7300)), openMeeting(db, { userId, title: 'b', now: plus(7301) }),
+      resumeMeeting(db, a.meetingId, plus(7302))]);
+    expect(await listActive(db)).toHaveLength(1);
+  });
 });

@@ -74,4 +74,10 @@ describe('events', () => {
     await ingestEvents(db, [answer(m, { model: 'fake-smart', request: 1000, modelFirst: 1900, outcome: 'cut' })], t0);
     expect((await db.query('select 1 from latency_samples')).rowCount).toBe(0);
   });
+  it('сбой при записи замера откатывает и события', async () => {
+    const m = await open();
+    const bad = answer(m, { model: 'fake-smart', request: 0, modelFirst: 5e12, outcome: 'done' });
+    await expect(ingestEvents(db, [bad], t0)).rejects.toThrow();
+    expect(await meetingFeed(db, m)).toEqual([]);
+  });
 });

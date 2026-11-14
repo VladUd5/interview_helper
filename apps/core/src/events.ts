@@ -1,11 +1,11 @@
 import type { MeetingEvent } from '@ia/shared';
 import type { Db } from './db.js';
 import { addSamples } from './latency.js';
+import { isUuid } from './ids.js';
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function ingestEvents(db: Db, events: MeetingEvent[], now: Date): Promise<{ accepted: number }> {
-  const valid = events.filter((e) => UUID.test(e.id) && UUID.test(e.meetingId));
+  const valid = events.filter((e) => isUuid(e.id) && isUuid(e.meetingId));
   if (valid.length === 0) return { accepted: 0 };
   const known = new Set<string>(
     (await db.query('select id from meetings where id = any($1::uuid[])', [[...new Set(valid.map((e) => e.meetingId))]]))
@@ -17,24 +17,35 @@ export async function ingestEvents(db: Db, events: MeetingEvent[], now: Date): P
     const { id: _i, meetingId: _m, at: _a, type: _t, ...rest } = e;
     return JSON.stringify(rest);
   };
-  const inserted = await db.query(
-    `insert into meeting_events (id, meeting_id, at, type, payload)
-     select id, meeting_id, to_timestamp(at / 1000.0), type, payload::jsonb
-     from unnest($1::uuid[], $2::uuid[], $3::float8[], $4::text[], $5::text[]) as t(id, meeting_id, at, type, payload)
-     on conflict (id) do nothing returning id`,
-    [fresh.map((e) => e.id), fresh.map((e) => e.meetingId), fresh.map((e) => e.at), fresh.map((e) => e.type), fresh.map(payload)]);
-  const added = new Set<string>(inserted.rows.map((r) => r.id));
+  const client = await db.connect();
+  let added: Set<string>;
+  try {
+    await client.query('begin');
+    const inserted = await client.query(
+      `insert into meeting_events (id, meeting_id, at, type, payload)
+       select id, meeting_id, to_timestamp(at / 1000.0), type, payload::jsonb
+       from unnest($1::uuid[], $2::uuid[], $3::float8[], $4::text[], $5::text[]) as t(id, meeting_id, at, type, payload)
+       on conflict (id) do nothing returning id`,
+      [fresh.map((e) => e.id), fresh.map((e) => e.meetingId), fresh.map((e) => e.at), fresh.map((e) => e.type), fresh.map(payload)]);
+    added = new Set<string>(inserted.rows.map((r) => r.id));
 
-  await db.query('update meetings set last_event_at = greatest(last_event_at, $2) where id = any($1::uuid[])',
-    [[...new Set(fresh.map((e) => e.meetingId))], now]);
+    await client.query('update meetings set last_event_at = greatest(last_event_at, $2) where id = any($1::uuid[])',
+      [[...new Set(fresh.map((e) => e.meetingId))], now]);
 
-  const samples = fresh.flatMap((e) => {
-    if (e.type !== 'answer' || !added.has(e.id.toLowerCase()) || e.outcome !== 'done') return [];
-    const { request, modelFirst } = e.marks;
-    return request !== undefined && modelFirst !== undefined
-      ? [{ model: e.model, firstTokenMs: modelFirst - request, at: e.at }] : [];
-  });
-  if (samples.length > 0) await addSamples(db, 'answer', samples);
+    const samples = fresh.flatMap((e) => {
+      if (e.type !== 'answer' || !added.has(e.id.toLowerCase()) || e.outcome !== 'done') return [];
+      const { request, modelFirst } = e.marks;
+      return request !== undefined && modelFirst !== undefined
+        ? [{ model: e.model, firstTokenMs: modelFirst - request, at: e.at }] : [];
+    });
+    if (samples.length > 0) await addSamples(client, 'answer', samples);
+    await client.query('commit');
+  } catch (e) {
+    await client.query('rollback');
+    throw e;
+  } finally {
+    client.release();
+  }
   return { accepted: added.size };
 }
 

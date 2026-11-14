@@ -1,10 +1,16 @@
+import type { PoolClient } from 'pg';
 import { CoreError, type MeetingEvent, type Snapshot } from '@ia/shared';
 import type { Db } from './db.js';
 import { isAllowed } from './auth/codes.js';
 import { buildSnapshot } from './snapshot.js';
 import { feed } from './events.js';
+import { isUuid } from './ids.js';
 
 const RESUME_EVENTS = 200;
+
+const closeActive = (c: PoolClient, userId: string, now: Date) => c.query(
+  `update meetings set state = 'closed', close_reason = 'user', ended_at = $2 where user_id = $1 and state = 'active'`,
+  [userId, now]);
 
 export async function openMeeting(db: Db, a: { userId: string; title: string; now: Date }): Promise<Snapshot> {
   const user = await db.query('select email from users where id = $1', [a.userId]);
@@ -14,9 +20,8 @@ export async function openMeeting(db: Db, a: { userId: string; title: string; no
   const client = await db.connect();
   try {
     await client.query('begin');
-    await client.query(
-      `update meetings set state = 'closed', close_reason = 'user', ended_at = $2 where user_id = $1 and state = 'active'`,
-      [a.userId, a.now]);
+    await client.query('select 1 from users where id = $1 for update', [a.userId]);
+    await closeActive(client, a.userId, a.now);
     await client.query(
       `insert into meetings (id, user_id, title, started_at, state, last_event_at) values ($1, $2, $3, $4, 'active', $4)`,
       [id, a.userId, a.title, a.now]);
@@ -32,28 +37,39 @@ export async function openMeeting(db: Db, a: { userId: string; title: string; no
 
 export async function resumeMeeting(db: Db, meetingId: string, now: Date): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {
   const notResumable = new CoreError('not_resumable', 'Встречу нельзя продолжить');
-  if (!UUID.test(meetingId)) throw notResumable;
-  const { rows } = await db.query('select user_id, state, close_reason from meetings where id = $1', [meetingId]);
-  const m = rows[0];
-  if (!m || (m.state === 'closed' && m.close_reason !== 'silence')) throw notResumable;
-  if (m.state === 'closed') {
-    // Resuming a meeting must not leave the user with two active ones.
-    await db.query(
-      `update meetings set state = 'closed', close_reason = 'user', ended_at = $2 where user_id = $1 and state = 'active'`,
-      [m.user_id, now]);
-    await db.query(
-      `update meetings set state = 'active', close_reason = null, ended_at = null, last_event_at = $2 where id = $1`,
-      [meetingId, now]);
+  if (!isUuid(meetingId)) throw notResumable;
+  const found = await db.query('select user_id from meetings where id = $1', [meetingId]);
+  if (!found.rows[0]) throw notResumable;
+  const userId = found.rows[0].user_id as string;
+  const client = await db.connect();
+  try {
+    await client.query('begin');
+    await client.query('select 1 from users where id = $1 for update', [userId]);
+    const { rows } = await client.query('select state, close_reason from meetings where id = $1 for update', [meetingId]);
+    const m = rows[0];
+    if (!m || (m.state === 'closed' && m.close_reason !== 'silence')) throw notResumable;
+    if (m.state === 'closed') {
+      // Resuming must not leave the user with two active meetings.
+      await closeActive(client, userId, now);
+      await client.query(
+        `update meetings set state = 'active', close_reason = null, ended_at = null, last_event_at = $2
+         where id = $1 and state = 'closed' and close_reason = 'silence'`,
+        [meetingId, now]);
+    }
+    await client.query('commit');
+  } catch (e) {
+    await client.query('rollback');
+    throw e;
+  } finally {
+    client.release();
   }
-  const snapshot = await buildSnapshot(db, m.user_id, meetingId);
+  const snapshot = await buildSnapshot(db, userId, meetingId);
   return { snapshot, events: await feed(db, meetingId, RESUME_EVENTS) };
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /** Repeated close is harmless: only an active meeting changes. */
 export async function closeMeeting(db: Db, meetingId: string, reason: 'user' | 'node' | 'silence', now: Date): Promise<void> {
-  if (!UUID.test(meetingId)) return;
+  if (!isUuid(meetingId)) return;
   await db.query(
     `update meetings set state = 'closed', close_reason = $2, ended_at = $3 where id = $1 and state = 'active'`,
     [meetingId, reason, now]);
