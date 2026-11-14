@@ -55,4 +55,8 @@ describe('catalog in database', () => {
   it('setEnabled: неизвестный ключ — not_found', async () => {
     await expect(setEnabled(db, 'nope', false)).rejects.toMatchObject({ code: 'not_found' });
   });
+  it('модель по умолчанию выключить нельзя', async () => {
+    await expect(setEnabled(db, 'fake-smart', false)).rejects.toMatchObject({ code: 'invalid' });
+    expect((await listCatalog(db)).find((m) => m.key === 'fake-smart')!.enabled).toBe(true);
+  });
 });

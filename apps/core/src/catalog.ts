@@ -102,6 +102,9 @@ export async function listCatalog(db: Db, opts: { enabledOnly?: boolean } = {}):
 }
 
 export async function setEnabled(db: Db, key: string, enabled: boolean): Promise<void> {
+  if (!enabled && (await db.query('select 1 from app_defaults where model_key = $1', [key])).rowCount) {
+    throw new CoreError('invalid', 'Модель по умолчанию нельзя выключить');
+  }
   const r = await db.query('update catalog_models set enabled = $2 where key = $1', [key, enabled]);
   if (!r.rowCount) throw new CoreError('not_found');
 }
