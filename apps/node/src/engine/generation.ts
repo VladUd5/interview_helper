@@ -134,52 +134,89 @@ interface DualArgs {
   providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean;
 }
 
+export class ShortTimeoutError extends Error {}
+
 /**
  * A short answer from the fast model and a detailed one (`generate`) start together. The short fragments go out
  * first; the detailed ones wait for the short answer to end, then follow after DUAL_SEPARATOR (none when the short
- * answer failed or was empty). The result is the detailed one's, except that a failed detailed answer after a short
- * text is `cut`. The outcome is decided only once both calls have ended; the external signal aborts both.
+ * answer produced no text). The short call has its own AbortController and is bounded by the fast model's
+ * `firstTokenDeadlineMs`, both for the first fragment and for every gap between fragments; expiry aborts it and
+ * counts as a failure. Any short failure is reported as `hooks.onFailure(model, -1, err)`. The result is the
+ * detailed one's, except that a failed detailed answer after a short text is `cut`. Both calls always settle before
+ * this returns or rethrows: an error in one aborts the other, and the external signal aborts both (held detailed
+ * fragments are then discarded, nothing is delivered after the abort).
+ * `hooks.onFirst` can fire twice: with index -1 for the short answer, then for the detailed winner.
  */
 export async function generateDual(a: DualArgs): Promise<GenerationResult> {
   const { hooks } = a;
-  let first = false; let shortText = false; let shortEnded = false; let held: string[] = [];
+  let first = false; let shortText = false; let shortEnded = false; let stopped = false; let held: string[] = [];
+  const shortCtrl = new AbortController(); const detailedCtrl = new AbortController();
+  const onExternal = (): void => { shortCtrl.abort(); detailedCtrl.abort(); };
+  if (a.signal.aborted) onExternal(); else a.signal.addEventListener('abort', onExternal, { once: true });
   const firstFragment = (m: TextModel, index: number): void => { if (!first) { first = true; hooks.onFirst(m, index); } };
-  const flush = (): void => {
-    for (const t of held) hooks.onDelta(t);
-    held = [];
-  };
 
   const short = async (): Promise<void> => {
-    const m = a.short.model;
+    const m = a.short.model; const sig = shortCtrl.signal;
+    let timedOut = false; let failure: unknown;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { timedOut = true; shortCtrl.abort(); }, m.firstTokenDeadlineMs);
+    };
     try {
+      arm();
       const stream = a.providers(m.provider).stream({
         model: m.model, reasoning: m.reasoning, system: a.short.body.system, messages: a.short.body.messages,
-        maxTokens: a.short.body.maxTokens, signal: a.signal,
+        maxTokens: a.short.body.maxTokens, signal: sig,
       });
       for await (const ev of stream) {
+        if (sig.aborted) break;
         if (ev.type !== 'delta') continue;
-        if (a.signal.aborted) break;
-        firstFragment(m, -1); shortText = true;
+        arm(); firstFragment(m, -1); shortText = true;
         hooks.onDelta(ev.text);
       }
-      if (!shortText && !a.signal.aborted) hooks.onFailure?.(m, -1, new EmptyStreamError('empty stream'));
+      if (!shortText && !sig.aborted) failure = new EmptyStreamError('empty stream');
     } catch (err) {
-      if (!a.signal.aborted && !shortText) hooks.onFailure?.(m, -1, err);
+      if (!sig.aborted) failure = err;
+    } finally {
+      clearTimeout(timer);
     }
+    if (a.signal.aborted || stopped) { held = []; shortEnded = true; return; }
+    if (timedOut) failure = new ShortTimeoutError('short answer missed its deadline');
+    if (failure !== undefined) hooks.onFailure?.(m, -1, failure);
     shortEnded = true;
-    if (shortText && !a.signal.aborted) hooks.onDelta(DUAL_SEPARATOR);
-    flush();
+    if (shortText) hooks.onDelta(DUAL_SEPARATOR);
+    const out = held; held = [];
+    for (const t of out) hooks.onDelta(t);
   };
 
-  const detailed = generate({
-    choice: a.main.choice, body: a.main.body, providers: a.providers, signal: a.signal, raceOnDeadline: a.raceOnDeadline,
-    hooks: {
-      ...hooks,
-      onFirst: (m, i) => { first = true; hooks.onFirst(m, i); },
-      onDelta: (t) => { if (shortEnded) hooks.onDelta(t); else held.push(t); },
-    },
-  });
-  const [, result] = await Promise.all([short(), detailed]);
-  if (result.outcome === 'failed' && shortText) return { ...result, outcome: 'cut' };
-  return result;
+  type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+  const shortDone: Promise<Outcome<void>> = short().then(
+    () => ({ ok: true as const, value: undefined }),
+    (error: unknown) => { detailedCtrl.abort(); return { ok: false as const, error }; },
+  );
+  let detailedStarted: Promise<GenerationResult>;
+  try {
+    detailedStarted = generate({
+      choice: a.main.choice, body: a.main.body, providers: a.providers, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
+      hooks: {
+        ...hooks,
+        onFirst: (m, i) => { first = true; hooks.onFirst(m, i); },
+        onDelta: (t) => {
+          if (a.signal.aborted) return;
+          if (shortEnded) hooks.onDelta(t); else held.push(t);
+        },
+      },
+    });
+  } catch (error) { detailedStarted = Promise.reject(error); }
+  const detailedDone: Promise<Outcome<GenerationResult>> = detailedStarted.then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => { stopped = true; shortCtrl.abort(); return { ok: false as const, error }; },
+  );
+  const [s, d] = await Promise.all([shortDone, detailedDone]);
+  a.signal.removeEventListener('abort', onExternal);
+  if (!d.ok) throw d.error;
+  if (!s.ok) throw s.error;
+  if (d.value.outcome === 'failed' && shortText) return { ...d.value, outcome: 'cut' };
+  return d.value;
 }
