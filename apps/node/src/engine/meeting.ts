@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { AnswerOutcome, Lane, MeetingEvent, MeetingEventInput, RequestKind, Snapshot, Verdict } from '@ia/shared';
+import type { AnswerOutcome, Lane, MeetingEvent, MeetingEventInput, RequestKind, Snapshot, TextModel, Verdict } from '@ia/shared';
 import { classify } from './classifier.js';
 import { judge, normalizeText } from './detector.js';
 import type { EngineDeps } from './deps.js';
 import { EngineError, type AnswerReader, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
-import { generate } from './generation.js';
+import { generate, generateDual } from './generation.js';
 import { AudioLane } from './lane.js';
 import { Prep, type Closed } from './prep.js';
 import { msg } from './messages.js';
@@ -313,25 +313,38 @@ export class Meeting {
 
   private generation(run: Run): void {
     const { turn } = run;
-    const body = buildRequest({
-      kind: run.kind === 'text' ? 'manual' : 'auto', snapshot: this.snapshot,
-      transcript: this.feed.map(({ lane, text }) => ({ lane, text })), qa: [...this.qa],
+    const req = {
+      snapshot: this.snapshot, transcript: this.feed.map(({ lane, text }) => ({ lane, text })), qa: [...this.qa],
       question: turn.question, images: [], prompts: this.deps.prompts, config: this.deps.config,
-    });
+    };
+    const body = buildRequest({ ...req, kind: run.kind === 'text' ? 'manual' : 'auto' });
     const starts: number[] = [];
-    void generate({
-      choice: this.snapshot.models.text, body, providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline,
-      hooks: {
-        onRequest: (m, i) => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
-        onFirst: (m, i) => { run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; turn.marks.modelFirst = Date.now(); },
-        onDelta: (t) => turn.push(t),
-        onFailure: (m, i, err) => {
-          const error = err instanceof Error ? err.constructor.name : typeof err;
-          this.deps.log.warn({ meetingId: this.id, model: m.key, fallbackIndex: i, error }, 'text model failed');
-          this.emit({ type: 'service', kind: 'provider_error', data: { model: m.key, fallbackIndex: i, error } });
-        },
+    const hooks = {
+      onRequest: (m: TextModel, i: number): void => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
+      onFirst: (m: TextModel, i: number): void => {
+        // index -1 is the short answer of a dual turn: only the first-fragment mark is its business
+        if (i >= 0) { run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; }
+        turn.marks.modelFirst ??= Date.now();
       },
-    }).then((r) => {
+      onDelta: (t: string): void => turn.push(t),
+      onFailure: (m: TextModel, i: number, err: unknown): void => {
+        const error = err instanceof Error ? err.constructor.name : typeof err;
+        this.deps.log.warn({ meetingId: this.id, model: m.key, fallbackIndex: i, error }, 'text model failed');
+        this.emit({ type: 'service', kind: 'provider_error', data: { model: m.key, fallbackIndex: i, error } });
+      },
+    };
+    const common = { providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
+    const dual = this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
+    void (dual
+      ? generateDual({
+        ...common, main: { choice: this.snapshot.models.text, body },
+        short: {
+          model: this.snapshot.models.fast,
+          body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },
+        },
+      })
+      : generate({ ...common, choice: this.snapshot.models.text, body })
+    ).then((r) => {
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;
       if (r.outcome === 'done') this.finish(run, 'done');
       else if (r.outcome === 'cut') this.finish(run, 'cut', msg(this.snapshot.language, 'cut'));

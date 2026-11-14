@@ -125,3 +125,61 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
   }
   return { outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null };
 }
+
+export const DUAL_SEPARATOR = '\n\n---\n\n';
+
+interface DualArgs {
+  short: { model: TextModel; body: { system: string; messages: ChatMessage[]; maxTokens: number } };
+  main: { choice: TextChoice; body: { system: string; messages: ChatMessage[] } };
+  providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean;
+}
+
+/**
+ * A short answer from the fast model and a detailed one (`generate`) start together. The short fragments go out
+ * first; the detailed ones wait for the short answer to end, then follow after DUAL_SEPARATOR (none when the short
+ * answer failed or was empty). The result is the detailed one's, except that a failed detailed answer after a short
+ * text is `cut`. The outcome is decided only once both calls have ended; the external signal aborts both.
+ */
+export async function generateDual(a: DualArgs): Promise<GenerationResult> {
+  const { hooks } = a;
+  let first = false; let shortText = false; let shortEnded = false; let held: string[] = [];
+  const firstFragment = (m: TextModel, index: number): void => { if (!first) { first = true; hooks.onFirst(m, index); } };
+  const flush = (): void => {
+    for (const t of held) hooks.onDelta(t);
+    held = [];
+  };
+
+  const short = async (): Promise<void> => {
+    const m = a.short.model;
+    try {
+      const stream = a.providers(m.provider).stream({
+        model: m.model, reasoning: m.reasoning, system: a.short.body.system, messages: a.short.body.messages,
+        maxTokens: a.short.body.maxTokens, signal: a.signal,
+      });
+      for await (const ev of stream) {
+        if (ev.type !== 'delta') continue;
+        if (a.signal.aborted) break;
+        firstFragment(m, -1); shortText = true;
+        hooks.onDelta(ev.text);
+      }
+      if (!shortText && !a.signal.aborted) hooks.onFailure?.(m, -1, new EmptyStreamError('empty stream'));
+    } catch (err) {
+      if (!a.signal.aborted && !shortText) hooks.onFailure?.(m, -1, err);
+    }
+    shortEnded = true;
+    if (shortText && !a.signal.aborted) hooks.onDelta(DUAL_SEPARATOR);
+    flush();
+  };
+
+  const detailed = generate({
+    choice: a.main.choice, body: a.main.body, providers: a.providers, signal: a.signal, raceOnDeadline: a.raceOnDeadline,
+    hooks: {
+      ...hooks,
+      onFirst: (m, i) => { first = true; hooks.onFirst(m, i); },
+      onDelta: (t) => { if (shortEnded) hooks.onDelta(t); else held.push(t); },
+    },
+  });
+  const [, result] = await Promise.all([short(), detailed]);
+  if (result.outcome === 'failed' && shortText) return { ...result, outcome: 'cut' };
+  return result;
+}
