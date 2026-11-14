@@ -1,0 +1,204 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
+import type { CoreApi, MeetingEvent, MeetingEventInput, Snapshot, TextModel } from '@ia/shared';
+import { loadEngineConfig } from '../../src/config.js';
+import { EMPTY_PROMPTS, type EngineDeps } from '../../src/engine/deps.js';
+import type { AnswerReader, LaneHandle, UtteranceOut } from '../../src/engine/engine.js';
+import { Meeting } from '../../src/engine/meeting.js';
+import { FakeSpeech } from '../../src/providers/speech-fake.js';
+import { FakeText } from '../../src/providers/text-fake.js';
+
+const model = (key: string, name: string): TextModel => ({ key, provider: 'fake', model: name, reasoning: 'off', firstTokenDeadlineMs: 1000 });
+const snapshot = {
+  meetingId: 'm1', userId: 'u1', language: 'ru', context: { text: '', terms: [] },
+  models: {
+    speech: { key: 'fake-speech', provider: 'fake', model: 'm' },
+    text: { primary: model('fake-smart', 'smart-model'), fallbacks: [model('fake-fast', 'fast-model'), model('fake-backup', 'backup-model')] },
+    vision: { primary: model('fake-smart', 'smart-model'), fallbacks: [] }, fast: model('fake-fast', 'fast-model'),
+  },
+  settings: { dualAnswer: false },
+} as unknown as Snapshot;
+
+let fake: FakeText;
+let speech: FakeSpeech;
+let sink: MeetingEventInput[];
+let out: UtteranceOut[];
+let meeting: Meeting;
+let handles: Record<'me' | 'them', LaneHandle>;
+
+function build(history?: MeetingEvent[]): Meeting {
+  const deps: EngineDeps = {
+    core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+    prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log: pino({ level: 'silent' }),
+  };
+  return new Meeting({ snapshot, autoAnswer: true, deps, history });
+}
+function attach(m: Meeting): void {
+  handles = {
+    me: m.attachLane('me', (u) => out.push(u), () => {}),
+    them: m.attachLane('them', (u) => out.push(u), () => {}),
+  };
+}
+const last = (lane: 'me' | 'them') => speech.streams(lane).at(-1)!;
+function say(lane: 'me' | 'them', text: string): void {
+  handles[lane].audio(Buffer.alloc(32000));
+  last(lane).emit({ kind: 'piece', text, confidence: 0.9, startSec: 0, endSec: 0.5 });
+  last(lane).emit({ kind: 'pause' });
+  last(lane).emit({ kind: 'utterance_end' });
+}
+const draft = (lane: 'me' | 'them', text: string): void => last(lane).emit({ kind: 'draft', text });
+async function read(r: AnswerReader): Promise<string[]> { const o: string[] = []; for await (const s of r) o.push(s); return o; }
+const joined = (a: string[]): string => a.join('');
+const events = <T extends MeetingEventInput['type']>(type: T) =>
+  sink.filter((e): e is Extract<MeetingEventInput, { type: T }> => e.type === type);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  fake = new FakeText(); speech = new FakeSpeech(); sink = []; out = [];
+  meeting = build(); attach(meeting);
+});
+afterEach(() => { meeting.close(); vi.useRealTimers(); });
+
+describe('автоответ и запросы', () => {
+  it('вопрос собеседника объявляет ход; пустой запрос получает ответ', async () => {
+    say('them', 'Как работает сборщик мусора?');
+    expect(out.at(-1)).toMatchObject({ lane: 'them', verdict: 'question', autoTriggered: true });
+    const r = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(2000);
+    expect(joined(await r)).toBe('Ответ smart-model'); expect(fake.calls).toHaveLength(1);
+  });
+  it.each(['text-first', 'empty-first'] as const)('два запроса клиента (%s) — одна генерация, полный текст у второго', async (order) => {
+    say('them', 'Как работает сборщик мусора?');
+    const first = meeting.ask(order === 'text-first' ? 'Как работает сборщик мусора?' : '', []); const r1 = read(first);
+    await vi.advanceTimersByTimeAsync(100); first.close();
+    const r2 = read(meeting.ask(order === 'text-first' ? '' : 'Как работает сборщик мусора?', []));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(joined(await r2)).toBe('Ответ smart-model'); expect(fake.calls).toHaveLength(1); await r1;
+  });
+  it('второй запрос после конца короткого ответа получает тот же текст без новой генерации', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 10, tokenMs: 1, text: 'Да.' };
+    say('them', 'Это правда?'); const first = meeting.ask('Это правда?', []); const r1 = read(first);
+    await vi.advanceTimersByTimeAsync(100); expect(joined(await r1)).toBe('Да.');
+    expect(joined(await read(meeting.ask('', [])))).toBe('Да.'); expect(fake.calls).toHaveLength(1);
+  });
+  it('текст второго запроса отличается регистром и пробелами — тот же ход', async () => {
+    say('them', 'Как работает сборщик мусора?');
+    const r = read(meeting.ask('  как работает   СБОРЩИК мусора? ', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(joined(await r)).toBe('Ответ smart-model'); expect(events('request').map((e) => e.kind)).toEqual(['auto']);
+  });
+  it('речь пользователя автоответ не запускает', () => {
+    say('me', 'Как работает сборщик мусора?');
+    expect(out.at(-1)).toMatchObject({ lane: 'me', verdict: null, autoTriggered: false }); expect(fake.calls).toHaveLength(0);
+  });
+  it('автоответ выключен: объявления нет, вердикт есть, «Спросить» отвечает на этот вопрос', async () => {
+    meeting.setAutoAnswer(false); say('them', 'Что такое индекс?');
+    expect(out.at(-1)).toMatchObject({ verdict: 'question', autoTriggered: false });
+    read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(events('request')[0]).toMatchObject({ kind: 'ask', text: 'Что такое индекс?' });
+  });
+  it('«Спросить» позже окна подключения запускает новую генерацию', async () => {
+    say('them', 'Что такое индекс?'); read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(5000);
+    read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(fake.calls).toHaveLength(2); expect(events('request').map((e) => e.kind)).toEqual(['auto', 'ask']);
+  });
+  it('собеседник молчал — сообщение, модель не вызывается', async () => {
+    expect(joined(await read(meeting.ask('', [])))).toBe('Собеседник пока ничего не спросил.'); expect(fake.calls).toHaveLength(0);
+    expect(sink).toHaveLength(0);
+  });
+  it('нет вопросов — берутся три последние реплики; незаконченная входит как есть', async () => {
+    for (const t of ['Мы используем Kafka для очередей сообщений', 'Нагрузка около тысячи запросов', 'База у нас PostgreSQL в основном', 'Сервисы написаны на Go целиком']) say('them', t);
+    draft('them', 'и ещё есть Redis');
+    read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(events('request')[0]!.text).toBe('База у нас PostgreSQL в основном Сервисы написаны на Go целиком и ещё есть Redis');
+  });
+  it('текстовый запрос вытесняет идущий автоответ', async () => {
+    fake.behaviors['smart-model'] = { hang: true };
+    say('them', 'Что такое индекс?'); const r1 = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(200);
+    fake.behaviors['smart-model'] = {}; const r2 = read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
+    await r1; expect(joined(await r2)).toBe('Ответ smart-model'); expect(fake.calls[0]!.aborted).toBe(true);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['superseded', 'done']);
+  });
+  it('объявленный ход никто не забрал — отмена через 5 с', async () => {
+    fake.behaviors['smart-model'] = { hang: true }; say('them', 'Что такое индекс?');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fake.calls[0]!.aborted).toBe(true); expect(events('answer')[0]!.outcome).toBe('cancelled');
+  });
+  it('новый автоответ отменяет прежний скрытый', async () => {
+    fake.behaviors['smart-model'] = { hang: true };
+    say('them', 'Что такое индекс?'); say('them', 'Что такое транзакция?');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(events('answer').map((e) => e.outcome)).toEqual(['cancelled']); expect(fake.calls[0]!.aborted).toBe(true);
+  });
+  it('все модели недоступны — сообщение в тексте, поток закрыт штатно', async () => {
+    fake.behaviors['*'] = { failBeforeFirst: true }; say('them', 'Что такое индекс?');
+    const r = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(joined(await r)).toBe('Модели сейчас недоступны. Попробуйте ещё раз.');
+    expect(events('answer')[0]!.outcome).toBe('failed');
+  });
+  it('обрыв посреди ответа — пометка в конце', async () => {
+    fake.behaviors['smart-model'] = { text: 'раз два три', failAfterChars: 4 }; say('them', 'Что такое индекс?');
+    const r = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(joined(await r)).toBe('раз \n\n— Ответ оборван. Нажмите «Спросить» ещё раз.');
+    expect(events('answer')[0]).toMatchObject({ outcome: 'cut', text: 'раз ' });
+  });
+  it('события и отметки времени', async () => {
+    say('them', 'Что такое индекс?'); read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(sink.map((e) => e.type)).toEqual(['utterance', 'request', 'answer']);
+    const m = events('answer')[0]!.marks;
+    expect(m.speechEnd! <= m.confirm! && m.request! <= m.modelFirst! && m.modelFirst! <= m.clientFirst! && m.clientFirst! <= m.end!).toBe(true);
+    expect(m.pause).toBeDefined(); expect(m.decision).toBeDefined();
+    expect(events('answer')[0]).toMatchObject({ model: 'fake-smart', fallbackIndex: 0, usage: expect.any(Object) });
+  });
+  it('ходы ask и text без отметки конца речи', async () => {
+    read(meeting.ask('Объясни короче', [])); await vi.advanceTimersByTimeAsync(3000);
+    const m = events('answer')[0]!.marks;
+    expect(m.speechEnd).toBeUndefined(); expect(m.decision).toBeDefined();
+  });
+  it('предыдущие вопросы попадают в следующий запрос', async () => {
+    read(meeting.ask('Первый вопрос', [])); await vi.advanceTimersByTimeAsync(3000);
+    read(meeting.ask('Второй вопрос', [])); await vi.advanceTimersByTimeAsync(3000);
+    const body = JSON.stringify(fake.calls[1]!.req.messages);
+    // EMPTY_PROMPTS carry no text, but the question section of the second call is present
+    expect(body).toContain('Второй вопрос'); expect(body).toContain('Первый вопрос');
+  });
+  it('31-й запрос за минуту отклоняется', () => {
+    for (let i = 0; i < 30; i++) meeting.ask('x' + i, []);
+    expect(() => meeting.ask('ещё', [])).toThrow(expect.objectContaining({ code: 'limit' }));
+  });
+  it('запрос с картинками отклоняется', () => {
+    expect(() => meeting.ask('что тут', [{ mime: 'image/png', data: Buffer.alloc(1) }])).toThrow(expect.objectContaining({ code: 'bad_request' }));
+  });
+  it('история восстанавливает ленту и предыдущие вопросы', async () => {
+    meeting.close(); sink = [];
+    const history = [
+      { id: 'a', meetingId: 'm1', at: 1, type: 'request', turnId: 't', kind: 'ask', text: 'Старый вопрос', fileKeys: [] },
+      { id: 'b', meetingId: 'm1', at: 2, type: 'answer', turnId: 't', model: 'x', fallbackIndex: 0, text: 'Старый ответ', outcome: 'done', marks: {}, usage: null },
+      { id: 'c', meetingId: 'm1', at: 3, type: 'utterance', lane: 'them', text: 'Что такое индекс?', confidence: 1, startSec: 0, endSec: 1, verdict: 'question' },
+    ] as MeetingEvent[];
+    meeting = build(history); attach(meeting);
+    read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000);
+    expect(events('request')[0]).toMatchObject({ kind: 'ask', text: 'Что такое индекс?' });
+    expect(JSON.stringify(fake.calls[0]!.req.messages)).toContain('Старый ответ');
+  });
+});
+
+describe('дорожки', () => {
+  it('разрыв с распознаванием попадает в ленту служебным событием', () => {
+    speech.streams('them')[0]!.emit({ kind: 'closed', error: new Error('net') });
+    vi.advanceTimersByTime(500);
+    expect(sink.at(-1)).toMatchObject({ type: 'service', kind: 'lane_reconnect', data: { lane: 'them', attempt: 1 } });
+  });
+  it('новый поток той же дорожки заменяет прежний без ошибки', () => {
+    meeting.close(); speech = new FakeSpeech(); meeting = build(); const ends: unknown[] = [];
+    meeting.attachLane('me', () => {}, (e) => ends.push(e ?? null)); meeting.attachLane('me', () => {}, () => {});
+    expect(ends).toEqual([null]); expect(meeting.streamCount()).toBe(1); expect(speech.streams('me')).toHaveLength(1);
+  });
+  it('закрытие встречи завершает потоки без ошибки и обрывает ходы', async () => {
+    fake.behaviors['smart-model'] = { hang: true };
+    const ends: unknown[] = [];
+    meeting.close(); speech = new FakeSpeech(); meeting = build();
+    meeting.attachLane('them', () => {}, (e) => ends.push(e ?? null));
+    meeting.ask('Объясни', []); await vi.advanceTimersByTimeAsync(10);
+    meeting.close();
+    expect(ends).toEqual([null]); expect(fake.calls[0]!.aborted).toBe(true); expect(events('answer')[0]!.outcome).toBe('cancelled');
+  });
+});
