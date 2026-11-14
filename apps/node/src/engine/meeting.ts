@@ -50,10 +50,10 @@ export class Meeting {
     this.warmProviders();
   }
 
-  /** Opens connections of the providers of this meeting's text models ahead of the first request; never awaited, never throws. */
+  /** Opens connections of the providers of this meeting's text, vision and fast models ahead of the first request; never awaited, never throws. */
   private warmProviders(): void {
-    const { text } = this.snapshot.models;
-    const providers = new Set([text.primary, ...text.fallbacks].map((m) => m.provider));
+    const { text, vision, fast } = this.snapshot.models;
+    const providers = new Set([text.primary, ...text.fallbacks, vision.primary, ...vision.fallbacks, fast].map((m) => m.provider));
     for (const name of providers) {
       try { this.deps.text(name).warm?.()?.catch(() => {}); } catch { /* an unknown provider fails at the first request, not here */ }
     }

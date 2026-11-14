@@ -210,7 +210,7 @@ describe('прогрев при создании встречи', () => {
     await new Promise((r) => setTimeout(r, 20));
     process.off('unhandledRejection', on);
     m.close();
-    expect(warmed.sort()).toEqual(['a', 'b']);
+    expect(warmed.sort()).toEqual(['a', 'b', 'other']);
     expect(unhandled).toEqual([]);
   });
 });
