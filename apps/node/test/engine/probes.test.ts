@@ -30,6 +30,27 @@ describe('startProbes', () => {
     fake.behaviors['backup-model'] = { hang: true }; const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(31_000); await p;
     expect(core.latency.some((s) => s.model === 'fake-backup')).toBe(false); expect(core.latency.length).toBeGreaterThan(0);
   });
+  describe('причина пропуска в журнале', () => {
+    const skipped = async (behavior: Record<string, unknown>): Promise<Record<string, unknown>[]> => {
+      const lines: Record<string, unknown>[] = [];
+      const out = pino({ level: 'debug' }, { write: (l: string) => { lines.push(JSON.parse(l)); } });
+      fake.behaviors['backup-model'] = behavior;
+      const p2 = startProbes({ core, text, config: { probeIntervalMs: 1_800_000 }, log: out });
+      const run = p2.runOnce(); await vi.advanceTimersByTimeAsync(31_000); await run; p2.stop();
+      return lines.filter((l) => l.msg === 'latency probe skipped');
+    };
+    it('срок', async () => {
+      const [l, ...rest] = await skipped({ hang: true });
+      expect(rest).toEqual([]); expect(l).toMatchObject({ model: 'fake-backup', reason: 'timeout', level: 40 });
+    });
+    it('пустой ответ', async () => {
+      const [l] = await skipped({ empty: true }); expect(l).toMatchObject({ model: 'fake-backup', reason: 'no_output' });
+    });
+    it('ошибка провайдера — причина и класс ошибки', async () => {
+      const [l] = await skipped({ failBeforeFirst: true }); expect(l).toMatchObject({ model: 'fake-backup', reason: 'provider', err: 'FakeTextError' });
+      expect(JSON.stringify(l)).not.toContain('fake provider failure');
+    });
+  });
   it('одновременно не больше трёх проб', async () => {
     fake.behaviors['*'] = { hang: true };
     const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(1000);

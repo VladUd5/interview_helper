@@ -7,6 +7,14 @@ const FIRST_RUN_MS = 60_000;
 const PROBE_DEADLINE_MS = 30_000;
 const MAX_PARALLEL = 3;
 
+/** Why a probe produced no sample; its own errors carry no user text. */
+class ProbeError extends Error {
+  constructor(readonly reason: 'timeout' | 'stopped' | 'no_output') { super(reason); }
+}
+
+/** Reason code for the log: the module's own errors name themselves, anything else came from the provider. */
+const skipReason = (e: unknown): string => (e instanceof ProbeError ? e.reason : 'provider');
+
 /**
  * One tiny request: resolves with the time to the first fragment; the request is aborted right after it.
  * Aborted by the deadline or by `stop`; the wait itself is raced against the abort, so a provider that
@@ -14,8 +22,8 @@ const MAX_PARALLEL = 3;
  */
 async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSignal): Promise<number> {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error('timeout')), PROBE_DEADLINE_MS);
-  const onStop = (): void => ac.abort(new Error('stopped'));
+  const timer = setTimeout(() => ac.abort(new ProbeError('timeout')), PROBE_DEADLINE_MS);
+  const onStop = (): void => ac.abort(new ProbeError('stopped'));
   if (stop.aborted) onStop(); else stop.addEventListener('abort', onStop, { once: true });
   const aborted = new Promise<never>((_, reject) => {
     const fail = (): void => reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error('aborted'));
@@ -33,7 +41,7 @@ async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSign
     it = iter;
     for (;;) {
       const r = await Promise.race([iter.next(), aborted]);
-      if (r.done) throw new Error('no output');
+      if (r.done) throw new ProbeError('no_output');
       if (r.value.type === 'delta') return Date.now() - started;
     }
   } finally {
@@ -73,7 +81,7 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
             for (const m of group) samples.push({ model: m.key, firstTokenMs, at });
           } catch (e) {
             if (stopped) return; // interrupted by stop: no sample, no warning
-            for (const m of group) log.warn({ model: m.key, err: e instanceof Error ? e.name : 'error' }, 'latency probe skipped');
+            for (const m of group) log.warn({ model: m.key, reason: skipReason(e), err: e instanceof Error ? e.constructor.name : typeof e }, 'latency probe skipped');
           }
         }
       };
