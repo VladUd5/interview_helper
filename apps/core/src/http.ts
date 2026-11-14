@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyReply } from 'fastify';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { CoreError, meetingEventSchema, type CoreErrorCode, type UserDto } from '@ia/shared';
+import { CORE_ERROR_STATUS, CoreError, meetingEventSchema, type UserDto } from '@ia/shared';
 import type { Db } from './db.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
@@ -15,11 +15,6 @@ import { ingestEvents } from './events.js';
 import { addSamples } from './latency.js';
 import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
-
-const STATUS: Partial<Record<CoreErrorCode, number>> = {
-  not_allowed: 403, access_denied: 403, code_already_sent: 409, not_resumable: 409,
-  invalid_code: 400, invalid: 400, not_found: 404,
-};
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 
@@ -42,7 +37,7 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
 
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
     if (err instanceof CoreError) {
-      const status = STATUS[err.code];
+      const status = CORE_ERROR_STATUS[err.code];
       if (status) return reply.code(status).send({ error: err.code, message: err.message });
     }
     if (err instanceof z.ZodError) return reply.code(400).send({ error: 'invalid', message: 'Неверный запрос' });

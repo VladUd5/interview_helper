@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ import { buildSnapshot } from '../src/snapshot.js';
 import { getContext } from '../src/contexts.js';
 import { openMeeting } from '../src/meetings.js';
 import { ingestEvents } from '../src/events.js';
-import { testDb, insertUser } from './helpers/db.js';
+import { TEST_URL, testDb, insertUser } from './helpers/db.js';
 import { T0, utter } from './helpers/meetings.js';
 
 let db: Db;
@@ -132,6 +133,27 @@ describe('admin cli', () => {
     }
     expect((await run('allow', 'list')).code).toBe(0);
   });
+
+  it('строка ошибки уходит в err, если он задан, обычный вывод остаётся в out', async () => {
+    const out: string[] = []; const err: string[] = [];
+    const code = await runCli(['nonsense'], { db, signer, out: (l) => out.push(l), err: (l) => err.push(l) });
+    expect(code).toBe(1); expect(out).toEqual([]); expect(err).toHaveLength(1);
+  });
+
+  it('точка входа: ошибка в stderr, плохой JWT_PRIVATE_KEY не мешает командам без подписи', () => {
+    const schema = (async () => (await db.query('select current_schema() as s')).rows[0].s)();
+    return schema.then((s) => {
+      const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+      const env = { ...process.env, DATABASE_URL: TEST_URL, PGOPTIONS: `-c search_path=${s}`, JWT_PRIVATE_KEY: '/no/such/key.pem' };
+      const ok = spawnSync('npx', ['tsx', cli, 'allow', 'list'], { env, encoding: 'utf8' });
+      expect(ok.status).toBe(0);
+      expect(ok.stderr).toBe('');
+      const bad = spawnSync('npx', ['tsx', cli, 'nonsense'], { env, encoding: 'utf8' });
+      expect(bad.status).toBe(1);
+      expect(bad.stdout).toBe('');
+      expect(bad.stderr.trim().split('\n')).toHaveLength(1);
+    });
+  }, 60_000);
 
   it('meetings active и show печатают ленту по порядку', async () => {
     const userId = await insertUser(db, 'u1');

@@ -16,7 +16,8 @@ import { listActive } from './meetings.js';
 import { meetingFeed } from './events.js';
 
 export type Signer = Awaited<ReturnType<typeof createSigner>>;
-export interface CliDeps { db: Db; signer: Signer; out(line: string): void }
+/** `err` receives the failure line (defaults to `out`); the entry point points it at stderr. */
+export interface CliDeps { db: Db; signer: Signer; out(line: string): void; err?(line: string): void }
 
 const KINDS = ['speech', 'text', 'vision'] as const;
 const invalid = (message: string): CoreError => new CoreError('invalid', message);
@@ -150,14 +151,14 @@ function buildProgram(a: CliDeps): Command {
   return program;
 }
 
-/** Runs one admin command; returns the exit code and prints everything through `a.out`. */
+/** Runs one admin command; returns the exit code and prints output through `a.out` and the failure line through `a.err` (default `a.out`). */
 export async function runCli(argv: string[], a: CliDeps): Promise<number> {
   try {
     await buildProgram(a).parseAsync(argv, { from: 'user' });
     return 0;
   } catch (e) {
     if (e instanceof CommanderError && (e.code === 'commander.helpDisplayed' || e.code === 'commander.version')) return 0;
-    a.out(oneLine(e));
+    (a.err ?? a.out)(oneLine(e));
     return 1;
   }
 }
@@ -166,16 +167,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let db: Db | undefined;
   try {
     const config = loadCoreConfig();
-    db = createDb(config.databaseUrl);
+    db = createDb(config.databaseUrl, undefined, (code) => console.error(`Соединение с базой потеряно ${code ?? ''}`.trim()));
     await migrate(db);
     const key = config.jwtPrivateKey;
-    const missing = (): never => { throw new Error('JWT_PRIVATE_KEY не задан'); };
-    const signer: Signer = key
-      ? await createSigner(key.includes('BEGIN') ? key : readFileSync(key, 'utf8'))
-      : { sign: missing, jwks: missing };
-    process.exitCode = await runCli(process.argv.slice(2), { db, signer, out: (l) => console.log(l) });
+    // No admin command signs a token: the key is read only if something asks for a signature.
+    let real: Promise<Signer> | undefined;
+    const signer: Signer = {
+      sign: async (u, nowSec) => {
+        if (!key) throw new Error('JWT_PRIVATE_KEY не задан');
+        real ??= createSigner(key.includes('BEGIN') ? key : readFileSync(key, 'utf8'));
+        return (await real).sign(u, nowSec);
+      },
+      jwks: () => { throw new Error('Ключи подписи в админской команде недоступны'); },
+    };
+    process.exitCode = await runCli(process.argv.slice(2), { db, signer, out: (l) => console.log(l), err: (l) => console.error(l) });
   } catch (e) {
-    console.log(oneLine(e));
+    console.error(oneLine(e));
     process.exitCode = 1;
   } finally {
     await db?.end();
