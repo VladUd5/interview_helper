@@ -13,6 +13,7 @@ export class Outbox implements EventSink {
   private timer: NodeJS.Timeout | null = null;
   private backoff = false;
   private failures = 0;
+  private lastDelay = 0;
   private running: Promise<void> | null = null;
   private stopping = false;
   private readonly core: CoreApi;
@@ -42,9 +43,19 @@ export class Outbox implements EventSink {
     this.clearTimer();
     this.backoff = false;
     if (this.queue.length === 0 && !this.running) return;
+    const deadline = Date.now() + STOP_CAP_MS;
     let cap: NodeJS.Timeout | undefined;
+    let pause: NodeJS.Timeout | undefined;
     const limit = new Promise<void>((r) => { cap = setTimeout(r, STOP_CAP_MS); });
-    try { await Promise.race([this.start(), limit]); } finally { clearTimeout(cap); }
+    const work = async (): Promise<void> => {
+      for (;;) {
+        await this.start();
+        if (this.queue.length === 0 || Date.now() + this.lastDelay >= deadline) return;
+        await new Promise<void>((r) => { pause = setTimeout(r, this.lastDelay); });
+      }
+    };
+    try { await Promise.race([work(), limit]); } finally { clearTimeout(cap); clearTimeout(pause); }
+    if (this.queue.length > 0) this.log.warn({ unsent: this.queue.length }, 'outbox stopped with unsent events');
   }
 
   private clearTimer(): void {
@@ -79,9 +90,13 @@ export class Outbox implements EventSink {
         }
         const delay = RETRY_MS[Math.min(this.failures, RETRY_MS.length - 1)]!;
         this.failures += 1;
-        this.log.warn({ err: err instanceof Error ? err.message : String(err), retryInMs: delay, queued: this.queue.length },
-          'event batch not delivered, will retry');
-        if (!this.stopping) {
+        this.lastDelay = delay;
+        const reason = err instanceof Error ? err.message : String(err);
+        if (this.stopping) {
+          this.log.warn({ err: reason, queued: this.queue.length }, 'event batch not delivered while stopping');
+        } else {
+          this.log.warn({ err: reason, retryInMs: delay, queued: this.queue.length }, 'event batch not delivered, will retry');
+          this.clearTimer();
           this.backoff = true;
           this.timer = setTimeout(() => { this.timer = null; this.backoff = false; this.start(); }, delay);
         }

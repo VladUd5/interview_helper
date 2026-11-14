@@ -75,9 +75,48 @@ describe('Outbox', () => {
     await vi.advanceTimersByTimeAsync(4999); expect(done).toBe(false);
     await vi.advanceTimersByTimeAsync(1); await p; expect(done).toBe(true);
   });
-  it('stop при недоступном ядре не ждёт повторов', async () => {
+  it('push во время долгой неудачной отправки не создаёт второй таймер: повтор ровно по лесенке', async () => {
+    const calls: number[] = [];
+    core.pushEvents = async () => {
+      calls.push(Date.now());
+      await new Promise((r) => setTimeout(r, 500));
+      throw new Error('down');
+    };
+    vi.setSystemTime(0); box.push(ev('a'));
+    await vi.advanceTimersByTimeAsync(1200); box.push(ev('b'));
+    await vi.advanceTimersByTimeAsync(400); // t=1600, send failed at 1500
+    expect(calls).toEqual([1000]);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(899); // t=2499, backoff ends at 2500
+    expect(calls).toEqual([1000]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toEqual([1000, 2500]);
+    core.pushEvents = () => new Promise<void>(() => {});
+    await vi.advanceTimersByTimeAsync(5000);
+    const p = box.stop(); await vi.advanceTimersByTimeAsync(5000); await p;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('stop повторяет по лесенке: ядро восстановилось — событие доставлено', async () => {
     core.failing = true; box.push(ev('a'));
-    await box.stop(); expect(box.size()).toBe(1);
+    const p = box.stop(); await vi.advanceTimersByTimeAsync(10);
+    core.failing = false; await vi.advanceTimersByTimeAsync(1000); await p;
+    expect(core.events).toHaveLength(1); expect(box.size()).toBe(0);
+  });
+  it('stop при недоступном ядре: повторы 1, 2 с, не позже 5 с, в журнале число недоставленных', async () => {
+    const warn = vi.fn();
+    const b = new Outbox({ core, config: cfg, log: { warn, error: warn } as any });
+    core.failing = true;
+    const calls: number[] = []; const orig = core.pushEvents.bind(core);
+    core.pushEvents = async (e) => { calls.push(Date.now()); return orig(e); };
+    vi.setSystemTime(0); b.push(ev('секретный текст'));
+    let doneAt = -1; const p = b.stop().then(() => { doneAt = Date.now(); });
+    await vi.advanceTimersByTimeAsync(5000); await p;
+    expect(calls).toEqual([0, 1000, 3000]);
+    expect(doneAt).toBeLessThanOrEqual(5000); expect(b.size()).toBe(1);
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('"unsent":1'); expect(logged).not.toContain('секретный');
+    expect(logged).not.toContain('will retry');
+    expect(vi.getTimerCount()).toBe(0);
   });
   it('invalid: пачка отбрасывается без повторов, число событий в журнале без текста', async () => {
     const warn = vi.fn();
