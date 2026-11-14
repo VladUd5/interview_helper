@@ -322,8 +322,9 @@ export class Meeting {
     const hooks = {
       onRequest: (m: TextModel, i: number): void => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
       onFirst: (m: TextModel, i: number): void => {
-        // index -1 is the short answer of a dual turn: only the first-fragment mark is its business
-        if (i >= 0) { run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; }
+        // index -1 is the short answer of a dual turn: it is not the detailed model's latency, so it marks nothing
+        if (i < 0) return;
+        run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i];
         turn.marks.modelFirst ??= Date.now();
       },
       onDelta: (t: string): void => turn.push(t),

@@ -203,6 +203,15 @@ describe('встреча с двумя ответами', () => {
     meeting = make(false); say('Что такое индекс?');
     const a = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000); await a; expect(fake.calls).toHaveLength(1);
   });
+  it('отметка modelFirst — первый фрагмент подробной модели, а не короткой', async () => {
+    fake.behaviors['fast-model'] = { firstTokenMs: 100 }; fake.behaviors['smart-model'] = { firstTokenMs: 900 };
+    meeting = make(true); say('Что такое индекс?');
+    const a = read(meeting.ask('', [])); await vi.advanceTimersByTimeAsync(3000); await a;
+    const answer = sink.find((e) => e.type === 'answer');
+    if (answer?.type !== 'answer') throw new Error('no answer');
+    const { request, modelFirst } = answer.marks;
+    expect(modelFirst! - request!).toBe(900);
+  });
   it('закрытие встречи посреди ответа обрывает оба запроса', async () => {
     fake.behaviors['*'] = { text: 'много слов в ответе подряд', tokenMs: 200 };
     meeting = make(true); say('Что такое индекс?'); void read(meeting.ask('', [])).catch(() => {});
