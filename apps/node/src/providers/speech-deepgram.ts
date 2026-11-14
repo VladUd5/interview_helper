@@ -1,0 +1,140 @@
+import WebSocket from 'ws';
+import type { Logger } from 'pino';
+import type { EngineConfig } from '../config.js';
+import type { SpeechOpen, SpeechProvider, SpeechSignal, SpeechStream } from './speech.js';
+
+const DEFAULT_URL = 'wss://api.deepgram.com/v1/listen';
+const BYTES_PER_SEC = 32_000;
+const BUFFER_SEC = 5;
+const KEEPALIVE_MS = 5000;
+const KEEPALIVE_CHECK_MS = 1000;
+const CLOSE_GRACE_MS = 2000;
+
+interface DeepgramMessage {
+  type?: string; is_final?: boolean; speech_final?: boolean; last_word_end?: number;
+  channel?: { alternatives?: { transcript?: string; confidence?: number; words?: { start: number; end: number }[] }[] };
+}
+
+/** Streaming speech recognition over the Deepgram live WebSocket. Never logs transcript text or the key. */
+export class DeepgramSpeech implements SpeechProvider {
+  constructor(private readonly a: { apiKey: string; url?: string; config: Pick<EngineConfig, 'pauseMs' | 'utteranceEndMs'>; log: Logger }) {}
+
+  open(o: SpeechOpen): SpeechStream {
+    return new DeepgramStream(this.a, o);
+  }
+}
+
+class DeepgramStream implements SpeechStream {
+  private readonly ws: WebSocket;
+  private pending: Buffer[] = [];
+  private pendingBytes = 0;
+  private opened = false;
+  private closing = false;
+  private done = false;
+  private lastSent = Date.now();
+  private readonly timer: NodeJS.Timeout;
+
+  constructor(private readonly a: ConstructorParameters<typeof DeepgramSpeech>[0], private readonly o: SpeechOpen) {
+    const q = new URLSearchParams({
+      model: o.model, language: o.language === '' ? 'multi' : o.language, encoding: 'linear16', sample_rate: '16000', channels: '1',
+      interim_results: 'true', endpointing: String(a.config.pauseMs), utterance_end_ms: String(a.config.utteranceEndMs),
+      smart_format: 'true', punctuate: 'true', vad_events: 'true',
+    });
+    for (const t of o.terms) q.append('keyterm', t);
+    this.ws = new WebSocket(`${a.url ?? DEFAULT_URL}?${q.toString()}`, { headers: { Authorization: `Token ${a.apiKey}` } });
+    this.ws.on('open', () => this.onOpen());
+    this.ws.on('message', (d, isBinary) => { if (!isBinary) this.onMessage(d.toString()); });
+    this.ws.on('error', (e) => this.finish(new Error(`Deepgram connection failed ${(e as NodeJS.ErrnoException).code ?? e.message}`)));
+    this.ws.on('close', (code) => this.finish(this.closing ? undefined : new Error(`Deepgram connection closed with code ${code}`)));
+    this.timer = setInterval(() => this.keepAlive(), KEEPALIVE_CHECK_MS);
+    this.timer.unref();
+  }
+
+  write(pcm: Buffer): void {
+    if (this.closing || this.done || pcm.length === 0) return;
+    if (!this.opened) {
+      this.pending.push(pcm);
+      this.pendingBytes += pcm.length;
+      const max = BUFFER_SEC * BYTES_PER_SEC;
+      while (this.pendingBytes > max && this.pending.length > 0) {
+        const over = this.pendingBytes - max;
+        const head = this.pending[0]!;
+        if (head.length <= over) { this.pending.shift(); this.pendingBytes -= head.length; }
+        else { this.pending[0] = head.subarray(over); this.pendingBytes -= over; }
+      }
+      return;
+    }
+    this.sendAudio(pcm);
+  }
+
+  close(): void {
+    if (this.closing || this.done) return;
+    this.closing = true;
+    this.pending = [];
+    clearInterval(this.timer);
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send('{"type":"CloseStream"}');
+      this.ws.close();
+    } else if (this.ws.readyState === WebSocket.CONNECTING) {
+      this.ws.terminate();
+    }
+    const force = setTimeout(() => this.ws.terminate(), CLOSE_GRACE_MS);
+    force.unref();
+    this.ws.once('close', () => clearTimeout(force));
+  }
+
+  private onOpen(): void {
+    this.opened = true;
+    this.lastSent = Date.now();
+    if (this.closing) return;
+    const queued = this.pending;
+    this.pending = [];
+    this.pendingBytes = 0;
+    for (const b of queued) this.sendAudio(b);
+  }
+
+  private sendAudio(pcm: Buffer): void {
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+    this.lastSent = Date.now();
+    this.ws.send(pcm);
+  }
+
+  private keepAlive(): void {
+    if (!this.opened || this.closing || this.ws.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - this.lastSent < KEEPALIVE_MS) return;
+    this.lastSent = Date.now();
+    this.ws.send('{"type":"KeepAlive"}');
+  }
+
+  private onMessage(raw: string): void {
+    if (this.closing || this.done) return;
+    let m: DeepgramMessage;
+    try { m = JSON.parse(raw) as DeepgramMessage; } catch { this.a.log.warn('deepgram sent a message that is not JSON'); return; }
+    if (m.type === 'UtteranceEnd') {
+      if (m.last_word_end !== -1) this.o.onSignal({ kind: 'utterance_end' });
+      return;
+    }
+    if (m.type !== 'Results') return;
+    const alt = m.channel?.alternatives?.[0];
+    const text = (alt?.transcript ?? '').trim();
+    if (text !== '') {
+      if (m.is_final) {
+        const words = alt?.words ?? [];
+        const first = words[0], last = words[words.length - 1];
+        this.o.onSignal({ kind: 'piece', text, confidence: alt?.confidence ?? 0, startSec: first?.start ?? 0, endSec: last?.end ?? first?.start ?? 0 });
+      } else {
+        this.o.onSignal({ kind: 'draft', text });
+      }
+    }
+    if (m.speech_final) this.o.onSignal({ kind: 'pause' });
+  }
+
+  private finish(error?: Error): void {
+    if (this.done) return;
+    this.done = true;
+    clearInterval(this.timer);
+    if (error) this.a.log.warn({ err: error.message }, 'deepgram connection ended');
+    const s: SpeechSignal = error ? { kind: 'closed', error } : { kind: 'closed' };
+    this.o.onSignal(s);
+  }
+}

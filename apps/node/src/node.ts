@@ -11,6 +11,7 @@ import { setErrorLogger } from './compat/errors.js';
 import { loadPrompts } from './engine/prompt.js';
 import { MeetingEngine } from './engine/engine.js';
 import { Outbox } from './engine/outbox.js';
+import { FakeSpeech } from './providers/speech-fake.js';
 import { createProviders } from './providers/registry.js';
 
 const SERVER_STOP_CAP_MS = 5000;
@@ -20,7 +21,8 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   const { core, env, log } = a;
   const cfg = loadConfig(env);
   setErrorLogger(log);
-  const providers = createProviders(env);
+  const providers = createProviders(env, { config: cfg.engine, log });
+  if (providers.speech instanceof FakeSpeech) log.warn('fake speech provider in use');
   const outbox = new Outbox({ core, config: cfg.engine, log });
   const engine = new MeetingEngine({
     core, config: cfg.engine, log, speech: providers.speech, text: providers.text, sink: outbox,
