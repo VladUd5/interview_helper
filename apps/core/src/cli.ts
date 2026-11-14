@@ -163,17 +163,21 @@ export async function runCli(argv: string[], a: CliDeps): Promise<number> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const config = loadCoreConfig();
-  const db = createDb(config.databaseUrl);
+  let db: Db | undefined;
   try {
+    const config = loadCoreConfig();
+    db = createDb(config.databaseUrl);
     await migrate(db);
     const key = config.jwtPrivateKey;
-    const signer = key ? await createSigner(key.includes('BEGIN') ? key : readFileSync(key, 'utf8')) : (undefined as unknown as Signer);
+    const missing = (): never => { throw new Error('JWT_PRIVATE_KEY не задан'); };
+    const signer: Signer = key
+      ? await createSigner(key.includes('BEGIN') ? key : readFileSync(key, 'utf8'))
+      : { sign: missing, jwks: missing };
     process.exitCode = await runCli(process.argv.slice(2), { db, signer, out: (l) => console.log(l) });
   } catch (e) {
     console.log(oneLine(e));
     process.exitCode = 1;
   } finally {
-    await db.end();
+    await db?.end();
   }
 }
