@@ -92,7 +92,8 @@ export class OpenAiText implements TextProvider {
         method: 'GET', dispatcher: this.agent, signal: AbortSignal.timeout(WARM_TIMEOUT_MS),
         headers: { authorization: `Bearer ${this.apiKey}` },
       });
-      await res.body.dump();
+      // the whole list is read inside the timeout: a partly read body would destroy the connection this call is meant to keep
+      for await (const _ of res.body) { /* drain */ }
     } catch (e) {
       this.log.debug({ error: e instanceof Error ? e.constructor.name : typeof e }, 'text provider warm-up failed');
     }

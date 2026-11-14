@@ -23,6 +23,7 @@ class Aggregator {
   lastBody: unknown = null;
   lastHeaders: http.IncomingHttpHeaders = {};
   lastUrl = '';
+  listBytes = 0;
   mode: Mode = { kind: 'chunks', chunks: ['[DONE]'], destroy: false, noDone: false };
   private waiters: (() => void)[] = [];
   private pending = 0;
@@ -51,7 +52,7 @@ class Aggregator {
       const w = this.waiters.shift();
       if (w) w(); else this.pending++;
       const m = this.mode;
-      if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[]}'); return; }
+      if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(this.listBytes ? JSON.stringify({ data: [{ id: 'x'.repeat(this.listBytes) }] }) : '{"data":[]}'); return; }
       if (m.kind === 'status') { res.writeHead(m.code, { 'content-type': 'application/json' }); res.end('{"error":{"message":"secret-body"}}'); return; }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (m.kind === 'hang') {
@@ -144,6 +145,12 @@ describe('OpenAiText', () => {
   });
   it('второй запрос идёт по тому же соединению', async () => {
     await collect(provider.stream(req({}))); await new Promise((r) => setTimeout(r, 20)); await collect(provider.stream(req({}))); expect(server.connections).toBe(1);
+  });
+  it('warm читает список целиком — большой список не рвёт соединение', async () => {
+    server.listBytes = 400_000;
+    await provider.warm(); await new Promise((r) => setTimeout(r, 20));
+    await collect(provider.stream(req({})));
+    expect(server.connections).toBe(1);
   });
   it('warm открывает соединение запросом списка моделей и не бросает', async () => {
     await provider.warm();
