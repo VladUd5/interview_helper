@@ -1,0 +1,47 @@
+export interface CoreConfig {
+  port: number;
+  databaseUrl: string;
+  nodeSecret: string;
+  jwtPrivateKey: string;
+  smtpUrl: string;
+  mailFrom: string;
+  filesDir: string;
+  devFixedCode: string | undefined;
+  nodeEnv: string;
+  codeLength: number;
+  codeTtlMs: number;
+  codeAttempts: number;
+  resendMs: number;
+  tokenTtlMs: number;
+  silenceCloseMs: number;
+  medianWindowMs: number;
+}
+
+const str = (env: NodeJS.ProcessEnv, name: string, def: string): string => {
+  const raw = env[name]?.trim();
+  return raw ? raw : def;
+};
+
+export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig {
+  const port = Number(env.PORT);
+  const nodeEnv = str(env, 'NODE_ENV', 'development');
+  const fixed = env.DEV_FIXED_CODE?.trim();
+  return {
+    port: env.PORT?.trim() && Number.isFinite(port) ? port : 8090,
+    databaseUrl: str(env, 'DATABASE_URL', 'postgres://ia:ia@127.0.0.1:54329/ia'),
+    nodeSecret: str(env, 'NODE_SECRET', ''),
+    jwtPrivateKey: str(env, 'JWT_PRIVATE_KEY', ''),
+    smtpUrl: str(env, 'SMTP_URL', ''),
+    mailFrom: str(env, 'MAIL_FROM', ''),
+    filesDir: str(env, 'FILES_DIR', './data/files'),
+    devFixedCode: nodeEnv !== 'production' && fixed ? fixed : undefined,
+    nodeEnv,
+    codeLength: 6,
+    codeTtlMs: 10 * 60_000,
+    codeAttempts: 5,
+    resendMs: 60_000,
+    tokenTtlMs: 30 * 86_400_000,
+    silenceCloseMs: 2 * 3_600_000,
+    medianWindowMs: 24 * 3_600_000,
+  };
+}

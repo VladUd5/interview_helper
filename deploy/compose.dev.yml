@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    ports:
+      - "54329:5432"
+    environment:
+      POSTGRES_USER: ia
+      POSTGRES_PASSWORD: ia
+      POSTGRES_DB: ia
+    volumes:
+      - ia-pgdata:/var/lib/postgresql/data
+volumes:
+  ia-pgdata:
