@@ -14,12 +14,18 @@ describe('generate with a race on the first-token deadline', () => {
   beforeEach(() => { vi.useFakeTimers(); fake = new FakeText(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  const log: string[] = [];
   function run(signal: AbortSignal = new AbortController().signal): Promise<{ result: GenerationResult; text: string }> {
-    let text = '';
+    let text = ''; log.length = 0;
     return generate({
       choice, body: { system: 's', messages: [{ role: 'user', parts: [{ type: 'text', text: 'q' }] }] },
       providers: () => fake, signal, raceOnDeadline: true,
-      hooks: { onRequest: () => {}, onFirst: () => {}, onDelta: (t) => { text += t; } },
+      hooks: {
+        onRequest: (m, i) => { log.push(`request:${m.key}:${i}`); },
+        onFirst: (m, i) => { log.push(`first:${m.key}:${i}`); },
+        onFailure: (m, i) => { log.push(`failure:${m.key}:${i}`); },
+        onDelta: (t) => { text += t; },
+      },
     }).then((result) => ({ result, text }));
   }
 
@@ -60,5 +66,67 @@ describe('generate with a race on the first-token deadline', () => {
     fake.behaviors['*'] = { hang: true }; const ac = new AbortController(); const p = run(ac.signal);
     await vi.advanceTimersByTimeAsync(3000); ac.abort();
     expect((await p).result.outcome).toBe('aborted'); expect(fake.calls.every((c) => c.aborted)).toBe(true);
+  });
+
+  it('запасная упала, пока основная ещё идёт — результат ждёт основную', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 4000 }; fake.behaviors['fast-model'] = { failBeforeFirst: true };
+    let settled = false; const p = run(); void p.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(fake.calls).toHaveLength(2); expect(settled).toBe(false); expect(log).toContain('failure:fake-fast:1');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await p).result).toMatchObject({ outcome: 'done', model: 'fake-smart', fallbackIndex: 0 });
+    expect(fake.calls).toHaveLength(2); // the third model is not started after the second one died
+    expect(log.filter((l) => l.startsWith('failure'))).toEqual(['failure:fake-fast:1']);
+    expect(log.filter((l) => l.startsWith('first'))).toEqual(['first:fake-smart:0']);
+  });
+  it('основная упала, когда запасная уже стартовала — побеждает запасная', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 3500, failBeforeFirst: true }; fake.behaviors['fast-model'] = { firstTokenMs: 1000 };
+    const p = run(); await vi.advanceTimersByTimeAsync(3600);
+    expect(log).toContain('failure:fake-smart:0');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await p).result).toMatchObject({ outcome: 'done', model: 'fake-fast', fallbackIndex: 1 });
+    expect(log).toEqual(['request:fake-smart:0', 'request:fake-fast:1', 'failure:fake-smart:0', 'first:fake-fast:1']);
+  });
+  it('проигравшая, оборванная победителем, не вызывает onFailure', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 3100 }; fake.behaviors['fast-model'] = { firstTokenMs: 300 };
+    const p = run(); await vi.advanceTimersByTimeAsync(5000); await p;
+    expect(fake.calls[1]?.aborted).toBe(true);
+    expect(log).toEqual(['request:fake-smart:0', 'request:fake-fast:1', 'first:fake-smart:0']);
+  });
+  it('внешний обрыв не вызывает onFailure', async () => {
+    fake.behaviors['*'] = { hang: true }; const ac = new AbortController(); const p = run(ac.signal);
+    await vi.advanceTimersByTimeAsync(3000); ac.abort(); await p;
+    expect(log.some((l) => l.startsWith('failure'))).toBe(false);
+  });
+  it('обрыв после победы основной при уже запущенной запасной отдаёт победителя', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 3100, text: 'a b c d', tokenMs: 1000 }; fake.behaviors['fast-model'] = { hang: true };
+    const ac = new AbortController(); const p = run(ac.signal);
+    await vi.advanceTimersByTimeAsync(3500); expect(fake.calls).toHaveLength(2); ac.abort();
+    expect((await p).result).toMatchObject({ outcome: 'aborted', model: 'fake-smart', fallbackIndex: 0 });
+  });
+  it('слушатель внешнего сигнала не остаётся после завершения', async () => {
+    const ac = new AbortController(); let open = 0;
+    const add = ac.signal.addEventListener.bind(ac.signal); const remove = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = ((...a: Parameters<typeof add>) => { open++; add(...a); }) as typeof add;
+    ac.signal.removeEventListener = ((...a: Parameters<typeof remove>) => { open--; remove(...a); }) as typeof remove;
+    fake.behaviors['smart-model'] = { hang: true }; const p = run(ac.signal);
+    await vi.advanceTimersByTimeAsync(10000); await p;
+    expect(open).toBe(0);
+  });
+
+  describe('таймеры не остаются', () => {
+    it('после победителя', async () => {
+      fake.behaviors['smart-model'] = { hang: true }; const p = run(); await vi.advanceTimersByTimeAsync(5000); await p;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+    it('после падения всех трёх', async () => {
+      fake.behaviors['*'] = { failBeforeFirst: true }; const p = run(); await vi.advanceTimersByTimeAsync(2000); await p;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+    it('после внешнего обрыва', async () => {
+      fake.behaviors['*'] = { hang: true }; const ac = new AbortController(); const p = run(ac.signal);
+      await vi.advanceTimersByTimeAsync(3000); ac.abort(); await p; await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

@@ -43,7 +43,10 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       for (const c of ctrls) c.abort();
       resolve(r);
     };
-    const aborted = (): void => finish({ outcome: 'aborted', model: at(Math.max(winner, next - 1, 0)).key, fallbackIndex: Math.max(winner, next - 1, 0), usage: null });
+    const aborted = (): void => {
+      const index = winner !== -1 ? winner : Math.max(next - 1, 0);
+      finish({ outcome: 'aborted', model: at(index).key, fallbackIndex: index, usage: null });
+    };
     const onExternal = (): void => aborted();
     const died = (index: number, err: unknown): void => {
       clearTimeout(timers.get(index)); timers.delete(index);
@@ -56,7 +59,6 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       if (done || next >= models.length) return;
       const index = next++; const m = at(index);
       const ac = new AbortController(); ctrls.push(ac); running++;
-      a.signal.addEventListener('abort', () => ac.abort(), { once: true });
       a.hooks.onRequest(m, index);
       timers.set(index, setTimeout(() => { timers.delete(index); if (winner === -1) start(); }, m.firstTokenDeadlineMs));
       void (async () => {
