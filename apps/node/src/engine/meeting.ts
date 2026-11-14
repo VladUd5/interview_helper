@@ -55,7 +55,10 @@ export class Meeting {
     const { text, vision, fast } = this.snapshot.models;
     const providers = new Set([text.primary, ...text.fallbacks, vision.primary, ...vision.fallbacks, fast].map((m) => m.provider));
     for (const name of providers) {
-      try { this.deps.text(name).warm?.()?.catch(() => {}); } catch { /* an unknown provider fails at the first request, not here */ }
+      try { this.deps.text(name).warm?.()?.catch(() => {}); } catch (e) {
+        // registry messages name the missing variable and never hold a key value; this is the only place the operator sees them
+        this.deps.log.warn({ meetingId: this.id, provider: name, error: e instanceof Error ? e.message : typeof e }, 'text provider is not configured');
+      }
     }
   }
 

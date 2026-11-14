@@ -213,4 +213,23 @@ describe('прогрев при создании встречи', () => {
     expect(warmed.sort()).toEqual(['a', 'b', 'other']);
     expect(unhandled).toEqual([]);
   });
+  it('нет переменной провайдера — warn называет переменную, значения ключей не попадают в журнал', async () => {
+    const lines: string[] = [];
+    const log = pino({ level: 'warn' }, { write: (l: string) => { lines.push(l); } });
+    const providers = createProviders({ PROVIDER_OPENROUTER_URL: 'http://127.0.0.1:1/v1', OTHER_SECRET: 'sk-secret-value' });
+    const snapshot = {
+      meetingId: 'm', userId: 'u', language: 'ru', context: { text: '', terms: [] },
+      models: { speech: { key: 's', provider: 'fake', model: 'm' }, text: { primary: model('p', 'openrouter'), fallbacks: [model('f', 'openrouter')] },
+        vision: { primary: model('v', 'openrouter'), fallbacks: [] }, fast: model('x', 'openrouter') },
+      settings: { dualAnswer: false },
+    } as unknown as Snapshot;
+    const m = new Meeting({ snapshot, autoAnswer: false, deps: {
+      core: {} as CoreApi, speech: new FakeSpeech([]), text: providers.text, sink: { push: () => {} },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log,
+    } });
+    m.close();
+    const warns = lines.filter((l) => l.includes('PROVIDER_OPENROUTER_KEY'));
+    expect(warns).toHaveLength(1);
+    expect(lines.join('')).not.toContain('sk-secret-value');
+  });
 });
