@@ -41,6 +41,22 @@ describe('judge', () => {
     ['Okay okay okay', 'not_question'],
   ])('границы слов и обращение: %s → %s', (text, verdict) => expect(judge(text).verdict).toBe(verdict));
 
+  it.each([
+    ['Как мы можем это ускорить', 'question'],
+    ['Как мы будем масштабировать сервис', 'question'],
+    ['Как я могу оптимизировать этот запрос', 'question'],
+    ['Когда мы говорим про индексы, что вы имеете в виду', 'question'],
+    ['How would we scale this', 'question'],
+    ['When we deploy, how do we roll back', 'question'],
+    ['What we need to do is cache it', 'unsure'],
+    ['Как мы говорили, это работает быстро', 'unsure'],
+    ['Что ж, давайте начнём', 'unsure'],
+    ['Так что в итоге мы перешли на облако', 'unsure'],
+    ['Which is why we ended up choosing Postgres', 'unsure'],
+    ['Как известно, индексы ускоряют чтение', 'unsure'],
+    ['Мы используем Kafka, что удобно', 'unsure'],
+  ])('узкое исключение повествовательных: %s → %s', (text, verdict) => expect(judge(text).verdict).toBe(verdict));
+
   it('уверенность по правилам', () => {
     expect(judge('Как устроен мьютекс?').confidence).toBe(0.95);
     expect(judge('как устроен мьютекс').confidence).toBe(0.85);

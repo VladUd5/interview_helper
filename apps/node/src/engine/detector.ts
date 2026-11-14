@@ -18,7 +18,7 @@ function words(s: string): string[] {
 
 const INTERROGATIVE: string[][] = [
   ...['что', 'как', 'почему', 'зачем', 'когда', 'где', 'какой', 'какая', 'какое', 'какие', 'каких', 'какого', 'какому',
-    'каким', 'какую', 'какими', 'какой', 'расскажите', 'расскажи', 'объясните', 'объясни', 'опишите', 'опиши', 'поясните',
+    'каким', 'какую', 'какими', 'расскажите', 'расскажи', 'объясните', 'объясни', 'опишите', 'опиши', 'поясните',
     'what', "what's", 'how', 'why', 'when', 'where', 'which', 'explain', 'describe'].map((w) => [w]),
   ['чем', 'отличается'], ['в', 'чем', 'разница'], ['приведите', 'пример'], ['приведи', 'пример'],
   ['можете', 'ли'], ['знаете', 'ли'], ['tell', 'me'], ['can', 'you'], ['could', 'you'], ['walk', 'me', 'through'],
@@ -29,12 +29,23 @@ const TASK: string[][] = [
     'write', 'implement', 'design', 'solve'].map((w) => [w]),
 ];
 
-// Starts that look interrogative but are declarative ("как я уже говорил", "when we deployed ...").
-const DECLARATIVE = [
-  /^как (я|мы|уже|и|правило|раз|обычно|было)(?![\p{L}\p{N}])/u,
-  /^(когда|где) (я|мы|у меня|у нас)(?![\p{L}\p{N}])/u,
-  /^(when|where|what|how) (i|we|my|our)(?![\p{L}\p{N}])/u,
+// Starts that look interrogative but are declarative ("как я уже говорил", "what I did was ...").
+const IDIOMS = [
+  /^как (уже|и|правило|раз|обычно|было|известно|видите|видно)(?![\p{L}\p{N}])/u,
+  /^как (я|мы) уже(?![\p{L}\p{N}])/u,
+  /^(что ж|так что)(?![\p{L}\p{N}])/u,
+  /^which is why(?![\p{L}\p{N}])/u,
+  /^(what i did|how i handled it)(?![\p{L}\p{N}])/u,
 ];
+// "когда мы говорим ..." is declarative, "когда мы можем ..." is a question.
+const SUBJECT_START = /^(как|когда|где|what|how|when|where) (я|мы|у меня|у нас|i|we|my|our)(?![\p{L}\p{N}])/u;
+const MODAL_AFTER_SUBJECT =
+  /^(?:как|когда|где|what|how|when|where) (?:я|мы|i|we) (?:можем|могу|будем|буду|должны|должен|стоит|нужно|надо|can|could|should|would|do|will)(?![\p{L}\p{N}])/u;
+
+function declarative(ws: string[]): boolean {
+  const s = ws.join(' ');
+  return IDIOMS.some((re) => re.test(s)) || (SUBJECT_START.test(s) && !MODAL_AFTER_SUBJECT.test(s));
+}
 
 const FILLERS = new Set([
   'а', 'и', 'ну', 'так', 'вот', 'ок', 'окей', 'хорошо', 'ладно', 'итак', 'тогда', 'угу', 'ага', 'понятно', 'да', 'нет',
@@ -71,9 +82,21 @@ function candidates(text: string): string[][] {
 }
 
 function matches(text: string, list: string[][]): boolean {
-  return candidates(text).some((ws) => {
-    const rest = skipFillers(ws.map((w) => w.toLowerCase()));
-    return startsWith(rest, list) && !DECLARATIVE.some((re) => re.test(rest.join(' ')));
+  const starts = candidates(text).map((ws) => ws.map((w) => w.toLowerCase()));
+  const direct = starts.some((ws) => {
+    const rest = skipFillers(ws);
+    return startsWith(rest, list) && !declarative(ws) && !declarative(rest);
+  });
+  return direct || (list === INTERROGATIVE && subordinateThenMarker(text));
+}
+
+// "Когда мы говорим про индексы, что вы имеете в виду": a clause opening with a marker, then a second marker.
+function subordinateThenMarker(text: string): boolean {
+  const [first, ...later] = text.replace(/^[^\p{L}\p{N}]+/u, '').split(/[,;—–]/u);
+  if (!first || !startsWith(words(first.toLowerCase()), INTERROGATIVE)) return false;
+  return later.some((seg) => {
+    const rest = skipFillers(words(seg.toLowerCase()));
+    return startsWith(rest, INTERROGATIVE) && !declarative(rest);
   });
 }
 

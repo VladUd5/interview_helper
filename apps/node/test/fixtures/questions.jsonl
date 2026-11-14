@@ -190,3 +190,43 @@
 {"text": "That was the last question I had", "label": "not_question"}
 {"text": "Almost everything runs in docker containers on our side", "label": "not_question"}
 {"text": "ok so", "label": "not_question"}
+{"text": "Как мы можем масштабировать", "label": "question"}
+{"text": "Как мы будем это тестировать", "label": "question"}
+{"text": "Когда мы говорим про индексы, что вы имеете в виду", "label": "question"}
+{"text": "Как я могу ускорить этот запрос", "label": "question"}
+{"text": "а как мы будем деплоить это в прод", "label": "question"}
+{"text": "Когда мы можем использовать кеш а когда нельзя", "label": "question"}
+{"text": "Где мы будем хранить токены", "label": "question"}
+{"text": "How would we scale this", "label": "question"}
+{"text": "When we deploy, how do we roll back", "label": "question"}
+{"text": "How can we make this faster", "label": "question"}
+{"text": "what should we do about the cache invalidation", "label": "question"}
+{"text": "how do I even start with that", "label": "question"}
+{"text": "So how would we test this", "label": "question"}
+{"text": "и это это как вы как вы обрабатываете таймауты", "label": "question"}
+{"text": "ну вот а если сервис упадёт что тогда", "label": "question"}
+{"text": "вы бы вот здесь какой индекс поставили", "label": "question"}
+{"text": "и если честно вы бы это в", "label": "question"}
+{"text": "Where would we put the", "label": "question"}
+{"text": "um and then like how do you uh deal with retries", "label": "question"}
+{"text": "можете ещё раз повторить вопрос", "label": "question"}
+{"text": "Do you use any ORM at work", "label": "question"}
+{"text": "Как мы говорили вы можете рассказать про шардирование", "label": "question"}
+{"text": "Когда мы обсуждали кеш вы упомянули TTL, почему именно так", "label": "question"}
+{"text": "Мы будем использовать Redis для кеша", "label": "not_question"}
+{"text": "Мы можем начать с простого решения", "label": "not_question"}
+{"text": "Когда мы переписывали сервис, мы перешли на Go", "label": "not_question"}
+{"text": "Когда мы запускали проект у нас было три разработчика", "label": "not_question"}
+{"text": "Как мы выяснили позже проблема была в сети", "label": "not_question"}
+{"text": "Как мы видим на графике, нагрузка растёт", "label": "not_question"}
+{"text": "Where we work, deployments happen every day", "label": "not_question"}
+{"text": "When we talked last week you mentioned a new project", "label": "not_question"}
+{"text": "How we do code review is pretty standard here", "label": "not_question"}
+{"text": "так что дальше будет", "label": "not_question"}
+{"text": "Что ж, давайте начнём", "label": "not_question"}
+{"text": "ну мы это это как бы переписали на", "label": "not_question"}
+{"text": "and then we we kind of moved the", "label": "not_question"}
+{"text": "I will send you the link after the call", "label": "not_question"}
+{"text": "As I mentioned, we have a small team", "label": "not_question"}
+{"text": "мм ну в принципе да", "label": "not_question"}
+{"text": "что-то я не расслышал последнее слово", "label": "not_question"}
