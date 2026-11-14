@@ -44,15 +44,7 @@ export class Meeting {
   private readonly feed: FeedItem[] = [];
   private readonly qa: QaPair[] = [];
   /** The pause-to-confirmation state of the interviewer lane; `prep.hidden` is the turn nobody has taken yet. */
-  private readonly prep = new Prep<Run, Closed>({
-    discard: (run, reason) => {
-      run.silent = true;
-      if (run.held) this.clearHold(run); else this.finish(run, 'cancelled');
-      if (reason) this.emit({ type: 'service', kind: 'prep_cancelled', data: { reason } });
-    },
-    begin: (item) => this.checkOnClose(item),
-    deliver: (item) => { const rec = this.lanes.get('them'); if (rec) this.onUtterance('them', rec, item); },
-  });
+  private readonly prep: Prep<Run, Closed>;
   private visible: Run | null = null;
   private readonly live = new Set<Run>();
   private asks: number[] = [];
@@ -61,6 +53,15 @@ export class Meeting {
   constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[] }) {
     this.snapshot = a.snapshot; this.deps = a.deps; this.autoAnswer = a.autoAnswer;
     this.id = a.snapshot.meetingId; this.userId = a.snapshot.userId;
+    this.prep = new Prep<Run, Closed>({
+      discard: (run, reason) => {
+        run.silent = true;
+        if (run.held) this.clearHold(run); else this.finish(run, 'cancelled');
+        if (reason) this.emit({ type: 'service', kind: 'prep_cancelled', data: { reason } });
+      },
+      begin: (item) => this.checkOnClose(item),
+      deliver: (item) => { const rec = this.lanes.get('them'); if (rec) this.onUtterance('them', rec, item); },
+    }, this.deps.log);
     this.restore(a.history ?? []); this.warmProviders();
   }
 
@@ -177,7 +178,7 @@ export class Meeting {
     this.startAuto(text, marks, true);
     const run = this.prep.hidden!;
     const { classifierTimeoutMs: timeoutMs } = this.deps.config;
-    this.prep.check(run, text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal }));
+    this.prep.check(run, text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal, log: this.deps.log, meetingId: this.id }));
   }
 
   private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {

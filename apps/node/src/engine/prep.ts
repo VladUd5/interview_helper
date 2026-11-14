@@ -1,3 +1,4 @@
+import type { Logger } from 'pino';
 import { normalizeText } from './detector.js';
 
 export interface ClosedUtterance { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }
@@ -21,12 +22,12 @@ export interface PrepHooks<R, C> {
 export class Prep<R extends PrepRun, C extends Closed> {
   /** The hidden turn: a preparation (not announced) or an announced one nobody has taken yet. */
   hidden: R | null = null;
-  readonly gate = new CheckGate();
+  readonly gate: CheckGate;
   private timer: NodeJS.Timeout | null = null;
   private readonly queue: C[] = [];
   private closed = false;
 
-  constructor(private readonly hooks: PrepHooks<R, C>) {}
+  constructor(private readonly hooks: PrepHooks<R, C>, log?: Logger) { this.gate = new CheckGate(log); }
 
   /** The hidden turn while it is only a preparation. */
   get pending(): R | null { return this.hidden && !this.hidden.confirmed ? this.hidden : null; }
@@ -111,17 +112,25 @@ export class CheckGate {
   private cur: Check | null = null;
   private known: { text: string; yes: boolean } | null = null;
 
+  constructor(private readonly log?: Logger) {}
+
   /** Starts a check, aborting a previous one. `onResult` runs only for an answer that was not aborted; `onSettled` after it or after an abort. */
   start(text: string, call: (signal: AbortSignal) => Promise<boolean>, onResult: (yes: boolean) => void, onSettled: () => void): void {
     this.abort();
     const check: Check = { text, ac: new AbortController(), settled: false, onSettled };
     this.cur = check; this.known = null;
+    // a throwing callback is logged (class only) and never becomes an unhandled rejection; the waiters are released anyway
+    const guarded = (fn: () => void): void => {
+      try { fn(); } catch (err) { this.log?.warn({ error: err instanceof Error ? err.constructor.name : typeof err }, 'model check callback failed'); }
+    };
     void call(check.ac.signal).then((yes) => {
       if (check.settled) return;
       check.settled = true;
       this.known = { text, yes };
-      onResult(yes);
-      onSettled();
+      guarded(() => onResult(yes));
+      guarded(onSettled);
+    }).catch((err: unknown) => {
+      this.log?.warn({ error: err instanceof Error ? err.constructor.name : typeof err }, 'model check failed');
     });
   }
 

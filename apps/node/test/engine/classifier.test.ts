@@ -88,6 +88,32 @@ describe('classify', () => {
   });
 });
 
+describe('сбои проверки видны в журнале', () => {
+  const SECRET = 'СЕКРЕТНЫЙ ТЕКСТ РЕПЛИКИ';
+  let lines: Record<string, unknown>[];
+  const log = (): pino.Logger => pino({ level: 'debug' }, { write: (l: string) => { lines.push(JSON.parse(l)); } });
+  const check = (signal?: AbortSignal): Promise<boolean> =>
+    classify({ text: SECRET, fast: fastModel, providers: () => fake, prompts, timeoutMs: 400, signal, log: log(), meetingId: 'm1' });
+  beforeEach(() => { lines = []; });
+  it('ошибка запроса — warn с id встречи, ключом модели и классом ошибки, без текста', async () => {
+    fake.behaviors['fast-model'] = { failBeforeFirst: true, firstTokenMs: 10 }; const p = check(); await vi.advanceTimersByTimeAsync(50);
+    expect(await p).toBe(false);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ level: 40, meetingId: 'm1', model: 'fake-fast', error: 'FakeTextError' });
+    expect(JSON.stringify(lines)).not.toContain(SECRET);
+  });
+  it('срок — debug, без текста', async () => {
+    fake.behaviors['fast-model'] = { hang: true }; const p = check(); await vi.advanceTimersByTimeAsync(400);
+    expect(await p).toBe(false);
+    expect(lines.map((l) => l.level)).toEqual([20]); expect(lines[0]).toMatchObject({ model: 'fake-fast' });
+    expect(JSON.stringify(lines)).not.toContain(SECRET);
+  });
+  it('внешний обрыв ничего не пишет', async () => {
+    fake.behaviors['fast-model'] = { hang: true }; const ac = new AbortController(); const p = check(ac.signal); ac.abort();
+    expect(await p).toBe(false); expect(lines).toEqual([]);
+  });
+});
+
 describe('проверка сомнительных реплик во встрече', () => {
   beforeEach(() => { meeting.close(); meeting = make({ classifierEnabled: true }); });
   it('сомнительная реплика, проверка «да» — объявление', async () => {
@@ -216,6 +242,24 @@ describe('проверка сомнительных реплик во встре
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(300); pause('them');
     expect(fake.calls.filter((c) => c.model === 'fast-model' && c.req.maxTokens === 3)).toHaveLength(1);
     expect(fake.calls.filter((c) => c.model === 'smart-model')).toHaveLength(1);
+  });
+});
+
+describe('CheckGate: сбой обратного вызова', () => {
+  it('исключение в onResult не становится необработанным отказом, onSettled всё равно вызывается, в журнале warn', async () => {
+    const lines: Record<string, unknown>[] = [];
+    const log = pino({ level: 'debug' }, { write: (l: string) => { lines.push(JSON.parse(l)); } });
+    vi.useRealTimers(); // an unhandled rejection is reported on a later tick of the real loop
+    const rejections: unknown[] = []; const onRej = (e: unknown): void => { rejections.push(e); };
+    process.on('unhandledRejection', onRej);
+    try {
+      const gate = new CheckGate(log); let settled = 0;
+      gate.start('текст', () => Promise.resolve(true), () => { throw new TypeError('boom: секрет'); }, () => { settled++; });
+      await new Promise((r) => setImmediate(r));
+      expect(rejections).toEqual([]); expect(settled).toBe(1);
+      expect(lines).toHaveLength(1); expect(lines[0]).toMatchObject({ level: 40, error: 'TypeError' });
+      expect(JSON.stringify(lines)).not.toContain('секрет');
+    } finally { process.off('unhandledRejection', onRej); }
   });
 });
 

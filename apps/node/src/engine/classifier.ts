@@ -1,3 +1,4 @@
+import type { Logger } from 'pino';
 import type { TextModel } from '@ia/shared';
 import type { TextProviders } from '../providers/text.js';
 import type { Prompts } from './prompt.js';
@@ -12,6 +13,8 @@ const YES = /^\s*(yes|да)/i;
  */
 export async function classify(a: {
   text: string; fast: TextModel; providers: TextProviders; prompts: Prompts; timeoutMs: number; signal?: AbortSignal;
+  /** Failures go here with the model key and the error class, never the text. */
+  log?: Logger; meetingId?: string;
 }): Promise<boolean> {
   const ac = new AbortController();
   const onAbort = (): void => ac.abort();
@@ -19,7 +22,10 @@ export async function classify(a: {
   a.signal?.addEventListener('abort', onAbort, { once: true });
   let timer: NodeJS.Timeout | undefined;
   const cut = new Promise<false>((resolve) => {
-    timer = setTimeout(() => { ac.abort(); resolve(false); }, a.timeoutMs);
+    timer = setTimeout(() => {
+      a.log?.debug({ meetingId: a.meetingId, model: a.fast.key }, 'model check timed out');
+      ac.abort(); resolve(false);
+    }, a.timeoutMs);
     ac.signal.addEventListener('abort', () => resolve(false), { once: true });
   });
   const ask = (async (): Promise<boolean> => {
@@ -30,7 +36,12 @@ export async function classify(a: {
     });
     for await (const ev of stream) if (ev.type === 'delta') answer += ev.text;
     return YES.test(answer);
-  })().catch(() => false);
+  })().catch((err: unknown) => {
+    if (!ac.signal.aborted) {
+      a.log?.warn({ meetingId: a.meetingId, model: a.fast.key, error: err instanceof Error ? err.constructor.name : typeof err }, 'model check failed');
+    }
+    return false;
+  });
   try {
     return await Promise.race([ask, cut]);
   } finally {
