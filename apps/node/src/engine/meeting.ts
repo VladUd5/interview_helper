@@ -125,6 +125,7 @@ export class Meeting {
     this.clearConfirmTimer();
     if (this.hidden && !this.hidden.confirmed) this.dropPrep(null);
     this.gate.abort();
+    this.flushWaiting();
     if (this.hidden?.held) { const h = this.hidden; this.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
@@ -156,6 +157,17 @@ export class Meeting {
       if (lane === 'them' && this.gate.pendingFor(item.u.text)) return;
       rec.queue.shift();
       this.onUtterance(lane, rec, item);
+    }
+  }
+
+  /** On close the utterances still waiting for a check reach the feed with the verdict of the rules, no auto-answer. */
+  private flushWaiting(): void {
+    for (const [lane, rec] of this.lanes) {
+      for (const { u } of rec.queue.splice(0)) {
+        const verdict = lane === 'them' ? judge(u.text, this.recentThem()).verdict : null;
+        this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
+        capped(this.feed, { lane, text: u.text, verdict });
+      }
     }
   }
 

@@ -149,6 +149,28 @@ describe('проверка сомнительных реплик во встре
     expect(out.at(-1)).toMatchObject({ verdict: 'unsure', autoTriggered: false });
     expect(service().at(-1)).toMatchObject({ data: { reason: 'classifier' } });
   });
+  it('закрытие встречи: ожидающая реплика попадает в ленту, проверка оборвана, таймеров нет', async () => {
+    fake.behaviors['fast-model'] = { hang: true };
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100); end('them');
+    expect(events('utterance')).toHaveLength(0);
+    meeting.close();
+    expect(events('utterance')).toHaveLength(1);
+    expect(events('utterance')[0]).toMatchObject({ lane: 'them', text: UNSURE, verdict: 'unsure' });
+    expect(events('request')).toHaveLength(0); expect(events('answer')).toHaveLength(0);
+    expect(fake.calls.find((c) => c.model === 'fast-model')!.aborted).toBe(true);
+    expect(fake.calls.find((c) => c.model === 'smart-model')!.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(0); // the aborted check clears its own timer one microtask later
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('закрытие встречи: подготовка и таймер подтверждения сняты, ни answer, ни request', async () => {
+    fake.behaviors['fast-model'] = { hang: true };
+    piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
+    meeting.close();
+    expect(fake.calls.find((c) => c.model === 'smart-model')!.aborted).toBe(true);
+    expect(events('answer')).toHaveLength(0); expect(events('request')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(0); // the aborted check clears its own timer one microtask later
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it('запрос клиента обрывает проверку, подготовка — replaced', async () => {
     fake.behaviors['fast-model'] = { firstTokenMs: 300, text: 'yes' };
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(100);
