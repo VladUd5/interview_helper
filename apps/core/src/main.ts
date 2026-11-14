@@ -6,6 +6,7 @@ import { migrate } from './migrate.js';
 import { createSigner } from './auth/tokens.js';
 import { createMailer } from './auth/mailer.js';
 import { createCoreApp } from './http.js';
+import { startJobs } from './jobs.js';
 
 const config = loadCoreConfig();
 const log = pino({ level: process.env.LOG_LEVEL ?? 'info' });
@@ -23,11 +24,13 @@ const mailer = createMailer({ smtpUrl: config.smtpUrl, from: config.mailFrom, pr
 const app = createCoreApp({ db, signer, mailer, config, log });
 
 await app.listen({ port: config.port, host: '0.0.0.0' });
+const jobs = startJobs({ db, log });
 
 let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  jobs.stop();
   try {
     await app.close();
   } finally {
