@@ -1,3 +1,5 @@
+import { normalizeText } from './detector.js';
+
 /** The model check of one uncertain utterance: runs next to the answer preparation; at most one at a time. */
 interface Check { text: string; ac: AbortController; settled: boolean; onSettled: () => void }
 
@@ -21,10 +23,10 @@ export class CheckGate {
   }
 
   /** A check of this text has not answered yet. */
-  pendingFor(text: string): boolean { return this.cur !== null && !this.cur.settled && this.cur.text === text; }
+  pendingFor(text: string): boolean { return this.cur !== null && !this.cur.settled && normalizeText(this.cur.text) === normalizeText(text); }
 
   /** The answer of the check of this text, once there is one. */
-  answer(text: string): boolean | null { return this.known && this.known.text === text ? this.known.yes : null; }
+  answer(text: string): boolean | null { return this.known && normalizeText(this.known.text) === normalizeText(text) ? this.known.yes : null; }
 
   /** Forgets the answer: the utterance was handled or new words came. */
   forget(): void { this.known = null; }

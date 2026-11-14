@@ -6,6 +6,7 @@ import { EMPTY_PROMPTS, type EngineDeps } from '../../src/engine/deps.js';
 import type { AnswerReader, LaneHandle, UtteranceOut } from '../../src/engine/engine.js';
 import { classify } from '../../src/engine/classifier.js';
 import { Meeting } from '../../src/engine/meeting.js';
+import { CheckGate } from '../../src/engine/prep.js';
 import { FakeSpeech } from '../../src/providers/speech-fake.js';
 import { FakeText } from '../../src/providers/text-fake.js';
 
@@ -203,5 +204,16 @@ describe('проверка сомнительных реплик во встре
     piece('them', UNSURE); pause('them'); await vi.advanceTimersByTimeAsync(300); pause('them');
     expect(fake.calls.filter((c) => c.model === 'fast-model' && c.req.maxTokens === 3)).toHaveLength(1);
     expect(fake.calls.filter((c) => c.model === 'smart-model')).toHaveLength(1);
+  });
+});
+
+describe('CheckGate', () => {
+  it('сравнивает текст через normalizeText', async () => {
+    const gate = new CheckGate();
+    let release = (_: boolean): void => {};
+    gate.start('Мы используем Kafka', () => new Promise<boolean>((r) => { release = r; }), () => {}, () => {});
+    expect(gate.pendingFor('  мы используем   KAFKA ')).toBe(true);
+    release(true); await Promise.resolve(); await Promise.resolve();
+    expect(gate.answer('мы используем kafka')).toBe(true);
   });
 });
