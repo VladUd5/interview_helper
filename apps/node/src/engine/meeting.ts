@@ -6,7 +6,7 @@ import type { EngineDeps } from './deps.js';
 import { EngineError, type AnswerReader, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
 import { generate } from './generation.js';
 import { AudioLane } from './lane.js';
-import { CheckGate } from './prep.js';
+import { Prep, type Closed } from './prep.js';
 import { msg } from './messages.js';
 import { buildRequest, type QaPair, type TranscriptItem } from './prompt.js';
 import { Turn } from './turn.js';
@@ -17,10 +17,7 @@ const MINUTE_MS = 60_000;
 
 interface FeedItem extends TranscriptItem { verdict: Verdict | null }
 interface Stream { onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void }
-interface Closed { u: ClosedUtterance; pauseAt: number | null; started: boolean }
-interface ClosedUtterance { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }
-/** `queue`: closed utterances not yet handed out, in order; the first may wait for the model check. */
-interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null; queue: Closed[] }
+interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
   kind: RequestKind; usage: { in: number; out: number } | null;
@@ -46,9 +43,16 @@ export class Meeting {
   private readonly lanes = new Map<Lane, LaneRec>();
   private readonly feed: FeedItem[] = [];
   private readonly qa: QaPair[] = [];
-  private hidden: Run | null = null;
-  private confirmTimer: NodeJS.Timeout | null = null;
-  private readonly gate = new CheckGate();
+  /** The pause-to-confirmation state of the interviewer lane; `prep.hidden` is the turn nobody has taken yet. */
+  private readonly prep = new Prep<Run, Closed>({
+    discard: (run, reason) => {
+      run.silent = true;
+      if (run.held) this.clearHold(run); else this.finish(run, 'cancelled');
+      if (reason) this.emit({ type: 'service', kind: 'prep_cancelled', data: { reason } });
+    },
+    begin: (item) => this.checkOnClose(item),
+    deliver: (item) => { const rec = this.lanes.get('them'); if (rec) this.onUtterance('them', rec, item); },
+  });
   private visible: Run | null = null;
   private readonly live = new Set<Run>();
   private asks: number[] = [];
@@ -57,8 +61,7 @@ export class Meeting {
   constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[] }) {
     this.snapshot = a.snapshot; this.deps = a.deps; this.autoAnswer = a.autoAnswer;
     this.id = a.snapshot.meetingId; this.userId = a.snapshot.userId;
-    this.restore(a.history ?? []);
-    this.warmProviders();
+    this.restore(a.history ?? []); this.warmProviders();
   }
 
   /** Opens connections of the providers of this meeting's text, vision and fast models ahead of the first request; never awaited, never throws. */
@@ -105,13 +108,9 @@ export class Meeting {
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
-    if (this.hidden && !this.hidden.confirmed) this.dropPrep('replaced');
-    this.gate.abort();
-    if (this.hidden && same(this.hidden)) {
-      const run = this.hidden;
-      this.hidden = null;
-      return this.makeVisible(run);
-    }
+    this.prep.cancel('replaced');
+    const taken = this.prep.hidden && same(this.prep.hidden) ? this.prep.hidden : null;
+    if (taken) { this.prep.hidden = null; return this.makeVisible(taken); }
     if (this.visible?.kind === 'auto' && this.visible.turn.canAttach(now) && same(this.visible)) return this.visible.turn.attach();
     if (n !== '') return this.start('text', text, now);
     const question = this.pickQuestion();
@@ -122,11 +121,8 @@ export class Meeting {
   close(err?: EngineError): void {
     if (this.closed) return;
     this.closed = true;
-    this.clearConfirmTimer();
-    if (this.hidden && !this.hidden.confirmed) this.dropPrep(null);
-    this.gate.abort();
-    this.flushWaiting();
-    if (this.hidden?.held) { const h = this.hidden; this.hidden = null; this.settleHeld(h, 'cancelled'); }
+    this.flushWaiting(this.prep.close());
+    if (this.prep.hidden?.held) { const h = this.prep.hidden; this.prep.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
   }
@@ -136,38 +132,30 @@ export class Meeting {
   }
 
   private openLane(lane: Lane): LaneRec {
-    const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null, queue: [] };
+    const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null };
     rec.audio = new AudioLane({
       lane, provider: this.deps.speech, model: this.snapshot.models.speech, language: this.snapshot.language,
       terms: this.snapshot.context.terms, config: this.deps.config,
       events: {
-        draft: () => { if (lane === 'them') this.onNewWords(); },
+        draft: () => { if (lane === 'them') this.prep.newWords(); },
         pause: (p) => { rec.pauseAt = Date.now(); if (lane === 'them') this.onPause(rec, p); },
-        utterance: (u) => { rec.queue.push({ u, pauseAt: rec.pauseAt, started: false }); rec.pauseAt = null; this.drain(lane, rec); },
+        utterance: (u) => {
+          const item = { u, pauseAt: rec.pauseAt, started: false };
+          rec.pauseAt = null;
+          if (lane === 'them') this.prep.enqueue(item); else this.onUtterance(lane, rec, item); // the interviewer's queue up behind a model check
+        },
         reconnect: (attempt) => this.emit({ type: 'service', kind: 'lane_reconnect', data: { lane, attempt } }),
       },
     });
     return rec;
   }
 
-  /** Hands out the closed utterances in order; one waits while the model check of its text runs. */
-  private drain(lane: Lane, rec: LaneRec): void {
-    for (let item = rec.queue[0]; item && !this.closed; item = rec.queue[0]) {
-      if (!item.started) { item.started = true; if (lane === 'them') this.checkOnClose(item); }
-      if (lane === 'them' && this.gate.pendingFor(item.u.text)) return;
-      rec.queue.shift();
-      this.onUtterance(lane, rec, item);
-    }
-  }
-
   /** On close the utterances still waiting for a check reach the feed with the verdict of the rules, no auto-answer. */
-  private flushWaiting(): void {
-    for (const [lane, rec] of this.lanes) {
-      for (const { u } of rec.queue.splice(0)) {
-        const verdict = lane === 'them' ? judge(u.text, this.recentThem()).verdict : null;
-        this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
-        capped(this.feed, { lane, text: u.text, verdict });
-      }
+  private flushWaiting(waiting: Closed[]): void {
+    for (const { u } of waiting) {
+      const verdict = judge(u.text, this.recentThem()).verdict;
+      this.emit({ type: 'utterance', lane: 'them', text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
+      capped(this.feed, { lane: 'them', text: u.text, verdict });
     }
   }
 
@@ -177,38 +165,27 @@ export class Meeting {
     this.beginCheck(item.u.text, { speechEnd: item.u.speechEndAt, pause: item.pauseAt ?? undefined, decision: Date.now() });
   }
 
-  /** A closed utterance of the interviewer is waiting for the answer of its check. */
-  private closedWaiting(): boolean {
-    const head = this.lanes.get('them')?.queue[0];
-    return head !== undefined && this.gate.pendingFor(head.u.text);
-  }
-
   private canCheck(text: string): boolean {
-    return this.autoAnswer && this.deps.config.classifierEnabled && judge(text, this.recentThem()).verdict === 'unsure' && this.gate.answer(text) === null;
+    return this.autoAnswer && this.deps.config.classifierEnabled && judge(text, this.recentThem()).verdict === 'unsure' && this.prep.gate.answer(text) === null;
   }
 
   /** An uncertain utterance: the answer preparation and the model check start together. */
   private beginCheck(text: string, marks: { speechEnd: number; pause?: number; decision: number }): void {
     this.startAuto(text, marks, true);
-    const run = this.hidden!;
+    const run = this.prep.hidden!;
     const { classifierTimeoutMs: timeoutMs } = this.deps.config;
-    this.gate.start(text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal }),
-      (yes) => {
-        if (this.hidden !== run || run.confirmed) return;
-        if (yes) run.turn.marks.decision = Date.now(); else this.dropPrep('classifier');
-      },
-      () => { const rec = this.lanes.get('them'); if (rec) this.drain('them', rec); });
+    this.prep.check(run, text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal }));
   }
 
   private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
     const decision = Date.now();
-    const prep = lane === 'them' ? this.takePrep(u.text) : null;
+    const prep = lane === 'them' ? this.prep.take(u.text, this.autoAnswer) : null;
     let verdict: Verdict | null = null;
     let questionConfidence = 0;
     if (lane === 'them') {
       const j = judge(u.text, this.recentThem());
-      verdict = j.verdict === 'unsure' && this.gate.answer(u.text) === true ? 'question' : j.verdict; questionConfidence = j.confidence;
-      this.gate.forget();
+      verdict = j.verdict === 'unsure' && this.prep.gate.answer(u.text) === true ? 'question' : j.verdict; questionConfidence = j.confidence;
+      this.prep.gate.forget();
     }
     this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
     capped(this.feed, { lane, text: u.text, verdict });
@@ -217,8 +194,7 @@ export class Meeting {
     else if (auto) this.startAuto(u.text, { speechEnd: u.speechEndAt, pause: pauseAt ?? undefined, decision });
     rec.stream?.onUtterance({
       id: randomUUID(), meetingId: this.id, lane, text: u.text, confidence: u.confidence, startSec: u.startSec,
-      endSec: u.endSec, verdict, questionConfidence, autoTriggered: auto,
-    });
+      endSec: u.endSec, verdict, questionConfidence, autoTriggered: auto });
   }
 
   private recentThem(): string[] {
@@ -235,16 +211,15 @@ export class Meeting {
   }
 
   private noQuestion(): AnswerReader {
-    const text = msg(this.snapshot.language, 'no_question');
-    let closed = false;
+    const text = msg(this.snapshot.language, 'no_question'); let closed = false;
     return { async *[Symbol.asyncIterator]() { if (!closed) yield text; }, close() { closed = true; } };
   }
 
   private startAuto(question: string, marks: { speechEnd: number; pause?: number; decision: number }, early = false): void {
-    if (this.hidden) this.displaceHidden('cancelled');
+    if (this.prep.hidden) this.displaceHidden('cancelled');
     const run = this.newRun('auto', question, 'preparing');
     Object.assign(run.turn.marks, marks);
-    this.hidden = run;
+    this.prep.hidden = run;
     if (!early) this.confirm(run);
     this.generation(run);
   }
@@ -263,13 +238,9 @@ export class Meeting {
 
   /** A pause of the interviewer: a preparation starts, the confirm timer runs. */
   private onPause(rec: LaneRec, p: { text: string; speechEndAt: number }): void {
-    if (!this.deps.config.earlyStart) return;
-    const prep = this.hidden && !this.hidden.confirmed ? this.hidden : null;
-    if (prep && normalizeText(p.text) === normalizeText(prep.turn.question)) return;
-    this.clearConfirmTimer();
-    if (prep) this.dropPrep('replaced');
-    this.gate.abort();
-    this.confirmTimer = setTimeout(() => { this.confirmTimer = null; rec.audio.commit(); }, this.deps.config.confirmTimerMs);
+    if (!this.deps.config.earlyStart || this.prep.isPendingText(p.text)) return;
+    this.prep.cancel('replaced');
+    this.prep.armTimer(this.deps.config.confirmTimerMs, () => rec.audio.commit());
     if (!this.autoAnswer) return;
     const now = Date.now();
     const marks = { speechEnd: p.speechEndAt, pause: now, decision: now };
@@ -278,42 +249,11 @@ export class Meeting {
     else if (this.canCheck(p.text)) this.beginCheck(p.text, marks);
   }
 
-  /** New words of the interviewer: the preparation is void. */
-  private onNewWords(): void {
-    this.clearConfirmTimer();
-    if (this.closedWaiting()) return; // the new words belong to the next utterance; the closed one keeps waiting for its check
-    if (this.hidden && !this.hidden.confirmed) this.dropPrep('speech');
-    this.gate.abort(); this.gate.forget();
-  }
-
-  /** The utterance closed: the preparation of the same text is taken for announce, a different one is dropped. */
-  private takePrep(text: string): Run | null {
-    this.clearConfirmTimer();
-    const prep = this.hidden && !this.hidden.confirmed ? this.hidden : null;
-    if (!prep) return null;
-    if (this.autoAnswer && normalizeText(text) === normalizeText(prep.turn.question)) return prep;
-    this.dropPrep('speech');
-    return null;
-  }
-
-  private clearConfirmTimer(): void {
-    if (this.confirmTimer) { clearTimeout(this.confirmTimer); this.confirmTimer = null; }
-  }
-
-  /** Ends the hidden preparation before the announce: no answer event; `reason` goes to the feed (null on close). */
-  private dropPrep(reason: string | null): void {
-    const run = this.hidden!;
-    this.hidden = null;
-    run.silent = true;
-    if (run.held) this.clearHold(run); else this.finish(run, 'cancelled');
-    if (reason) this.emit({ type: 'service', kind: 'prep_cancelled', data: { reason } });
-  }
-
   /** A new request of the client: becomes the visible turn, displacing the visible and the hidden one. */
   private start(kind: 'ask' | 'text', question: string, now: number): AnswerReader {
     const run = this.newRun(kind, question, 'streaming');
     run.turn.marks.decision = now;
-    if (this.hidden) this.displaceHidden('superseded');
+    if (this.prep.hidden) this.displaceHidden('superseded');
     const reader = this.makeVisible(run);
     this.requestEvent(run);
     this.generation(run);
@@ -331,8 +271,8 @@ export class Meeting {
 
   /** The hidden turn is replaced by another one before anyone took it. */
   private displaceHidden(outcome: 'cancelled' | 'superseded'): void {
-    const h = this.hidden!;
-    this.hidden = null;
+    const h = this.prep.hidden!;
+    this.prep.hidden = null;
     if (h.held) this.settleHeld(h, outcome);
     else this.finish(h, outcome);
   }
@@ -349,7 +289,7 @@ export class Meeting {
   private settleHeld(run: Run, outcome: AnswerOutcome): void {
     const h = run.held!;
     this.clearHold(run);
-    if (this.hidden === run) this.hidden = null;
+    if (this.prep.hidden === run) this.prep.hidden = null;
     this.pushAnswer(run, outcome, h.text);
   }
 
@@ -406,13 +346,13 @@ export class Meeting {
     run.turn.finish(outcome, tail);
     run.ac.abort();
     this.live.delete(run);
-    if (this.hidden === run && outcome !== 'cancelled' && outcome !== 'superseded') {
+    if (this.prep.hidden === run && outcome !== 'cancelled' && outcome !== 'superseded') {
       // nobody has taken the announced turn: hold the answer back until a reader attaches or the window passes
       run.held = { outcome, text: answer };
       if (run.confirmed) this.armHold(run);
       return;
     }
-    if (this.hidden === run) this.hidden = null;
+    if (this.prep.hidden === run) this.prep.hidden = null;
     if (run.silent) return;
     if (outcome === 'done' || outcome === 'cut') capped(this.qa, { question: run.turn.question, answer });
     this.pushAnswer(run, outcome, answer);
@@ -425,10 +365,7 @@ export class Meeting {
   }
 
   private pushAnswer(run: Run, outcome: AnswerOutcome, text: string): void {
-    this.emit({
-      type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text,
-      outcome, marks: { ...run.turn.marks }, usage: run.usage,
-    });
+    this.emit({ type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text, outcome, marks: { ...run.turn.marks }, usage: run.usage });
   }
 
   private emit(e: WithoutMeeting<MeetingEventInput>): void {
