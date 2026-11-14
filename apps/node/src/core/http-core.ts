@@ -12,7 +12,7 @@ const STATUS: Partial<Record<CoreErrorCode, number>> = {
   invalid_code: 400, invalid: 400, not_found: 404,
 };
 
-interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; timeoutMs?: number }
+interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean }
 
 /** CoreApi over the core's internal HTTP API; every network failure becomes CoreError('unavailable'). */
 export class HttpCore implements CoreApi {
@@ -20,7 +20,10 @@ export class HttpCore implements CoreApi {
   private readonly secret: string;
   private readonly agent = new Agent({ keepAliveTimeout: 30_000 });
 
-  constructor(a: { url: string; secret: string }) {
+  private readonly timeouts: { default: number; long: number };
+
+  constructor(a: { url: string; secret: string; timeoutMs?: number; longTimeoutMs?: number }) {
+    this.timeouts = { default: a.timeoutMs ?? DEFAULT_TIMEOUT_MS, long: a.longTimeoutMs ?? LONG_TIMEOUT_MS };
     this.base = `${a.url.replace(/\/+$/, '')}/internal`;
     this.secret = a.secret;
   }
@@ -40,7 +43,7 @@ export class HttpCore implements CoreApi {
     try {
       const res = await fetch(`${this.base}${c.path}`, {
         method: c.method, headers, ...(body !== undefined ? { body } : {}), dispatcher: this.agent,
-        signal: AbortSignal.timeout(c.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+        signal: AbortSignal.timeout(c.long ? this.timeouts.long : this.timeouts.default),
       });
       status = res.status;
       text = await res.text();
@@ -59,6 +62,9 @@ export class HttpCore implements CoreApi {
     }
     throw new CoreError('unavailable');
   }
+
+  /** Closes the keep-alive connections. */
+  async close(): Promise<void> { await this.agent.close(); }
 
   private user = (id: string) => `/users/${encodeURIComponent(id)}`;
 
@@ -96,14 +102,14 @@ export class HttpCore implements CoreApi {
     await this.call({ method: 'POST', path: `/meetings/${encodeURIComponent(meetingId)}/close`, body: { reason } });
   }
   async pushEvents(events: MeetingEvent[]): Promise<void> {
-    await this.call({ method: 'POST', path: '/events', body: { events }, timeoutMs: LONG_TIMEOUT_MS });
+    await this.call({ method: 'POST', path: '/events', body: { events }, long: true });
   }
   async pushLatency(samples: { model: string; firstTokenMs: number; at: number }[]): Promise<void> {
     await this.call({ method: 'POST', path: '/latency', body: { samples } });
   }
   saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
     return this.call({ method: 'POST', path: `/files?meetingId=${encodeURIComponent(a.meetingId)}`,
-      raw: { mime: a.mime, data: a.data }, timeoutMs: LONG_TIMEOUT_MS });
+      raw: { mime: a.mime, data: a.data }, long: true });
   }
   catalog(): Promise<CatalogModelDto[]> {
     return this.call({ method: 'GET', path: '/catalog' });

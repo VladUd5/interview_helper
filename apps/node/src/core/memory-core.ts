@@ -22,11 +22,16 @@ const text = (key: string, model: string, reasoning: TextModel['reasoning'] = 'o
 const CODE_RESEND_MS = 60_000;
 const CODE_TTL_MS = 10 * 60_000;
 const CODE_MAX_WRONG = 5;
+const RESUME_EVENTS = 200;
+const MAX_FILE_BYTES = 10_485_760;
+const FILE_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png' };
 
 /** Full in-memory CoreApi, for tests and local runs. */
 export class MemoryCore implements CoreApi {
   failing = false;
+  /** Accepted events only: of known meetings, each id once (what the real core stores). */
   readonly events: MeetingEvent[] = [];
+  /** Raw pushEvents calls, exactly as received (including duplicates and events of unknown meetings). */
   readonly batches: MeetingEvent[][] = [];
   readonly latency: { model: string; firstTokenMs: number; at: number }[] = [];
   readonly closed: [meetingId: string, reason: 'user' | 'node'][] = [];
@@ -36,6 +41,7 @@ export class MemoryCore implements CoreApi {
 
   private allowed = new Set<string>();
   private denied = new Set<string>();
+  private disabledModels = new Set<string>();
   private users = new Map<string, UserDto>();
   private codes = new Map<string, { code: string; sentAt: number; wrong: number }>();
   private languages = new Map<string, string>();
@@ -63,6 +69,8 @@ export class MemoryCore implements CoreApi {
   disallow(email: string): void { this.allowed.delete(MemoryCore.normalize(email)); }
   /** Test helper: refuses the user's meetings regardless of the allow-list. */
   deny(userId: string): void { this.denied.add(userId); }
+  /** Test helper: hides a catalog model from catalog(), as disabling it in the real core does. */
+  disableModel(key: string): void { this.disabledModels.add(key); }
   lastCode(email: string): string | undefined { return this.codes.get(MemoryCore.normalize(email))?.code; }
 
   /** Looks up or creates the user of an allowed email (what a successful login does). */
@@ -164,7 +172,10 @@ export class MemoryCore implements CoreApi {
     this.check();
     const m = this.meetings.get(meetingId);
     if (!m || !m.open) throw new CoreError('not_resumable');
-    const events = this.events.filter((e) => e.meetingId === meetingId).sort((x, y) => x.at - y.at);
+    const events = this.events
+      .filter((e) => e.meetingId === meetingId && (e.type === 'utterance' || e.type === 'request' || e.type === 'answer'))
+      .sort((x, y) => x.at - y.at)
+      .slice(-RESUME_EVENTS);
     return { snapshot: m.snapshot, events };
   }
 
@@ -179,7 +190,7 @@ export class MemoryCore implements CoreApi {
     this.check();
     this.batches.push(events);
     for (const e of events) {
-      if (this.seenEventIds.has(e.id)) continue;
+      if (!this.meetings.has(e.meetingId) || this.seenEventIds.has(e.id)) continue;
       this.seenEventIds.add(e.id);
       this.events.push(e);
     }
@@ -193,7 +204,11 @@ export class MemoryCore implements CoreApi {
   async saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
     this.check();
     if (this.saveDelayMs > 0) await new Promise((r) => setTimeout(r, this.saveDelayMs));
-    const key = `${a.meetingId}/${newId()}.${a.mime === 'image/png' ? 'png' : 'jpg'}`;
+    const ext = FILE_EXT[a.mime];
+    if (!ext) throw new CoreError('invalid', 'Допустимы только изображения jpeg и png');
+    if (a.data.length > MAX_FILE_BYTES) throw new CoreError('invalid', 'Файл слишком большой. Не больше 10 МБ');
+    if (!this.meetings.has(a.meetingId)) throw new CoreError('not_found', 'Встреча не найдена');
+    const key = `${a.meetingId}/${newId()}.${ext}`;
     this.files.set(key, a);
     return { key };
   }
@@ -212,6 +227,6 @@ export class MemoryCore implements CoreApi {
       row('fake-vision', 'vision', 'vision-model', ['fake-vision-2', 'fake-vision-3']),
       row('fake-vision-2', 'vision', 'vision-model-2', []),
       row('fake-vision-3', 'vision', 'vision-model-3', []),
-    ];
+    ].filter((m) => !this.disabledModels.has(m.key));
   }
 }

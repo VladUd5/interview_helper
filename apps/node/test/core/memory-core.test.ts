@@ -3,7 +3,7 @@ import { CoreError, type MeetingEvent } from '@ia/shared';
 import { MemoryCore } from '../../src/core/memory-core.js';
 
 const ev = (id: string, at: number, meetingId: string): MeetingEvent =>
-  ({ id, at, meetingId, type: 'service', kind: 'alive', data: {} });
+  ({ id, at, meetingId, type: 'utterance', lane: 'them', text: '', confidence: 1, startSec: 0, endSec: 1, verdict: null });
 
 describe('MemoryCore', () => {
   it('код из 6 цифр, фиксированный код, повтор раньше минуты', async () => {
@@ -30,7 +30,10 @@ describe('MemoryCore', () => {
     await c.pushEvents([ev('2', 20, s2.meetingId), ev('1', 10, s2.meetingId)]);
     await c.pushEvents([ev('1', 10, s2.meetingId)]);
     expect((await c.resumeMeeting(s2.meetingId)).events.map((e) => e.id)).toEqual(['1', '2']);
-    expect(c.batches).toHaveLength(2);
+    expect(c.batches).toHaveLength(2); // raw pushes
+    await c.pushEvents([ev('9', 5, 'unknown-meeting')]);
+    expect(c.events.map((e) => e.id)).toEqual(['2', '1']); // accepted only: no duplicates, no unknown meetings
+    expect(c.batches).toHaveLength(3);
     c.deny('u');
     await expect(c.openMeeting({ userId: 'u', title: '' })).rejects.toBeInstanceOf(CoreError);
   });

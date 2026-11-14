@@ -7,6 +7,7 @@ coreContract('MemoryCore', async () => {
     core: mem,
     allow: async (email) => mem.allow(email),
     codeFor: async (email) => mem.lastCode(email)!,
+    disableModel: async (key) => mem.disableModel(key),
     cleanup: async () => undefined,
   };
 });

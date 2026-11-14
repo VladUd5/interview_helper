@@ -27,7 +27,7 @@ const uuid = z.string().refine(isUuid, 'must be a uuid');
 const email = z.string().min(1).max(320);
 const userParams = z.object({ id: uuid });
 const samples = z.object({
-  samples: z.array(z.object({ model: z.string().min(1), firstTokenMs: z.number().finite().min(0), at: z.number().finite() })),
+  samples: z.array(z.object({ model: z.string().min(1), firstTokenMs: z.number().min(0).max(2_147_483_647), at: z.number().min(0).max(8_640_000_000_000_000) })),
 });
 
 const digest = (s: string): Buffer => createHash('sha256').update(s).digest();

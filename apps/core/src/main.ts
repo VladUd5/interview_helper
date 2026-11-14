@@ -28,9 +28,12 @@ let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
-  await app.close();
-  await db.end();
-  process.exit(0);
+  try {
+    await app.close();
+  } finally {
+    await db.end().catch(() => undefined);
+    process.exit(0);
+  }
 }
 process.on('SIGTERM', () => void stop());
 process.on('SIGINT', () => void stop());

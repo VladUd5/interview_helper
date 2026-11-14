@@ -8,6 +8,8 @@ export interface ContractHarness {
   core: CoreApi;
   allow(email: string): Promise<void>;
   codeFor(email: string): Promise<string>;
+  /** Disables a non-default catalog model so that catalog() must stop listing it. */
+  disableModel(key: string): Promise<void>;
   cleanup(): Promise<void>;
 }
 
@@ -99,6 +101,17 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       expect(events.map((e) => e.id)).toEqual([e1.id, e2.id]);
     });
 
+    it('события неизвестной встречи отбрасываются, service-события в resume не попадают', async () => {
+      const { user } = await login();
+      const m = await h.core.openMeeting({ userId: user.id, title: '' });
+      const stray = utterance(randomUUID(), 500);
+      const kept = utterance(m.meetingId, 1000);
+      const service: MeetingEvent = { id: randomUUID(), meetingId: m.meetingId, at: 1500, type: 'service', kind: 'alive', data: {} };
+      await h.core.pushEvents([stray, kept, service]);
+      const { events } = await h.core.resumeMeeting(m.meetingId);
+      expect(events.map((e) => e.id)).toEqual([kept.id]);
+    });
+
     it('resumeMeeting неизвестной встречи → not_resumable', async () => {
       await expect(h.core.resumeMeeting(randomUUID())).rejects.toMatchObject({ code: 'not_resumable' });
     });
@@ -118,15 +131,28 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       expect(key.startsWith(m.meetingId)).toBe(true);
     });
 
+    it('saveFile: чужой тип — invalid, неизвестная встреча — not_found', async () => {
+      const { user } = await login();
+      const m = await h.core.openMeeting({ userId: user.id, title: '' });
+      await expect(h.core.saveFile({ meetingId: m.meetingId, mime: 'text/plain', data: PNG }))
+        .rejects.toMatchObject({ code: 'invalid' });
+      await expect(h.core.saveFile({ meetingId: randomUUID(), mime: 'image/png', data: PNG }))
+        .rejects.toMatchObject({ code: 'not_found' });
+    });
+
     it('catalog отдаёт только включённые модели', async () => {
+      const before = await h.core.catalog();
+      expect(before.map((m) => m.key)).toContain('fake-vision-3');
+      await h.disableModel('fake-vision-3');
       const list = await h.core.catalog();
-      expect(list.length).toBeGreaterThan(0);
+      expect(list.map((m) => m.key)).not.toContain('fake-vision-3');
+      expect(list.map((m) => m.key)).toContain('fake-fast');
       expect(list.every((m) => m.enabled)).toBe(true);
     });
 
     it('pushLatency принимает пустой и непустой список', async () => {
-      await h.core.pushLatency([]);
-      await h.core.pushLatency([{ model: 'fake-fast', firstTokenMs: 300, at: Date.now() }]);
+      await expect(h.core.pushLatency([])).resolves.toBeUndefined();
+      await expect(h.core.pushLatency([{ model: 'fake-fast', firstTokenMs: 300, at: Date.now() }])).resolves.toBeUndefined();
     });
   });
 }
