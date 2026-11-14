@@ -8,6 +8,7 @@ import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
 import { MeetingEngine } from './engine/engine.js';
 import { MemoryCore } from './core/memory-core.js';
+import { HttpCore } from './core/http-core.js';
 import type { CoreApi } from '@ia/shared';
 
 const cfg = loadConfig();
@@ -25,8 +26,10 @@ if (coreUrl === 'memory:') {
   });
   for (const e of (process.env.DEV_ALLOW ?? '').split(',')) if (e.trim()) mem.allow(e);
   core = mem;
+} else if (/^https?:\/\//.test(coreUrl)) {
+  core = new HttpCore({ url: coreUrl, secret: process.env.NODE_SECRET ?? '' });
 } else {
-  console.error(`CORE_URL="${coreUrl}" is not implemented yet: the HTTP core client arrives in a later task. Use CORE_URL=memory:`);
+  console.error(`CORE_URL="${coreUrl}" is not supported. Use CORE_URL=http://host:port or CORE_URL=memory:`);
   process.exit(1);
 }
 

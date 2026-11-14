@@ -9,6 +9,7 @@
     "@ia/shared": "*",
     "fastify": "^5.0.0",
     "pino": "^10.0.0",
+    "undici": "^8.12.4",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

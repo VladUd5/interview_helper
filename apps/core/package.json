@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@ia/shared": "*",
+    "fastify": "^5.12.8",
     "jose": "^6.2.17",
     "nodemailer": "^10.5.0",
     "pg": "^8.23.1",

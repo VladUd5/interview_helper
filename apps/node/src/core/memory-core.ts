@@ -193,7 +193,7 @@ export class MemoryCore implements CoreApi {
   async saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
     this.check();
     if (this.saveDelayMs > 0) await new Promise((r) => setTimeout(r, this.saveDelayMs));
-    const key = newId();
+    const key = `${a.meetingId}/${newId()}.${a.mime === 'image/png' ? 'png' : 'jpg'}`;
     this.files.set(key, a);
     return { key };
   }
