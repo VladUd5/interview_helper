@@ -12,7 +12,8 @@
     "typecheck": "tsc -b",
     "db:up": "docker compose -f deploy/compose.dev.yml up -d",
     "dev:node": "tsx apps/node/src/main.ts",
-    "dev:core": "tsx apps/core/src/main.ts"
+    "dev:core": "tsx apps/core/src/main.ts",
+    "admin": "tsx apps/core/src/cli.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
