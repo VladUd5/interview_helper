@@ -26,6 +26,8 @@ export function toGrpcError(err: unknown): grpc.ServiceError {
         return grpcError(grpc.status.ALREADY_EXISTS, 'Код уже отправлен');
       case 'invalid_code':
         return grpcError(grpc.status.INVALID_ARGUMENT, 'Неверный код');
+      case 'invalid':
+        return grpcError(grpc.status.INVALID_ARGUMENT, err.message !== err.code ? err.message : 'Неверное значение');
       case 'unavailable':
         return grpcError(grpc.status.UNAVAILABLE, 'Сервер временно недоступен');
       default:

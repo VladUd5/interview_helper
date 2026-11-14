@@ -12,6 +12,15 @@ import { call, startNode } from '../harness.js';
 const have = bundleAvailable();
 if (!have) console.warn('GHOSTGPT_MAIN_JS bundle not found: auth tests are skipped');
 
+describe('CoreError invalid mapping', () => {
+  it('код 3 и текст из ошибки', () => {
+    const e = toGrpcError(new CoreError('invalid', 'Контекст слишком длинный'));
+    expect([e.code, e.details]).toEqual([3, 'Контекст слишком длинный']);
+    const g = toGrpcError(new CoreError('invalid'));
+    expect([g.code, g.details]).toEqual([3, 'Неверное значение']);
+  });
+});
+
 describe('EngineError mapping', () => {
   it('коды и тексты', () => {
     const limit = toGrpcError(new EngineError('limit'));
