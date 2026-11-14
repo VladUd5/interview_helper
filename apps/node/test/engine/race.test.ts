@@ -68,16 +68,35 @@ describe('generate with a race on the first-token deadline', () => {
     expect((await p).result.outcome).toBe('aborted'); expect(fake.calls.every((c) => c.aborted)).toBe(true);
   });
 
-  it('запасная упала, пока основная ещё идёт — результат ждёт основную', async () => {
+  it('запасная упала, пока основная просрочила срок — вторая запасная стартует сразу', async () => {
     fake.behaviors['smart-model'] = { firstTokenMs: 4000 }; fake.behaviors['fast-model'] = { failBeforeFirst: true };
     let settled = false; const p = run(); void p.then(() => { settled = true; });
     await vi.advanceTimersByTimeAsync(3500);
-    expect(fake.calls).toHaveLength(2); expect(settled).toBe(false); expect(log).toContain('failure:fake-fast:1');
+    expect(fake.calls).toHaveLength(3); expect(log).toContain('failure:fake-fast:1'); expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(5000);
-    expect((await p).result).toMatchObject({ outcome: 'done', model: 'fake-smart', fallbackIndex: 0 });
-    expect(fake.calls).toHaveLength(2); // the third model is not started after the second one died
+    expect((await p).result).toMatchObject({ outcome: 'done', model: 'fake-backup', fallbackIndex: 2 });
     expect(log.filter((l) => l.startsWith('failure'))).toEqual(['failure:fake-fast:1']);
-    expect(log.filter((l) => l.startsWith('first'))).toEqual(['first:fake-smart:0']);
+    expect(log.filter((l) => l.startsWith('first'))).toEqual(['first:fake-backup:2']);
+  });
+  it('основная висит, запасная упала сразу — вторая запасная не ждёт основную', async () => {
+    fake.behaviors['smart-model'] = { hang: true }; fake.behaviors['fast-model'] = { failBeforeFirst: true, firstTokenMs: 0 };
+    const p = run(); await vi.advanceTimersByTimeAsync(3100);
+    expect(fake.calls).toHaveLength(3); await vi.advanceTimersByTimeAsync(1000);
+    expect((await p).result).toMatchObject({ outcome: 'done', model: 'fake-backup', fallbackIndex: 2 });
+  });
+  it('запущенная в пределах срока ещё жива — упавшая не запускает следующую', async () => {
+    fake.behaviors['smart-model'] = { firstTokenMs: 3500, failBeforeFirst: true }; fake.behaviors['fast-model'] = { firstTokenMs: 2000 };
+    const p = run(); await vi.advanceTimersByTimeAsync(3600);
+    expect(log).toContain('failure:fake-smart:0'); expect(fake.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await p).result).toMatchObject({ model: 'fake-fast', fallbackIndex: 1 }); expect(fake.calls).toHaveLength(2);
+  });
+  it('все три молчат — после последнего срока один период ожидания и failed', async () => {
+    fake.behaviors['*'] = { hang: true }; let settled = false; const p = run(); void p.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(11999); expect(settled).toBe(false); expect(fake.calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await p).result).toMatchObject({ outcome: 'failed' });
+    expect(fake.calls.every((c) => c.aborted)).toBe(true); expect(vi.getTimerCount()).toBe(0);
   });
   it('основная упала, когда запасная уже стартовала — побеждает запасная', async () => {
     fake.behaviors['smart-model'] = { firstTokenMs: 3500, failBeforeFirst: true }; fake.behaviors['fast-model'] = { firstTokenMs: 1000 };

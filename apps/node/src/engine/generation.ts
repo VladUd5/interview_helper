@@ -29,6 +29,9 @@ export function generate(a: GenerateArgs): Promise<GenerationResult> {
   return a.raceOnDeadline ? race(a) : sequential(a);
 }
 
+/** Key of the final grace timer among the deadline timers (which are keyed by model index). */
+const GRACE = -1;
+
 function race(a: GenerateArgs): Promise<GenerationResult> {
   const models: TextModel[] = [a.choice.primary, ...a.choice.fallbacks];
   const at = (i: number): TextModel => models[i] ?? a.choice.primary;
@@ -52,15 +55,27 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       clearTimeout(timers.get(index)); timers.delete(index);
       a.hooks.onFailure?.(at(index), index, err);
       running--;
-      if (winner !== -1 || running > 0) return;
-      if (next < models.length) start(); else finish({ outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null });
+      if (winner !== -1 || timers.size > 0) return; // a running model still inside its deadline is worth waiting for
+      if (next < models.length) start();
+      else if (running === 0) failAll();
+      else armGrace();
+    };
+    const failAll = (): void => finish({ outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null });
+    /** Nobody is left to start and every running model is overdue: one more period, then give up. */
+    const armGrace = (): void => {
+      if (timers.size > 0) return;
+      timers.set(GRACE, setTimeout(() => { timers.delete(GRACE); if (winner === -1) failAll(); }, at(models.length - 1).firstTokenDeadlineMs));
     };
     const start = (): void => {
       if (done || next >= models.length) return;
       const index = next++; const m = at(index);
       const ac = new AbortController(); ctrls.push(ac); running++;
       a.hooks.onRequest(m, index);
-      timers.set(index, setTimeout(() => { timers.delete(index); if (winner === -1) start(); }, m.firstTokenDeadlineMs));
+      timers.set(index, setTimeout(() => {
+        timers.delete(index);
+        if (winner !== -1) return;
+        if (next < models.length) start(); else armGrace();
+      }, m.firstTokenDeadlineMs));
       void (async () => {
         let first = false; let usage: { in: number; out: number } | null = null;
         try {
