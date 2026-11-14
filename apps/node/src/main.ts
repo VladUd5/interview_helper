@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import * as grpc from '@grpc/grpc-js';
 import pino from 'pino';
 import { coreStartupError, loadConfig } from './config.js';
@@ -6,7 +7,7 @@ import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
 import { createVerifier } from './compat/auth.js';
 import { setErrorLogger } from './compat/errors.js';
-import { EMPTY_PROMPTS } from './engine/deps.js';
+import { loadPrompts } from './engine/prompt.js';
 import { MeetingEngine } from './engine/engine.js';
 import { createProviders } from './providers/registry.js';
 import { MemoryCore } from './core/memory-core.js';
@@ -41,12 +42,12 @@ if (coreUrl === 'memory:') {
 }
 
 const providers = createProviders(process.env);
-// stand-ins until the event queue (T22) and the prompt loader (T17) exist
+// stand-in until the event queue (T22) exists
 const engine = new MeetingEngine({
   core, config: cfg.engine, log,
   speech: providers.speech, text: providers.text,
   sink: { push: () => {} },
-  prompts: EMPTY_PROMPTS,
+  prompts: loadPrompts(process.env.PROMPTS_DIR ?? fileURLToPath(new URL('../prompts', import.meta.url))),
 });
 const verifier = createVerifier(core, Date.now, log);
 await verifier.start();

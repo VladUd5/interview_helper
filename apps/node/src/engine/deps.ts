@@ -3,11 +3,9 @@ import type { CoreApi, MeetingEventInput } from '@ia/shared';
 import type { EngineConfig } from '../config.js';
 import type { SpeechProvider } from '../providers/speech.js';
 import type { TextProviders } from '../providers/text.js';
+import type { Prompts } from './prompt.js';
 
 export interface EventSink { push(e: MeetingEventInput): void }
-
-/** Placeholder until T17 defines the real type in engine/prompt.ts and moves it there. */
-export interface Prompts { base: string; auto: string; manual: string; screenshot: string; short: string; classifier: string }
 
 /** Empty prompts for stand-ins and tests until T17. */
 export const EMPTY_PROMPTS: Prompts = { base: '', auto: '', manual: '', screenshot: '', short: '', classifier: '' };
