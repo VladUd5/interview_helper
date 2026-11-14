@@ -314,11 +314,12 @@ export class Meeting {
       transcript: this.feed.map(({ lane, text }) => ({ lane, text })), qa: [...this.qa],
       question: turn.question, images: [], prompts: this.deps.prompts, config: this.deps.config,
     });
+    const starts: number[] = [];
     void generate({
       choice: this.snapshot.models.text, body, providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline,
       hooks: {
-        onRequest: (m, i) => { run.model = m.key; run.fallbackIndex = i; turn.marks.request = Date.now(); },
-        onFirst: () => { turn.marks.modelFirst = Date.now(); },
+        onRequest: (m, i) => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
+        onFirst: (m, i) => { run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; turn.marks.modelFirst = Date.now(); },
         onDelta: (t) => turn.push(t),
         onFailure: (m, i, err) => {
           const error = err instanceof Error ? err.constructor.name : typeof err;
