@@ -1,0 +1,13 @@
+defaults: {speech: deepgram-nova-3, text: gpt-luna, vision: vision-gemini-flash, fast: claude-haiku}
+models:
+  - {key: deepgram-nova-3, kind: speech, provider: deepgram, model: nova-3, title: Deepgram Nova 3}
+  - {key: gpt-luna, kind: text, provider: openrouter, model: openai/gpt-6-luna, title: GPT Luna, reasoning: off, fallbacks: [claude-haiku, gemini-flash]}
+  - {key: claude-haiku, kind: text, provider: openrouter, model: anthropic/claude-haiku-5.5, title: Claude Haiku, reasoning: off, fallbacks: [gpt-luna, gemini-flash]}
+  - {key: gemini-flash, kind: text, provider: openrouter, model: google/gemini-3.8-flash, title: Gemini Flash, reasoning: low, fallbacks: [gpt-luna, claude-haiku]}
+  - {key: deepseek-flash, kind: text, provider: openrouter, model: deepseek/deepseek-v4.1-flash, title: DeepSeek Flash, reasoning: off, fallbacks: [gpt-luna, claude-haiku]}
+  - {key: glm-flash, kind: text, provider: openrouter, model: z-ai/glm-5.3-flash, title: GLM Flash, reasoning: low, fallbacks: [gemini-flash, gpt-luna]}
+  - {key: kimi-k3, kind: text, provider: openrouter, model: moonshotai/kimi-k3, title: Kimi K3, reasoning: off, fallbacks: [claude-haiku, gpt-luna]}
+  - {key: grok-fast, kind: text, provider: openrouter, model: x-ai/grok-4.3, title: Grok Fast, reasoning: off, fallbacks: [claude-haiku, gemini-flash]}
+  - {key: vision-gemini-flash, kind: vision, provider: openrouter, model: google/gemini-3.8-flash, title: Gemini Flash (скриншоты), reasoning: low, fallbacks: [vision-gpt-luna, vision-claude-haiku]}
+  - {key: vision-gpt-luna, kind: vision, provider: openrouter, model: openai/gpt-6-luna, title: GPT Luna (скриншоты), reasoning: off, fallbacks: [vision-claude-haiku, vision-gemini-flash]}
+  - {key: vision-claude-haiku, kind: vision, provider: openrouter, model: anthropic/claude-haiku-5.5, title: Claude Haiku (скриншоты), reasoning: off, fallbacks: [vision-gpt-luna, vision-gemini-flash]}
