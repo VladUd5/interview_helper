@@ -5,6 +5,8 @@ import type { EngineConfig } from '../config.js';
 import type { ChatMessage, ChatPart } from '../providers/text.js';
 import type { ImageIn } from './engine.js';
 
+/** The question of a screenshot sent without a text, as the next requests see it. */
+export const SCREENSHOT_QUESTION = '[скриншот]';
 export interface Prompts { base: string; auto: string; manual: string; screenshot: string; short: string; classifier: string }
 export interface TranscriptItem { lane: Lane; text: string }
 export interface QaPair { question: string; answer: string }

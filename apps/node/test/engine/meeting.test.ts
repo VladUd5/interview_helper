@@ -198,9 +198,6 @@ describe('автоответ и запросы', () => {
     for (let i = 0; i < 30; i++) meeting.ask('x' + i, []);
     expect(() => meeting.ask('ещё', [])).toThrow(expect.objectContaining({ code: 'limit' }));
   });
-  it('запрос с картинками отклоняется', () => {
-    expect(() => meeting.ask('что тут', [{ mime: 'image/png', data: Buffer.alloc(1) }])).toThrow(expect.objectContaining({ code: 'bad_request' }));
-  });
   it('история восстанавливает ленту и предыдущие вопросы', async () => {
     meeting.close(); sink = [];
     const history = [

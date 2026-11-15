@@ -4,11 +4,13 @@ import { classify } from './classifier.js';
 import { judge, normalizeText } from './detector.js';
 import type { EngineDeps } from './deps.js';
 import { EngineError, type AnswerReader, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
+import { checkImages, Saving } from './files.js';
 import { generate, generateDual } from './generation.js';
+import { replay, warmProviders } from './history.js';
 import { AudioLane } from './lane.js';
 import { Prep, type Closed } from './prep.js';
 import { msg } from './messages.js';
-import { buildRequest, type QaPair, type TranscriptItem } from './prompt.js';
+import { buildRequest, SCREENSHOT_QUESTION, type QaPair, type TranscriptItem } from './prompt.js';
 import { Turn } from './turn.js';
 
 const FEED_LIMIT = 500;
@@ -27,6 +29,8 @@ interface Run {
   silent: boolean;
   /** A finished hidden turn nobody has taken yet: its answer event and qa entry wait for the announce window. */
   held: { outcome: AnswerOutcome; text: string } | null; holdTimer: NodeJS.Timeout | null;
+  /** Screenshot turn: the answer event waits for the request event, which waits for the files. */
+  saving: Saving | null;
 }
 
 type WithoutMeeting<T> = T extends unknown ? Omit<T, 'meetingId'> : never;
@@ -47,6 +51,7 @@ export class Meeting {
   private readonly prep: Prep<Run, Closed>;
   private visible: Run | null = null;
   private readonly live = new Set<Run>();
+  private readonly savings = new Set<Saving>();
   private asks: number[] = [];
   private closed = false;
 
@@ -62,19 +67,11 @@ export class Meeting {
       begin: (item) => this.checkOnClose(item),
       deliver: (item) => { const rec = this.lanes.get('them'); if (rec) this.onUtterance('them', rec, item); },
     }, this.deps.log);
-    this.restore(a.history ?? []); this.warmProviders();
-  }
-
-  /** Opens connections of the providers of this meeting's text, vision and fast models ahead of the first request; never awaited, never throws. */
-  private warmProviders(): void {
-    const { text, vision, fast } = this.snapshot.models;
-    const providers = new Set([text.primary, ...text.fallbacks, vision.primary, ...vision.fallbacks, fast].map((m) => m.provider));
-    for (const name of providers) {
-      try { this.deps.text(name).warm?.()?.catch(() => {}); } catch (e) {
-        // registry messages name the missing variable and never hold a key value; this is the only place the operator sees them
-        this.deps.log.warn({ meetingId: this.id, provider: name, error: e instanceof Error ? e.message : typeof e }, 'text provider is not configured');
-      }
-    }
+    replay(a.history ?? [], {
+      utterance: (e) => capped(this.feed, { lane: e.lane, text: e.text, verdict: e.verdict }),
+      qa: (pair) => capped(this.qa, pair),
+    });
+    warmProviders(this.snapshot, this.deps.text, this.deps.log);
   }
 
   attachLane(lane: Lane, onUtterance: (u: UtteranceOut) => void, onEnd: (err?: EngineError) => void): LaneHandle {
@@ -107,12 +104,13 @@ export class Meeting {
     const now = Date.now();
     this.asks = this.asks.filter((t) => now - t < MINUTE_MS);
     if (this.asks.length >= this.deps.config.asksPerMinute) throw new EngineError('limit', 'Слишком много запросов (limit)');
-    if (images.length > 0) throw new EngineError('bad_request', 'images are not supported yet');
+    checkImages(images, this.deps.config);
     this.asks.push(now);
+    this.prep.cancel('ask');
+    if (images.length > 0) return this.start('screenshot', text, now, images);
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
-    this.prep.cancel('ask');
     const taken = this.prep.hidden && same(this.prep.hidden) ? this.prep.hidden : null;
     if (taken) { this.prep.hidden = null; return this.makeVisible(taken); }
     if (this.visible?.kind === 'auto' && this.visible.turn.canAttach(now) && same(this.visible)) return this.visible.turn.attach();
@@ -126,6 +124,7 @@ export class Meeting {
     if (this.closed) return;
     this.closed = true;
     this.flushWaiting(this.prep.close());
+    for (const s of this.savings) s.flush(); // the request events go out with the files stored so far
     if (this.prep.hidden?.held) { const h = this.prep.hidden; this.prep.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
@@ -262,13 +261,13 @@ export class Meeting {
   }
 
   /** A new request of the client: becomes the visible turn, displacing the visible and the hidden one. */
-  private start(kind: 'ask' | 'text', question: string, now: number): AnswerReader {
+  private start(kind: 'ask' | 'text' | 'screenshot', question: string, now: number, images: ImageIn[] = []): AnswerReader {
     const run = this.newRun(kind, question, 'streaming');
     run.turn.marks.decision = now;
     if (this.prep.hidden) this.displaceHidden('superseded');
     const reader = this.makeVisible(run);
-    this.requestEvent(run);
-    this.generation(run);
+    if (kind === 'screenshot') this.saveImages(run, images); else this.requestEvent(run);
+    this.generation(run, images);
     return reader;
   }
 
@@ -310,26 +309,32 @@ export class Meeting {
     if (run.holdTimer) { clearTimeout(run.holdTimer); run.holdTimer = null; }
   }
 
+  private saveImages(run: Run, images: ImageIn[]): void {
+    const saving = run.saving = new Saving({ core: this.deps.core, meetingId: this.id, images, log: this.deps.log });
+    this.savings.add(saving);
+    saving.onDone((keys) => { this.savings.delete(saving); this.requestEvent(run, keys); });
+  }
+
   private newRun(kind: RequestKind, question: string, state: 'preparing' | 'streaming'): Run {
     const run: Run = {
-      kind, ac: new AbortController(), model: this.snapshot.models.text.primary.key, fallbackIndex: 0, usage: null, confirmed: false, silent: false, held: null, holdTimer: null,
+      kind, ac: new AbortController(), model: (kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text).primary.key, fallbackIndex: 0, usage: null, confirmed: false, silent: false, held: null, holdTimer: null, saving: null,
       turn: new Turn({ kind, question, state, config: this.deps.config, onAbandoned: () => this.finish(run, 'cancelled') }),
     };
     this.live.add(run);
     return run;
   }
 
-  private requestEvent(run: Run): void {
-    this.emit({ type: 'request', turnId: run.turn.id, kind: run.kind, text: run.turn.question, fileKeys: [] });
+  private requestEvent(run: Run, fileKeys: string[] = []): void {
+    this.emit({ type: 'request', turnId: run.turn.id, kind: run.kind, text: run.turn.question, fileKeys });
   }
 
-  private generation(run: Run): void {
+  private generation(run: Run, images: ImageIn[] = []): void {
     const { turn } = run;
     const req = {
       snapshot: this.snapshot, transcript: this.feed.map(({ lane, text }) => ({ lane, text })), qa: [...this.qa],
-      question: turn.question, images: [], prompts: this.deps.prompts, config: this.deps.config,
+      question: turn.question, images, prompts: this.deps.prompts, config: this.deps.config,
     };
-    const body = buildRequest({ ...req, kind: run.kind === 'text' ? 'manual' : 'auto' });
+    const body = buildRequest({ ...req, kind: run.kind === 'screenshot' ? 'screenshot' : run.kind === 'text' ? 'manual' : 'auto' });
     const starts: number[] = [];
     const hooks = {
       onRequest: (m: TextModel, i: number): void => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
@@ -346,17 +351,18 @@ export class Meeting {
         this.emit({ type: 'service', kind: 'provider_error', data: { model: m.key, fallbackIndex: i, error } });
       },
     };
+    const choice = run.kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text;
     const common = { providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
     const dual = this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
     void (dual
       ? generateDual({
-        ...common, main: { choice: this.snapshot.models.text, body },
+        ...common, main: { choice, body },
         short: {
           model: this.snapshot.models.fast,
           body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },
         },
       })
-      : generate({ ...common, choice: this.snapshot.models.text, body })
+      : generate({ ...common, choice, body })
     ).then((r) => {
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;
       if (r.outcome === 'done') this.finish(run, 'done');
@@ -380,7 +386,7 @@ export class Meeting {
     }
     if (this.prep.hidden === run) this.prep.hidden = null;
     if (run.silent) return;
-    if (outcome === 'done' || outcome === 'cut') capped(this.qa, { question: run.turn.question, answer });
+    if (outcome === 'done' || outcome === 'cut') capped(this.qa, { question: run.turn.question || SCREENSHOT_QUESTION, answer });
     this.pushAnswer(run, outcome, answer);
   }
 
@@ -391,21 +397,11 @@ export class Meeting {
   }
 
   private pushAnswer(run: Run, outcome: AnswerOutcome, text: string): void {
-    this.emit({ type: 'answer', turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text, outcome, marks: { ...run.turn.marks }, usage: run.usage });
+    const event = { type: 'answer' as const, turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text, outcome, marks: { ...run.turn.marks }, usage: run.usage };
+    if (run.saving) run.saving.onDone(() => this.emit(event)); else this.emit(event); // after the request event
   }
 
   private emit(e: WithoutMeeting<MeetingEventInput>): void {
     this.deps.sink.push({ ...e, meetingId: this.id } as MeetingEventInput);
-  }
-
-  private restore(history: MeetingEvent[]): void {
-    const questions = new Map<string, string>();
-    for (const e of history) {
-      if (e.type === 'utterance') capped(this.feed, { lane: e.lane, text: e.text, verdict: e.verdict });
-      else if (e.type === 'request') questions.set(e.turnId, e.text);
-      else if (e.type === 'answer' && (e.outcome === 'done' || e.outcome === 'cut') && questions.has(e.turnId)) {
-        capped(this.qa, { question: questions.get(e.turnId)!, answer: e.text });
-      }
-    }
   }
 }
