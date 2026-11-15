@@ -52,3 +52,28 @@ describe('verifier key cache', () => {
     expect((await verifier.verify(token)).email).toBe('user@mail.ru');
   });
 });
+
+describe('verifier key retries', () => {
+  it('ключи запрашиваются с паузами 1, 2, 4… до 30 с; остановка снимает таймер', async () => {
+    vi.useFakeTimers();
+    try {
+      const core = new MemoryCore();
+      core.failing = true;
+      const spy = vi.spyOn(core, 'jwks');
+      const verifier = createVerifier(core);
+      await verifier.start();
+      expect(spy).toHaveBeenCalledTimes(1);
+      let calls = 1;
+      for (const pause of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+        await vi.advanceTimersByTimeAsync(pause - 1);
+        expect(spy).toHaveBeenCalledTimes(calls);
+        await vi.advanceTimersByTimeAsync(1);
+        calls += 1;
+        expect(spy).toHaveBeenCalledTimes(calls);
+      }
+      verifier.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spy).toHaveBeenCalledTimes(calls);
+    } finally { vi.useRealTimers(); }
+  });
+});

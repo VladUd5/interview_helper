@@ -8,6 +8,7 @@ import { buildHandlers } from '../src/compat/handlers/index.js';
 import { MemoryCore } from '../src/core/memory-core.js';
 import { MeetingEngine } from '../src/engine/engine.js';
 import pino, { type Logger } from 'pino';
+import { Outbox } from '../src/engine/outbox.js';
 import { testDeps } from './helpers/deps.js';
 import { FakeSpeech, type FakeUtterance } from '../src/providers/speech-fake.js';
 import { FakeText, type FakeBehavior } from '../src/providers/text-fake.js';
@@ -140,7 +141,8 @@ export async function closeSessions(): Promise<void> {
   await Promise.all(open.splice(0).map((n) => n.stop()));
 }
 
-export interface SessionOpts { env?: NodeJS.ProcessEnv; script?: FakeUtterance[]; behaviors?: Record<string, FakeBehavior> }
+export interface SessionOpts { env?: NodeJS.ProcessEnv; script?: FakeUtterance[]; behaviors?: Record<string, FakeBehavior>; outbox?: boolean }
+// outbox: events go through the real event queue to the core instead of the in-memory sink
 
 /** A node on MemoryCore and fake providers, a logged-in user and an open meeting. */
 export async function session(opts: SessionOpts = {}) {
@@ -151,9 +153,10 @@ export async function session(opts: SessionOpts = {}) {
   const text: TextProviders = () => fakeText;
   const core = new MemoryCore();
   const config = loadConfig(opts.env ?? {});
-  const engine = new MeetingEngine({ ...base, core, config: config.engine, speech: new FakeSpeech(opts.script ?? []), text });
+  const outbox = opts.outbox ? new Outbox({ core, config: config.engine, log }) : null;
+  const engine = new MeetingEngine({ ...base, core, config: config.engine, speech: new FakeSpeech(opts.script ?? []), text, ...(outbox ? { sink: outbox } : {}) });
   const node = await startNode({ core, config, engine, verifier: createVerifier(core, Date.now, log) });
-  open.push(node);
+  open.push({ stop: async () => { await node.stop(); await outbox?.stop(); } });
   const user = await node.login();
   const created = await call(user.client, 'createSession', { title: 'Собес', autoDetectionEnabled: true, resumeSessionId: '' });
   const id = created.id as string;

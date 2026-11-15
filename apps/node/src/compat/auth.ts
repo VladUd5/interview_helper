@@ -5,8 +5,8 @@ import { grpcError, toGrpcError } from './errors.js';
 
 export interface Verifier {
   verify(token: string): Promise<AuthUser>;
-  /** Loads the keys once; when the core is down, keeps retrying in the background. Resolves after the first attempt. */
-  start(retryMs?: number): Promise<void>;
+  /** Loads the keys once; when the core is down, keeps retrying in the background with pauses doubling from 1 s up to 30 s. Resolves after the first attempt. */
+  start(firstRetryMs?: number): Promise<void>;
   /** Stops the background retries. */
   stop(): void;
   /** Drops the cached keys (for tests). */
@@ -15,6 +15,8 @@ export interface Verifier {
 
 const REFRESH_MS = 10 * 60 * 1000;
 const FETCH_GAP_MS = 60 * 1000;
+const KEYS_RETRY_FIRST_MS = 1000;
+const KEYS_RETRY_MAX_MS = 30_000;
 
 const kidOf = (token: string): string | undefined => {
   try {
@@ -58,12 +60,14 @@ export function createVerifier(core: CoreApi, now: () => number = Date.now, log:
   return {
     reset() { keys = null; fetchedAt = 0; lastAttempt = -Infinity; },
     stop() { if (retry) clearTimeout(retry); retry = null; },
-    async start(retryMs = 5000) {
+    async start(firstRetryMs = KEYS_RETRY_FIRST_MS) {
+      let pause = firstRetryMs;
       const attempt = async (): Promise<void> => {
         try { await load(); retry = null; } catch (e) {
-          log.warn({ err: (e as Error).message }, 'loading token keys failed, will retry');
-          retry = setTimeout(() => void attempt(), retryMs);
+          log.warn({ err: (e as Error).message, retryInMs: pause }, 'loading token keys failed, will retry');
+          retry = setTimeout(() => void attempt(), pause);
           retry.unref();
+          pause = Math.min(pause * 2, KEYS_RETRY_MAX_MS);
         }
       };
       await attempt();
