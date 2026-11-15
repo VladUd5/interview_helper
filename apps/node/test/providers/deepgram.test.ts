@@ -152,8 +152,9 @@ describe('DeepgramSpeech', () => {
     await setup();
     vi.useFakeTimers({ toFake: ['setInterval', 'setTimeout', 'Date'] }); const s = open({}); const c = await server.nextConnection();
     await vi.advanceTimersByTimeAsync(5100); expect(c.texts()).toContain('{"type":"KeepAlive"}');
-    s.close(); vi.useRealTimers(); await settle(); expect(c.texts().at(-1)).toBe('{"type":"CloseStream"}');
-    expect(signals.at(-1)).toEqual({ kind: 'closed' });
+    s.close(); vi.useRealTimers();
+    await vi.waitFor(() => expect(signals.at(-1)).toEqual({ kind: 'closed' }), { timeout: 3000 });
+    expect(c.texts().at(-1)).toBe('{"type":"CloseStream"}');
   });
 
   it('обрыв со стороны провайдера — closed с ошибкой', async () => {
