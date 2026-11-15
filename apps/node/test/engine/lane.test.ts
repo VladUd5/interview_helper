@@ -205,6 +205,23 @@ describe('переподключение', () => {
     vi.advanceTimersByTime(500);
     expect(reconnects.at(-1)).toBe(1);
   });
+  it('соединение, прожившее 9 с без сигналов, сбрасывает паузу', () => {
+    for (const d of [500, 1000, 2000]) { last().emit({ kind: 'closed' }); vi.advanceTimersByTime(d); }
+    expect(reconnects).toEqual([1, 2, 3]);
+    vi.advanceTimersByTime(9000);            // тихое соединение, ни одного сигнала
+    last().emit({ kind: 'closed' });
+    vi.advanceTimersByTime(499); expect(speech.streams('them')).toHaveLength(4);
+    vi.advanceTimersByTime(1); expect(speech.streams('them')).toHaveLength(5);
+    expect(reconnects.at(-1)).toBe(1);
+  });
+  it('соединение, прожившее 7 с без сигналов, пауза продолжает расти', () => {
+    for (const d of [500, 1000, 2000]) { last().emit({ kind: 'closed' }); vi.advanceTimersByTime(d); }
+    vi.advanceTimersByTime(7000);
+    last().emit({ kind: 'closed' });
+    vi.advanceTimersByTime(3999); expect(speech.streams('them')).toHaveLength(4);
+    vi.advanceTimersByTime(1); expect(speech.streams('them')).toHaveLength(5);
+    expect(reconnects.at(-1)).toBe(4);
+  });
   it('запись звука (и досылка буфера) не сбрасывает паузы, пока провайдер молчит', () => {
     const delays = [500, 1000, 2000, 4000, 8000, 8000];
     for (const [i, d] of delays.entries()) {

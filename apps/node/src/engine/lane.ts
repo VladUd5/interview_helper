@@ -13,6 +13,8 @@ export interface LaneEvents {
 const BYTES_PER_SEC = 32_000;
 const TABLE_STEP_BYTES = 3_200; // 100 ms of audio
 const BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
+/** A connection that lived this long counts as healthy even when the provider sent no signals. */
+const HEALTHY_LIFETIME_MS = BACKOFF_MS.at(-1)!;
 
 interface Piece { text: string; confidence: number; startSec: number; endSec: number }
 interface Arrival { pos: number; at: number }
@@ -31,6 +33,7 @@ export class AudioLane {
   private gen = 0;
   private closed = false;
   private failures = 0;
+  private connectedAt = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
 
@@ -96,6 +99,7 @@ export class AudioLane {
 
   private connect(): void {
     const gen = ++this.gen;
+    this.connectedAt = Date.now();
     let stream: SpeechStream;
     try {
       stream = this.provider.open({
@@ -159,6 +163,7 @@ export class AudioLane {
         const old = this.stream;
         this.stream = null;
         try { old?.close(); } catch { /* already gone */ }
+        if (Date.now() - this.connectedAt >= HEALTHY_LIFETIME_MS) this.failures = 0;
         this.scheduleReconnect();
         return;
       }
