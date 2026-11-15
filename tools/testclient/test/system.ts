@@ -15,23 +15,32 @@ export async function startSystem(o: { script?: FakeUtterance[]; email?: string;
   const core = await startCoreApp({ listen: true, code: o.code ?? '000000' });
   await core.allow(email);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ia-system-'));
-  const scriptFile = path.join(dir, 'script.json');
-  fs.writeFileSync(scriptFile, JSON.stringify(o.script ?? []));
   const httpCore = new HttpCore({ url: core.url, secret: SECRET });
-  const node = buildNode({
-    core: httpCore, log: pino({ level: 'silent' }),
-    env: { GRPC_PORT: '0', HTTP_PORT: '0', FAKE_SPEECH_SCRIPT: scriptFile },
-  });
-  const { addr, httpPort } = await node.start();
+  let scripts = 0;
+  const startNode = async (script: FakeUtterance[] | undefined, grpcPort: number) => {
+    const scriptFile = path.join(dir, `script${scripts++}.json`);
+    fs.writeFileSync(scriptFile, JSON.stringify(script ?? []));
+    const node = buildNode({
+      core: httpCore, log: pino({ level: 'silent' }),
+      env: { GRPC_PORT: String(grpcPort), HTTP_PORT: '0', FAKE_SPEECH_SCRIPT: scriptFile },
+    });
+    return { node, ...(await node.start()) };
+  };
+  let { node, addr, grpcPort, httpPort } = await startNode(o.script, 0);
   let stopped = false;
   return {
-    addr,
-    httpUrl: `http://127.0.0.1:${httpPort}`,
+    get addr() { return addr; },
+    get httpUrl() { return `http://127.0.0.1:${httpPort}`; },
     /** Sends what the node's event queue still holds to the core. */
     flush: (): Promise<void> => node.outbox.stop(),
     feed: (id: string): Promise<MeetingEvent[]> => meetingFeed(core.db, id),
     async meetingRow(id: string): Promise<Record<string, any>> {
       return (await core.db.query('select * from meetings where id = $1', [id])).rows[0];
+    },
+    /** Stops the node and starts a new one on the same address with the same core (a node restart). */
+    async restartNode(r: { script?: FakeUtterance[] } = {}): Promise<void> {
+      await node.stop();
+      ({ node, addr, grpcPort, httpPort } = await startNode(r.script, grpcPort));
     },
     async stop(): Promise<void> {
       if (stopped) return;

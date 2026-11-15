@@ -29,3 +29,15 @@ export function replay(history: MeetingEvent[], on: {
     }
   }
 }
+
+/** The auto-answer state kept in the stored service events: the later of meeting_open and auto_answer wins, on by default. */
+export function autoAnswerFrom(history: MeetingEvent[]): boolean {
+  let on = true;
+  let at = -Infinity;
+  for (const e of history) {
+    if (e.type !== 'service' || e.at < at) continue;
+    if (e.kind === 'meeting_open' && typeof e.data.autoAnswer === 'boolean') { on = e.data.autoAnswer; at = e.at; }
+    else if (e.kind === 'auto_answer' && typeof e.data.on === 'boolean') { on = e.data.on; at = e.at; }
+  }
+  return on;
+}

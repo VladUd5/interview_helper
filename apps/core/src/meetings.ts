@@ -66,7 +66,17 @@ export async function resumeMeeting(db: Db, meetingId: string, now: Date): Promi
     client.release();
   }
   const snapshot = await buildSnapshot(db, userId, meetingId);
-  return { snapshot, events: await feed(db, meetingId, RESUME_EVENTS) };
+  const events = [...(await feed(db, meetingId, RESUME_EVENTS)), ...(await lastAutoAnswerState(db, meetingId))];
+  return { snapshot, events: events.sort((x, y) => x.at - y.at) };
+}
+
+/** The latest meeting_open and the latest auto_answer service events: the node reads the auto-answer state from them. */
+async function lastAutoAnswerState(db: Db, meetingId: string): Promise<MeetingEvent[]> {
+  const { rows } = await db.query(
+    `select distinct on (payload->>'kind') id, meeting_id, round(extract(epoch from at) * 1000) as at, type, payload
+     from meeting_events where meeting_id = $1 and type = 'service' and payload->>'kind' in ('meeting_open', 'auto_answer')
+     order by payload->>'kind', at desc, id desc`, [meetingId]);
+  return rows.map((r) => ({ ...r.payload, id: r.id, meetingId: r.meeting_id, at: Number(r.at), type: r.type }) as MeetingEvent);
 }
 
 /** Repeated close is harmless: only an active meeting changes. */

@@ -1,5 +1,6 @@
-import { CoreError, type Lane, type Snapshot, type Verdict } from '@ia/shared';
+import { CoreError, type Lane, type MeetingEvent, type Snapshot, type Verdict } from '@ia/shared';
 import type { EngineDeps } from './deps.js';
+import { autoAnswerFrom } from './history.js';
 import { Meeting } from './meeting.js';
 
 export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request' | 'restarting';
@@ -27,6 +28,7 @@ type CloseReason = 'user' | 'node';
 export class MeetingEngine {
   private meetings = new Map<string, MeetingRec>();
   private byUser = new Map<string, string>();
+  private resuming = new Map<string, Promise<{ snapshot: Snapshot; events: MeetingEvent[] }>>();
   private stopped = false;
 
   constructor(private deps: EngineDeps) {}
@@ -34,6 +36,10 @@ export class MeetingEngine {
   async openMeeting(a: { userId: string; title: string; autoAnswer: boolean; resumeId?: string }):
     Promise<{ meetingId: string; startedAt: number }> {
     this.checkRunning();
+    if (a.resumeId) {
+      const rec = await this.resume(a.resumeId, a.userId);
+      return { meetingId: rec.snapshot.meetingId, startedAt: rec.startedAt };
+    }
     await this.closeActiveMeeting(a.userId);
     if (this.meetings.size >= this.deps.config.maxMeetings) {
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
@@ -51,20 +57,10 @@ export class MeetingEngine {
       try { await this.deps.core.closeMeeting(snapshot.meetingId, 'node'); } catch { /* nothing registered yet */ }
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
     }
-    const meeting = new Meeting({ snapshot, autoAnswer: a.autoAnswer, deps: this.deps });
-    const rec: MeetingRec = {
-      meeting, snapshot, userId: a.userId, startedAt: meeting.startedAt, readers: new Set(), timers: new Set(), noStream: null,
-    };
-    const id = snapshot.meetingId;
-    this.meetings.set(id, rec);
-    this.byUser.set(a.userId, id);
-    this.service(id, 'meeting_open', {});
-    const cfg = this.deps.config;
-    rec.timers.add(setInterval(() => this.service(id, 'alive', {}), cfg.aliveMs));
-    rec.timers.add(setTimeout(() => void this.closeById(id, 'node'), cfg.maxMeetingMs));
-    this.armNoStream(rec);
-    this.deps.log.info({ meetingId: id, userId: a.userId }, 'meeting opened');
-    return { meetingId: id, startedAt: rec.startedAt };
+    const rec = this.register(snapshot, a.autoAnswer);
+    this.service(snapshot.meetingId, 'meeting_open', { autoAnswer: a.autoAnswer });
+    this.deps.log.info({ meetingId: snapshot.meetingId, userId: a.userId }, 'meeting opened');
+    return { meetingId: snapshot.meetingId, startedAt: rec.startedAt };
   }
 
   async closeActiveMeeting(userId: string): Promise<void> {
@@ -74,7 +70,9 @@ export class MeetingEngine {
 
   async setAutoAnswer(a: { meetingId: string; userId: string; on: boolean }): Promise<void> {
     this.checkRunning();
-    this.get(a.meetingId, a.userId).meeting.setAutoAnswer(a.on);
+    const rec = await this.resume(a.meetingId, a.userId);
+    rec.meeting.setAutoAnswer(a.on);
+    this.service(a.meetingId, 'auto_answer', { on: a.on });
   }
 
   async attachLane(a: {
@@ -82,7 +80,7 @@ export class MeetingEngine {
     onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void;
   }): Promise<LaneHandle> {
     this.checkRunning();
-    const rec = this.get(a.meetingId, a.userId);
+    const rec = await this.resume(a.meetingId, a.userId);
     let ended = false;
     const detached = (reason: string): void => {
       if (ended) return;
@@ -107,7 +105,7 @@ export class MeetingEngine {
 
   async ask(a: { meetingId: string; userId: string; text: string; images: ImageIn[] }): Promise<AnswerReader> {
     this.checkRunning();
-    const rec = this.get(a.meetingId, a.userId);
+    const rec = await this.resume(a.meetingId, a.userId);
     const inner = rec.meeting.ask(a.text, a.images);
     // the engine keeps a reader only while it is being read: a finished or closed one leaves the set
     const reader: AnswerReader = {
@@ -137,6 +135,56 @@ export class MeetingEngine {
     if (this.stopped) throw new EngineError('restarting', 'Server is restarting');
   }
 
+  /** The meeting in memory, or one restored from the core; concurrent calls for one meeting share one core call. */
+  private async resume(meetingId: string, userId: string): Promise<MeetingRec> {
+    if (this.meetings.has(meetingId)) return this.get(meetingId, userId);
+    this.checkRunning();
+    let pending = this.resuming.get(meetingId);
+    if (!pending) {
+      pending = this.fromCore(meetingId).finally(() => this.resuming.delete(meetingId));
+      this.resuming.set(meetingId, pending);
+    }
+    const { snapshot, events } = await pending;
+    this.checkRunning();
+    if (snapshot.userId !== userId) throw new EngineError('session_not_active');
+    const other = this.byUser.get(userId);
+    if (!this.meetings.has(meetingId) && this.meetings.size - (other && other !== meetingId ? 1 : 0) >= this.deps.config.maxMeetings) {
+      throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
+    }
+    while (this.byUser.has(userId) && this.byUser.get(userId) !== meetingId) await this.closeActiveMeeting(userId);
+    this.checkRunning();
+    // another caller of the same meeting may have registered it while this one waited
+    if (this.meetings.has(meetingId)) return this.get(meetingId, userId);
+    const rec = this.register(snapshot, autoAnswerFrom(events), events);
+    this.service(meetingId, 'lane_reconnect', { reason: 'node_restart' });
+    this.deps.log.info({ meetingId, userId }, 'meeting restored');
+    return rec;
+  }
+
+  private async fromCore(meetingId: string): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {
+    try {
+      return await this.deps.core.resumeMeeting(meetingId);
+    } catch (e) {
+      if (e instanceof CoreError && e.code === 'not_resumable') throw new EngineError('session_not_active');
+      throw e;
+    }
+  }
+
+  private register(snapshot: Snapshot, autoAnswer: boolean, history?: MeetingEvent[]): MeetingRec {
+    const meeting = new Meeting({ snapshot, autoAnswer, deps: this.deps, history });
+    const rec: MeetingRec = {
+      meeting, snapshot, userId: snapshot.userId, startedAt: meeting.startedAt, readers: new Set(), timers: new Set(), noStream: null,
+    };
+    const id = snapshot.meetingId;
+    this.meetings.set(id, rec);
+    this.byUser.set(rec.userId, id);
+    const cfg = this.deps.config;
+    rec.timers.add(setInterval(() => this.service(id, 'alive', {}), cfg.aliveMs));
+    rec.timers.add(setTimeout(() => void this.closeById(id, 'node'), cfg.maxMeetingMs));
+    this.armNoStream(rec);
+    return rec;
+  }
+
   private get(meetingId: string, userId: string): MeetingRec {
     const rec = this.meetings.get(meetingId);
     if (!rec || rec.userId !== userId) throw new EngineError('session_not_active');
@@ -164,7 +212,8 @@ export class MeetingEngine {
     }
   }
 
-  private service(meetingId: string, kind: 'meeting_open' | 'meeting_close' | 'alive', data: Record<string, string>): void {
+  private service(meetingId: string, kind: 'meeting_open' | 'meeting_close' | 'alive' | 'auto_answer' | 'lane_reconnect',
+    data: Record<string, string | boolean>): void {
     this.deps.sink.push({ type: 'service', kind, data, meetingId });
   }
 

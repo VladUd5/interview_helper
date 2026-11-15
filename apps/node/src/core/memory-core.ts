@@ -188,10 +188,10 @@ export class MemoryCore implements CoreApi {
     this.check();
     const m = this.meetings.get(meetingId);
     if (!m || !m.open) throw new CoreError('not_resumable');
-    const events = this.events
-      .filter((e) => e.meetingId === meetingId && (e.type === 'utterance' || e.type === 'request' || e.type === 'answer'))
-      .sort((x, y) => x.at - y.at)
-      .slice(-RESUME_EVENTS);
+    const mine = this.events.filter((e) => e.meetingId === meetingId).sort((x, y) => x.at - y.at);
+    const feed = mine.filter((e) => e.type === 'utterance' || e.type === 'request' || e.type === 'answer').slice(-RESUME_EVENTS);
+    const state = (kind: string) => mine.filter((e) => e.type === 'service' && e.kind === kind).slice(-1);
+    const events = [...feed, ...state('meeting_open'), ...state('auto_answer')].sort((x, y) => x.at - y.at);
     return { snapshot: m.snapshot, events };
   }
 

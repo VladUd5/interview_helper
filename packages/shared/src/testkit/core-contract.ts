@@ -160,6 +160,21 @@ export function coreContract(name: string, make: () => Promise<ContractHarness>)
       expect(events.map((e) => e.id)).toEqual([kept.id]);
     });
 
+    it('resumeMeeting возвращает последнее состояние автоответа', async () => {
+      const { user } = await login();
+      const m = await h.core.openMeeting({ userId: user.id, title: '' });
+      const svc = (at: number, kind: 'meeting_open' | 'auto_answer' | 'alive', data: Record<string, boolean>): MeetingEvent =>
+        ({ id: randomUUID(), meetingId: m.meetingId, at, type: 'service', kind, data });
+      const open = svc(1000, 'meeting_open', { autoAnswer: true });
+      const off = svc(2000, 'auto_answer', { on: false });
+      const on = svc(3000, 'auto_answer', { on: true });
+      const alive = svc(4000, 'alive', {});
+      const u = utterance(m.meetingId, 2500);
+      await h.core.pushEvents([open, off, u, on, alive]);
+      const { events } = await h.core.resumeMeeting(m.meetingId);
+      expect(events.map((e) => e.id)).toEqual([open.id, u.id, on.id]);
+    });
+
     it('resumeMeeting неизвестной встречи → not_resumable', async () => {
       await expect(h.core.resumeMeeting(randomUUID())).rejects.toMatchObject({ code: 'not_resumable' });
     });
