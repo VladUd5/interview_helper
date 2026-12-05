@@ -158,6 +158,8 @@ function readFocusPreferences() {
     "shot-binding": stored?.shortcuts?.["shot-binding"] === "Alt" ? "Alt" : "Shift",
   };
   return { expanded: stored?.expanded === true, font: focusFonts.includes(stored?.font) ? stored.font : "15",
+    background: Number.isInteger(stored?.background) && stored.background >= 0 && stored.background <= 100 ? stored.background : 96,
+    textVisibility: Number.isInteger(stored?.textVisibility) && stored.textVisibility >= 0 && stored.textVisibility <= 100 ? stored.textVisibility : 100,
     recent: stored?.recent !== false, shortcuts };
 }
 
@@ -170,10 +172,14 @@ function drawFocusPreferences(): void {
   const layout = focusPreferences.expanded ? "expanded" : "compact";
   document.documentElement.dataset.focusLayout = layout;
   document.documentElement.dataset.focusFont = focusPreferences.font;
+  document.documentElement.style.setProperty("--focus-background", `${focusPreferences.background}%`);
+  document.documentElement.style.setProperty("--focus-text-visibility", String(focusPreferences.textVisibility / 100));
   byId("size").textContent = focusPreferences.expanded ? "Свернуть" : "Развернуть";
   if (!document.getElementById("focus-settings")) return;
   byId<HTMLSelectElement>("focus-layout").value = layout;
   byId<HTMLSelectElement>("focus-font").value = focusPreferences.font;
+  byId<HTMLInputElement>("focus-background").value = String(focusPreferences.background);
+  byId<HTMLInputElement>("focus-text-visibility").value = String(focusPreferences.textVisibility);
   byId<HTMLInputElement>("focus-recent").checked = focusPreferences.recent;
   byId("transcript-panel").hidden = !focusPreferences.expanded;
   drawRecentUtterance();
@@ -1017,6 +1023,14 @@ function bindFocusSettings(): void {
     saveFocusPreferences();
     drawFocusPreferences();
   };
+  for (const [id, key] of [["focus-background", "background"], ["focus-text-visibility", "textVisibility"]] as const) {
+    const input = byId<HTMLInputElement>(id);
+    input.oninput = () => {
+      focusPreferences[key] = Number(input.value);
+      saveFocusPreferences();
+      drawFocusPreferences();
+    };
+  }
   const recent = byId<HTMLInputElement>("focus-recent");
   recent.onchange = () => {
     focusPreferences.recent = recent.checked;

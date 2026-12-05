@@ -7,6 +7,8 @@
   --active: #294039;
   --warn: #ffd4a0;
   --focus-font: 15px;
+  --focus-background: 96%;
+  --focus-text-visibility: 1;
   color-scheme: dark;
   color: var(--ink);
   background: transparent;
@@ -27,12 +29,18 @@ body { margin: 0; }
   overflow: hidden;
   background: rgb(23 28 34 / 96%);
 }
+.shell:has(#surface[data-view="focus"]) { background: rgb(23 28 34 / var(--focus-background)); }
 .topbar, .row, nav, .window-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .topbar { gap: 5px 10px; padding: 7px 12px; border-bottom: 1px solid var(--line); background: var(--rail); cursor: move; }
 .topbar > strong { font-size: 13px; }
 .topbar nav, .window-actions { gap: 4px; }
 .topbar button { min-height: 29px; font-size: 12px; padding: 4px 7px; border-color: transparent; }
 .topbar:has(.focus-toolbar) > strong { display: none; }
+.topbar:has(.focus-toolbar) {
+  background: rgb(34 42 50 / 82%);
+  backdrop-filter: blur(6px);
+  border-bottom-color: rgb(174 199 205 / 20%);
+}
 #focus-topbar:empty { display: none; }
 .window-actions { position: relative; margin-inline-start: auto; }
 .window-actions summary { display: grid; place-items: center; width: 29px; min-height: 29px; cursor: pointer; border-radius: 6px; }
@@ -118,6 +126,12 @@ article { border-top: 1px solid var(--line); margin-top: 12px; }
 .focus { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .focus-header { padding: 11px 15px 8px; border-bottom: 1px solid var(--line); }
 .live-focus .focus-header { display: none; }
+.live-focus .focus-footer {
+  background: rgb(34 42 50 / 82%);
+  backdrop-filter: blur(6px);
+  border-top-color: rgb(174 199 205 / 20%);
+}
+.live-focus .focus-content, .live-focus .transcript-panel { opacity: var(--focus-text-visibility); }
 .focus-heading, .focus-toolbar { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
 .focus-heading { justify-content: space-between; }
 .focus-heading > div:first-child { min-width: 0; flex: 1 1 170px; }
@@ -125,7 +139,12 @@ article { border-top: 1px solid var(--line); margin-top: 12px; }
 .focus-heading p { margin: 3px 0 0; font-size: 12px; overflow-wrap: anywhere; }
 .focus-heading strong { font-weight: 500; color: var(--ink); }
 .focus-toolbar { position: relative; gap: 4px; cursor: default; }
-.toolbar-tooltip { position: absolute; z-index: 3; top: 100%; left: 0; width: max-content; max-width: min(310px, 100%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: #202a33; color: var(--ink); box-shadow: 0 8px 25px #070c12aa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.focus-toolbar button {
+  background: rgb(240 244 246 / 8%);
+  border-color: rgb(240 244 246 / 14%);
+}
+.focus-toolbar button:not(:disabled):hover { background: rgb(240 244 246 / 15%); }
+.toolbar-tooltip { position: absolute; z-index: 3; top: 100%; left: 0; width: max-content; max-width: min(310px, 100%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: rgb(32 42 51 / 94%); backdrop-filter: blur(6px); color: var(--ink); box-shadow: 0 8px 25px #070c12aa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .focus-toolbar .row { gap: 4px; }
 .focus-toolbar button, .focus-meeting-actions button, .composer-actions button { min-height: 29px; font-size: 12px; padding: 4px 7px; }
 #open-settings { margin-inline-start: auto; }
@@ -142,7 +161,7 @@ article { border-top: 1px solid var(--line); margin-top: 12px; }
 .focus-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; scrollbar-color: var(--line) transparent; }
 .focus-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .focus-scroll-content { display: flow-root; padding: 14px 15px; }
-.focus-notice, .audio-panel { margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--rail); font-size: 13px; }
+.focus-notice, .audio-panel { margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: rgb(34 42 50 / 92%); backdrop-filter: blur(6px); font-size: 13px; }
 .audio-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .focus-notice p { margin: 0; }
 .source-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; margin-top: 6px; }
