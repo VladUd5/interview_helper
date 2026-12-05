@@ -1,0 +1,21 @@
+# Dependencies and generated output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local state and secrets
+.env
+.env.*
+!.env.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+.codex/
+.superpowers/
+data/
+
+# Aider session history
+.aider.chat.history.md
+.aider.input.history
+.aider.llm.history

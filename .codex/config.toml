@@ -1,0 +1,38 @@
+# Shared, trusted-project defaults. Host/account state remains in ~/.codex/config.toml.
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+model_verbosity = "low"
+personality = "none"
+
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+web_search = "live"
+
+project_doc_fallback_filenames = ["CLAUDE.md"]
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 3
+default_subagent_model = "gpt-6.1-sol"
+default_subagent_reasoning_effort = "high"
+
+[features]
+apps = true
+goals = true
+hooks = true
+multi_agent = true
+remote_plugin = true
+shell_snapshot = true
+shell_tool = true
+unified_exec = true
+
+# Local checking in a running Chrome, with the browser's own consent dialog.
+[mcp_servers.chrome_devtools]
+command = "npx"
+args = ["--yes", "chrome-devtools-mcp@1.13.0", "--auto-connect", "--no-usage-statistics", "--no-performance-crux", "--no-javascript-evaluation"]
+enabled_tools = ["list_pages", "select_page", "new_page", "navigate_page", "take_snapshot", "close_page"]
+startup_timeout_sec = 45
+
+[mcp_servers.chrome_devtools.env]
+CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS = "1"

@@ -1,0 +1,21 @@
+# Repository defaults. Select the provider/model at launch with AIDER_MODEL
+# and provide credentials only through the environment.
+read: AGENTS.md
+
+# Preserve the repository's explicit git workflow.
+auto-commits: false
+dirty-commits: false
+attribute-author: false
+attribute-committer: false
+attribute-co-authored-by: false
+gitignore: false
+
+# Keep external/network behavior opt-in.
+analytics: false
+check-update: false
+
+# Available on demand through /test; expensive full checks are not automatic.
+test-cmd: npm test
+auto-test: false
+auto-lint: false
+
