@@ -146,6 +146,11 @@ article { border-top: 1px solid var(--line); margin-top: 12px; }
 .focus-toolbar button:not(:disabled):hover { background: rgb(240 244 246 / 15%); }
 .toolbar-tooltip { position: absolute; z-index: 3; top: 100%; left: 0; width: max-content; max-width: min(310px, 100%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: rgb(32 42 51 / 94%); backdrop-filter: blur(6px); color: var(--ink); box-shadow: 0 8px 25px #070c12aa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .focus-toolbar .row { gap: 4px; }
+#signal-wave { display: inline-flex; align-items: center; gap: 2px; height: 16px; margin-inline: 3px; color: var(--accent); }
+#signal-wave i { width: 2px; height: calc(2px + var(--signal-level, 0) * 8px); border-radius: 2px; background: currentColor; }
+#signal-wave i:nth-child(2n) { height: calc(2px + var(--signal-level, 0) * 14px); }
+#signal-wave i:first-child, #signal-wave i:last-child { height: calc(2px + var(--signal-level, 0) * 4px); }
+#signal-wave[data-quiet="true"] { color: var(--muted); }
 .focus-toolbar button, .focus-meeting-actions button, .composer-actions button { min-height: 29px; font-size: 12px; padding: 4px 7px; }
 #open-settings { margin-inline-start: auto; }
 .signal-control, .protection-indicator { display: inline-flex; align-items: center; gap: 5px; }

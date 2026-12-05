@@ -70,6 +70,34 @@ function setup(durationMs: number) {
   return { options, openAudio, error, system, microphone, resumed };
 }
 
+it('reports the peak and then silence without starting a second recorder or changing transmitted audio', async () => {
+  spawn.mockReset();
+  const input = new Recorder();
+  spawn.mockReturnValue(input);
+  const { options, microphone } = setup(2_000);
+  const stop = new AbortController();
+  const level = vi.fn();
+  const written: Buffer[] = [];
+  microphone.write.mockImplementation(async frame => { written.push(Buffer.from(frame)); });
+  const done = streamLinuxAudio({ ...options, tracks: [AudioTrack.MICROPHONE], signal: stop.signal, level });
+  const silence = Buffer.alloc(5 * 640);
+  const signal = Buffer.from(silence);
+  signal.writeInt16LE(-16_384, 0);
+  try {
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    input.stdout.write(signal);
+    await vi.waitFor(() => expect(microphone.write).toHaveBeenCalledTimes(5));
+    input.stdout.write(silence);
+    await vi.waitFor(() => expect(microphone.write).toHaveBeenCalledTimes(10));
+    expect(level.mock.calls).toEqual([[AudioTrack.MICROPHONE, 0.5], [AudioTrack.MICROPHONE, 0]]);
+    expect(Buffer.concat(written)).toEqual(Buffer.concat([signal, silence]));
+    expect(spawn).toHaveBeenCalledOnce();
+  } finally {
+    stop.abort();
+    await done;
+  }
+});
+
 it('limits a stuck gRPC Ready to the capture budget without opening an input process', async () => {
   spawn.mockReset();
   const { options, openAudio, error } = setup(40);

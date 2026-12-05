@@ -34,6 +34,7 @@ type Track = "microphone" | "system";
 type Source = { id: string; label: string };
 type DesktopEvent = Materials & {
   text?: string; kind?: string; track?: Track; message?: string; enabled?: boolean;
+  peak?: number;
   epoch?: number; seq?: number; turnId?: string; sourceQuestionId?: string; textDelta?: string;
   questionId?: string; questionText?: string; outcome?: string;
   code?: string; requestKind?: string;
@@ -111,6 +112,7 @@ let transcript: { track: Track; text: string }[] = [];
 let audioEpoch = 0;
 const audioStatus: Partial<Record<Track, string>> = {};
 const audioLevel: Partial<Record<Track, number>> = {};
+const liveAudioPeak: Partial<Record<Track, number>> = {};
 const pendingAudio = new Set<Track>();
 const audioLoss = new Set<Track>();
 let preview: Preview | undefined;
@@ -1536,6 +1538,7 @@ function resetAudio(): void {
   for (const track of tracks) {
     delete audioStatus[track];
     delete audioLevel[track];
+    delete liveAudioPeak[track];
   }
 }
 
@@ -1551,7 +1554,17 @@ function drawRecentUtterance(): void {
   byId("recent-text").textContent = recent?.text ?? "";
 }
 
+function drawSignalWave(): void {
+  const wave = byId("signal-wave");
+  const peak = Math.max(0, ...tracks.map(track => playing[track] && !audioLoss.has(track) ? liveAudioPeak[track] ?? 0 : 0));
+  const level = peak < 0.01 ? 0 : Math.min(1, peak * 3);
+  wave.hidden = !active?.meeting?.canContinue || !tracks.some(track => playing[track]);
+  wave.dataset.quiet = String(level === 0);
+  wave.style.setProperty("--signal-level", String(level));
+}
+
 function drawAudio(): void {
+  drawSignalWave();
   for (const track of tracks) {
     const prefix = audioId(track);
     const select = byId<HTMLSelectElement>(`${prefix}-source`);
@@ -1715,6 +1728,7 @@ function bindAudio(): void {
         await call("audio-stop", { track });
         if (!isCurrent()) return;
         playing[track] = false;
+        delete liveAudioPeak[track];
         audioLoss.delete(track);
         audioStatus[track] = "Остановлено";
       } else {
@@ -1722,11 +1736,17 @@ function bindAudio(): void {
         const scope = await commandScope();
         if (!isCurrent()) return;
         delete audioLevel[track];
+        delete liveAudioPeak[track];
         audioStatus[track] = "Подключение…";
         let stopped = false;
         let lost = false;
         await call("audio-start", { ...scope, track, sourceId: choices[track] }, (value) => {
           if (!isCurrent()) return;
+          if (value.kind === "audio-signal") {
+            liveAudioPeak[track] = Number.isFinite(value.peak) ? value.peak : 0;
+            if (selectedTab === "focus") drawSignalWave();
+            return;
+          }
           if (value.kind === "audio-ready") {
             audioLoss.delete(track);
             audioStatus[track] = "Дорожка подключена";
@@ -1734,10 +1754,12 @@ function bindAudio(): void {
             transcript = [...transcript.slice(-49), { track, text: value.text }];
           } else if (value.kind === "audio-loss") {
             lost = true;
+            delete liveAudioPeak[track];
             audioLoss.add(track);
             audioStatus[track] = value.message || "Часть звука потеряна";
           } else if (value.kind === "audio-stopped") {
             stopped = true;
+            delete liveAudioPeak[track];
             playing[track] = false;
             audioStatus[track] = lost ? "Запись прервана" : "Остановлено";
           }

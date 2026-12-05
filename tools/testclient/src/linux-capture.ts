@@ -4,6 +4,7 @@ import { AudioTrack, isNativeAudioLoss, type AudioUtterance } from './native-aud
 import type { NativeSessionClient } from './native.js';
 
 const CHUNK_BYTES = 640; // 20 ms of PCM S16LE, 16 kHz, mono.
+const LEVEL_UPDATE_FRAMES = 5; // One UI update per 100 ms of audio.
 const MAX_BUFFER_BYTES = 10 * CHUNK_BYTES; // At most 200 ms waiting behind the active write.
 const MAX_WRITE_WAIT_MS = 200;
 const KILL_GRACE_MS = 500;
@@ -149,6 +150,7 @@ interface LiveAudioOptions {
   /** Omit to preserve the CLI's dual-track capture. Desktop can own each track independently. */
   tracks?: readonly AudioTrack[];
   ready?(track: AudioTrack): void;
+  level?(track: AudioTrack, peak: number): void;
   utterance(event: AudioUtterance): void;
   error(message: string): void;
   signal?: AbortSignal;
@@ -180,8 +182,20 @@ export async function streamLinuxAudio(options: LiveAudioOptions): Promise<boole
         ready = true;
         if (!signal?.aborted) options.ready?.(track);
         try {
+          let frames = 0;
+          let peak = 0;
           for await (const frame of capture(sources[track - 1]!, captureSignal)) {
             if (captureSignal.aborted) break;
+            if (options.level) {
+              for (let at = 0; at < frame.length; at += 2) {
+                peak = Math.max(peak, Math.abs(frame.readInt16LE(at)));
+              }
+              if (++frames === LEVEL_UPDATE_FRAMES) {
+                options.level(track, peak / 32768);
+                frames = 0;
+                peak = 0;
+              }
+            }
             const writeTimeout = setTimeout(audio.cancel, MAX_WRITE_WAIT_MS);
             try { await audio.write(frame); } finally { clearTimeout(writeTimeout); }
           }

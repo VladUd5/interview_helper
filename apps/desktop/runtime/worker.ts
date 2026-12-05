@@ -376,6 +376,7 @@ export class DesktopRuntime {
       client: { openAudio: (_id, lane, onUtterance, abort) => client.openSessionAudio(session, lane, onUtterance, abort) },
       meetingId: meeting.meetingId, signal, reconnect: false,
       ready: () => emit({ kind: 'audio-ready', track }),
+      level: (_lane, peak) => emit({ kind: 'audio-signal', track, peak }),
       utterance: ({ text }) => emit({ kind: 'utterance', text, track }),
       error: () => emit({ kind: 'audio-loss', message: 'Часть аудио не передана.', track }),
     }).catch(() => { emit({ kind: 'audio-loss', message: 'Запись прервана.', track }); return true; });
