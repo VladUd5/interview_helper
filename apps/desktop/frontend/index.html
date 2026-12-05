@@ -160,7 +160,6 @@
       <section id="snapshot-preview" hidden>
         <img id="preview-image" alt="Предпросмотр выбранной области">
         <div class="row">
-          <button id="snapshot-send" type="button">Отправить снимок</button>
           <button id="snapshot-cancel" class="quiet" type="button">Убрать снимок</button>
         </div>
       </section>
@@ -209,6 +208,7 @@
           <input id="focus-text-visibility" type="range" min="0" max="100" step="1" value="100">
         </label>
         <label class="settings-check"><input id="focus-recent" type="checkbox"> Показывать последнюю реплику</label>
+        <label class="settings-check"><input id="attach-screenshot" type="checkbox"> Не отправлять снимок сразу</label>
       </div>
       <h3>Модели для следующей встречи</h3>
       <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
@@ -218,8 +218,9 @@
         </label>
         <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
         <label>Снимок
-          <select id="vision-model" disabled aria-describedby="models-feedback"></select>
+          <select id="vision-model" disabled aria-describedby="vision-model-latency models-feedback"></select>
         </label>
+        <p id="vision-model-latency" class="muted" hidden></p>
         <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
       </div>
       <p id="vision-model-note" class="muted" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>

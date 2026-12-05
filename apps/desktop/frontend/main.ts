@@ -10,7 +10,8 @@ type ModelKind = "text" | "vision";
 type ModelProfiles = {
   choices: Record<ModelKind, string | null>;
   defaults: Record<ModelKind, string | null>;
-  models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high" }[];
+  models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high";
+    medianFirstTokenMs?: number }[];
 };
 type Meeting = {
   meetingId: string; title: string; startedAtUnixMs: number; state: string;
@@ -40,7 +41,7 @@ type DesktopEvent = Materials & {
   code?: string; requestKind?: string;
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
-type Preview = { id: number; dataUrl: string };
+type Preview = { id: number; dataUrl: string | null };
 type Operation = "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
   "history-review" | "history-review-request" | "history-event" |
@@ -162,7 +163,7 @@ function readFocusPreferences() {
   return { expanded: stored?.expanded === true, font: focusFonts.includes(stored?.font) ? stored.font : "15",
     background: Number.isInteger(stored?.background) && stored.background >= 0 && stored.background <= 100 ? stored.background : 96,
     textVisibility: Number.isInteger(stored?.textVisibility) && stored.textVisibility >= 0 && stored.textVisibility <= 100 ? stored.textVisibility : 100,
-    recent: stored?.recent !== false, shortcuts };
+    recent: stored?.recent !== false, attachScreenshot: stored?.attachScreenshot === true, shortcuts };
 }
 
 function saveFocusPreferences(): void {
@@ -183,6 +184,7 @@ function drawFocusPreferences(): void {
   byId<HTMLInputElement>("focus-background").value = String(focusPreferences.background);
   byId<HTMLInputElement>("focus-text-visibility").value = String(focusPreferences.textVisibility);
   byId<HTMLInputElement>("focus-recent").checked = focusPreferences.recent;
+  byId<HTMLInputElement>("attach-screenshot").checked = focusPreferences.attachScreenshot;
   byId("transcript-panel").hidden = !focusPreferences.expanded;
   drawRecentUtterance();
 }
@@ -806,7 +808,7 @@ function showFocus(): void {
   bindPreviousTurns();
   bindAudio();
   bindToolbarTooltips();
-  bindLiveActions(input);
+  bindLiveActions();
   bindFocusSettings();
   bindFocusGuide(byId("focus-guide-offer"), byId("replay-guide"), () => {
     const shortcuts = focusShortcuts.map(shortcut => `${focusShortcutLabel(shortcut)} — ${shortcut.action} (в «Фокусе»)`);
@@ -901,16 +903,22 @@ function showFocus(): void {
       const submitted = input.value;
       const revision = draftRevision;
       const text = submitted.trim();
-      if (!meeting?.canContinue || !text) return;
+      const attachment = preview;
+      if (!meeting?.canContinue || (!text && !attachment)) return;
       let cleared = false;
       try {
         const scope = await commandScope();
+        if (attachment && preview !== attachment) {
+          feedback("Снимок больше недоступен. Выберите область снова.");
+          return;
+        }
         if (token === view && draftRevision === revision && input.value === submitted) {
           draft = input.value = "";
           cleared = true;
         }
-        if (preview) {
-          await sendPreview(scope, text);
+        if (attachment) {
+          forgetPreview();
+          await sendSnapshot(scope, attachment.id, text || undefined);
         } else {
           await streamCommand("ask", { ...scope, opId: crypto.randomUUID(), text }, text);
         }
@@ -1039,6 +1047,11 @@ function bindFocusSettings(): void {
     saveFocusPreferences();
     drawRecentUtterance();
   };
+  const attach = byId<HTMLInputElement>("attach-screenshot");
+  attach.onchange = () => {
+    focusPreferences.attachScreenshot = attach.checked;
+    saveFocusPreferences();
+  };
   for (const shortcut of focusShortcuts) {
     const select = byId<HTMLSelectElement>(shortcut.setting);
     const update = () => {
@@ -1061,11 +1074,15 @@ function drawModelSave(kind: ModelKind): void {
   const select = byId<HTMLSelectElement>(`${kind}-model`);
   if (!select) return;
   const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
-  const valid = modelProfiles?.models.some(model => model.kind === kind && model.key === select.value);
-  byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !valid || select.value === effective;
+  const selected = modelProfiles?.models.find(model => model.kind === kind && model.key === select.value);
+  byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || select.value === effective;
   if (kind === "vision") {
-    byId("vision-model-note").hidden = !modelProfiles?.models.some(model => model.kind === "vision" &&
-      model.key === select.value && model.provider === "fake");
+    byId("vision-model-note").hidden = selected?.provider !== "fake";
+    const estimate = byId("vision-model-latency");
+    const ms = selected?.medianFirstTokenMs;
+    estimate.hidden = ms === undefined || !Number.isFinite(ms) || ms < 0;
+    estimate.textContent = !estimate.hidden && ms !== undefined
+      ? `До первого текста: ≈ ${ms.toLocaleString("ru-RU")} мс (медиана замеров)` : "";
   }
 }
 
@@ -1245,8 +1262,9 @@ function drawLiveActions(): void {
   byId<HTMLButtonElement>("ask-last").disabled = !lastQuestion || !watchReady;
   setStatus("stream-status", streamStatus);
   byId("snapshot-preview").hidden = !preview;
+  byId<HTMLTextAreaElement>("question").required = !preview;
   const image = byId<HTMLImageElement>("preview-image");
-  if (preview) image.src = preview.dataUrl;
+  if (preview?.dataUrl) image.src = preview.dataUrl;
   else image.removeAttribute("src");
 }
 
@@ -1476,14 +1494,11 @@ async function streamCommand(op: "ask" | "ask-image" | "ask-last",
   } finally { if (epoch === turnEpoch) manualAnswer = false; }
 }
 
-async function sendPreview(scope: Record<string, unknown>, text?: string): Promise<void> {
-  if (!preview) return;
-  const attachmentId = preview.id;
-  forgetPreview();
+async function sendSnapshot(scope: Record<string, unknown>, attachmentId: number, text?: string): Promise<void> {
   await streamCommand("ask-image", { ...scope, opId: crypto.randomUUID(), attachmentId, text }, text || "Снимок области");
 }
 
-function bindLiveActions(input: HTMLTextAreaElement): void {
+function bindLiveActions(): void {
   const token = view;
   byId("ask-last").onclick = () => void run(async () => {
     const question = lastQuestion;
@@ -1497,19 +1512,30 @@ function bindLiveActions(input: HTMLTextAreaElement): void {
   });
   byId("snapshot").onclick = () => void run(async () => {
     if (!active?.meeting?.canContinue) return;
+    const asAttachment = focusPreferences.attachScreenshot;
     const scope = await commandScope();
     const generation = privacy.generation;
-    feedback("Выделите область экрана. Esc — отмена.");
-    const value = await core.invoke<Preview>("capture_preview", { generation, meetingId: scope.meetingId, expectedEpoch: scope.expectedEpoch });
-    if (generation !== privacy.generation) return;
     forgetPreview();
+    if (selectedTab === "focus") drawLiveActions();
+    feedback("Выделите область экрана. Esc — отмена.");
+    const value = await core.invoke<Preview>("capture_preview", { generation, meetingId: scope.meetingId, expectedEpoch: scope.expectedEpoch, asAttachment });
+    if (generation !== privacy.generation || token !== view || !active?.meeting?.canContinue ||
+      active.meeting.meetingId !== scope.meetingId || active.meeting.epoch !== scope.expectedEpoch) {
+      await core.invoke("clear_attachment", { generation, attachmentId: value.id });
+      return;
+    }
+    feedback("");
+    if (!asAttachment) {
+      await sendSnapshot(scope, value.id);
+      return;
+    }
     preview = value;
     previewExpiry = window.setTimeout(() => {
       forgetPreview();
       void core.invoke("clear_attachment", { generation, attachmentId: value.id });
       if (selectedTab === "focus" && authenticated) drawLiveActions();
     }, 90_000);
-    if (selectedTab === "focus") { feedback(""); drawLiveActions(); }
+    drawLiveActions();
   });
   byId("snapshot-cancel").onclick = () => void run(async () => {
     const attachmentId = preview?.id;
@@ -1518,14 +1544,6 @@ function bindLiveActions(input: HTMLTextAreaElement): void {
       await core.invoke("clear_attachment", { generation: privacy.generation, attachmentId });
     }
     if (selectedTab === "focus") drawLiveActions();
-  });
-  byId("snapshot-send").onclick = () => void run(async () => {
-    if (!preview) return;
-    const submitted = input.value;
-    const revision = draftRevision;
-    const scope = await commandScope();
-    if (token === view && draftRevision === revision && input.value === submitted) input.value = draft = "";
-    await sendPreview(scope, submitted.trim());
   });
 }
 

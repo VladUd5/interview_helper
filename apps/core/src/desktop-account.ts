@@ -30,6 +30,8 @@ async function readDesktopModels(db: Db, userId: string) {
   const defaults = new Map(rows.map((row) => [row.name, row.model_key]));
   const models = catalog.flatMap((model) => model.kind === 'speech' ? [] : [{
     key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
+    ...(model.kind === 'vision' && model.provider !== 'fake' && model.medianFirstTokenMs !== null
+      ? { medianFirstTokenMs: model.medianFirstTokenMs } : {}),
   }]);
   const applicable = (kind: 'text' | 'vision', key: string | null | undefined): string | null =>
     models.find((model) => model.key === key && model.kind === kind)?.key ?? null;

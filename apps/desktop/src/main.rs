@@ -109,7 +109,7 @@ struct Attachment {
 #[serde(rename_all = "camelCase")]
 struct Preview {
     id: u64,
-    data_url: String,
+    data_url: Option<String>,
 }
 
 impl Inner {
@@ -373,6 +373,7 @@ async fn capture_preview(
     generation: u64,
     meeting_id: String,
     expected_epoch: u64,
+    as_attachment: bool,
 ) -> Result<Preview, Failure> {
     let active = Some((meeting_id.clone(), expected_epoch));
     let (selection, output) = {
@@ -385,7 +386,7 @@ async fn capture_preview(
             return Err(attachment_unavailable());
         }
         inner.attachment = None;
-        let (selection, output) = snapshot::start(&window)?;
+        let (selection, output) = snapshot::start(&window, as_attachment)?;
         inner.selection = Some(selection.clone());
         (selection, output)
     };
@@ -410,7 +411,7 @@ async fn capture_preview(
     let bytes = result.map_err(|_| attachment_unavailable())??;
     let id = inner.next_attachment;
     inner.next_attachment += 1;
-    let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+    let data_url = as_attachment.then(|| format!("data:image/png;base64,{}", STANDARD.encode(&bytes)));
     inner.attachment = Some(Attachment {
         id,
         meeting_id,

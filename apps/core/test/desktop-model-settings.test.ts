@@ -7,9 +7,10 @@ import { loadCoreConfig } from '../src/config.js';
 import { captureLog } from './helpers/log.js';
 
 const path = '/desktop/v1/models';
-const makeModel = (key: string, kind: 'speech' | 'text' | 'vision', enabled = true) => ({
-  key, kind, enabled, provider: 'fake', model: `private-${key}`, title: key,
-  reasoning: 'off', fallbacks: [], first_token_deadline_ms: 3000, median_first_token_ms: null,
+const makeModel = (key: string, kind: 'speech' | 'text' | 'vision', enabled = true,
+  provider = 'fake', medianFirstTokenMs: number | null = null) => ({
+  key, kind, enabled, provider, model: `private-${key}`, title: key,
+  reasoning: 'off', fallbacks: [], first_token_deadline_ms: 3000, median_first_token_ms: medianFirstTokenMs,
 });
 
 /** In-memory SQL boundary only: routes, bearer verification, catalog and settings stay real. */
@@ -93,6 +94,18 @@ describe('desktop model settings: authenticated owner and safe catalog projectio
     expect((await get(bob)).json().choices).toEqual({ text: null, vision: null });
     expect((await put({ kind: 'vision', key: 'vision-a' }, bob)).json().choices).toEqual({ text: null, vision: 'vision-a' });
     expect((await get()).json().choices).toEqual({ text: 'text-b', vision: null });
+  });
+
+  it('exposes a measured median only for enabled vision profiles that are not fixtures', async () => {
+    database.models.push(makeModel('vision-measured', 'vision', true, 'codex-local', 850),
+      makeModel('vision-fake-measured', 'vision', true, 'fake', 5),
+      makeModel('text-measured', 'text', true, 'codex-local', 450));
+    const response = await get();
+    expect(response.statusCode).toBe(200);
+    const models = response.json<{ models: { key: string; medianFirstTokenMs?: number }[] }>().models;
+    expect(models.filter(model => model.medianFirstTokenMs !== undefined)).toMatchObject([
+      { key: 'vision-measured', medianFirstTokenMs: 850 },
+    ]);
   });
 
   it('treats removed, disabled or wrong-kind saved keys and defaults as absent', async () => {

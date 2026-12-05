@@ -13,14 +13,18 @@ pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(90);
 pub type Selection = Arc<Mutex<Child>>;
 
 #[cfg(target_os = "linux")]
-pub fn start(window: &WebviewWindow) -> Result<(Selection, ChildStdout), Failure> {
+pub fn start(window: &WebviewWindow, as_attachment: bool) -> Result<(Selection, ChildStdout), Failure> {
     use std::process::{Command, Stdio};
     use tauri::{path::BaseDirectory, Manager};
     let path = window
         .path()
         .resolve("platform/replika-snapshot", BaseDirectory::Resource)
         .map_err(|_| unavailable())?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    if as_attachment {
+        command.arg("--attachment");
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -31,7 +35,7 @@ pub fn start(window: &WebviewWindow) -> Result<(Selection, ChildStdout), Failure
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn start(_window: &WebviewWindow) -> Result<(Selection, ChildStdout), Failure> {
+pub fn start(_window: &WebviewWindow, _as_attachment: bool) -> Result<(Selection, ChildStdout), Failure> {
     Err(unavailable())
 }
 

@@ -1,7 +1,7 @@
 {
   "productName": "Replika",
   "mainBinaryName": "replika",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "identifier": "local.replika.desktop",
   "build": {
     "beforeBuildCommand": "bash packaging/prepare.sh",

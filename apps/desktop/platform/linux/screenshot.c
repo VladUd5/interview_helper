@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #define MAX_SIDE 4096
+#define ATTACHMENT_MAX_SIDE 1600
 #define MAX_PIXELS 8000000u
 #define MAX_PNG_BYTES (5u * 1024u * 1024u)
 #define SELECTION_SECONDS 60
@@ -162,11 +163,17 @@ static int channel(unsigned long mask, Channel *output) {
     return 1;
 }
 
-static int encode_png(XImage *image, PngBuffer *buffer) {
+static int encode_png(XImage *image, int max_side, PngBuffer *buffer) {
     Channel channels[3];
     if (!channel(image->red_mask, &channels[0]) || !channel(image->green_mask, &channels[1]) ||
         !channel(image->blue_mask, &channels[2])) return 0;
-    unsigned char *row = malloc((size_t)image->width * 3);
+    const int longest = image->width > image->height ? image->width : image->height;
+    const int divisor = longest > max_side ? longest : max_side;
+    const int scaled_width = image->width * max_side / divisor;
+    const int scaled_height = image->height * max_side / divisor;
+    const int width = scaled_width > 0 ? scaled_width : 1;
+    const int height = scaled_height > 0 ? scaled_height : 1;
+    unsigned char *row = malloc((size_t)width * 3);
     if (!row) return 0;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, png_failed, png_warning_ignored);
     if (!png) { free(row); return 0; }
@@ -176,13 +183,13 @@ static int encode_png(XImage *image, PngBuffer *buffer) {
         png_destroy_write_struct(&png, &info); free(row); return 0;
     }
     png_set_write_fn(png, buffer, append_png, png_flush_ignored);
-    png_set_IHDR(png, info, (png_uint_32)image->width, (png_uint_32)image->height,
+    png_set_IHDR(png, info, (png_uint_32)width, (png_uint_32)height,
         8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
-    for (int y = 0; y < image->height; ++y) {
+    for (int y = 0; y < height; ++y) {
         if (cancelled) png_error(png, "cancelled");
-        for (int x = 0; x < image->width; ++x) {
-            const unsigned long pixel = XGetPixel(image, x, y);
+        for (int x = 0; x < width; ++x) {
+            const unsigned long pixel = XGetPixel(image, x * image->width / width, y * image->height / height);
             for (int c = 0; c < 3; ++c) {
                 const Channel ch = channels[c];
                 row[(size_t)x * 3 + (size_t)c] = (unsigned char)(
@@ -197,8 +204,9 @@ static int encode_png(XImage *image, PngBuffer *buffer) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv;
-    if (argc != 1) return 1;
+    int max_side = MAX_SIDE;
+    if (argc == 2 && strcmp(argv[1], "--attachment") == 0) max_side = ATTACHMENT_MAX_SIDE;
+    else if (argc != 1) return 1;
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = cancel_signal;
@@ -228,7 +236,7 @@ int main(int argc, char **argv) {
     if (x_error) { status = 1; goto cleanup; }
     image = XGetImage(display, root, region.x, region.y, (unsigned int)region.width,
                       (unsigned int)region.height, AllPlanes, ZPixmap);
-    if (!image || x_error || !encode_png(image, &png)) { status = cancelled ? 2 : 1; goto cleanup; }
+    if (!image || x_error || !encode_png(image, max_side, &png)) { status = cancelled ? 2 : 1; goto cleanup; }
     if (cancelled) { status = 2; goto cleanup; }
     /* Do not expose a partial PNG on capture/encoding/size failure. */
     if (fwrite(png.data, 1, png.length, stdout) != png.length || fflush(stdout) != 0) status = 1;
