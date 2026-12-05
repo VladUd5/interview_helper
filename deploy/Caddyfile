@@ -1,0 +1,17 @@
+{$DOMAIN} {
+	@grpc header Content-Type application/grpc*
+	handle @grpc {
+		reverse_proxy h2c://node:50051 {
+			flush_interval -1
+		}
+	}
+	handle /api/v1/* {
+		reverse_proxy node:8080
+	}
+	handle /desktop/v1/* {
+		reverse_proxy core:8090
+	}
+	handle {
+		respond 404
+	}
+}

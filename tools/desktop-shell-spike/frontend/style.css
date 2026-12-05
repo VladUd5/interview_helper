@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  font: 16px system-ui, sans-serif;
+  color: #fafafa;
+  background: transparent;
+}
+
+body { margin: 0; }
+
+main {
+  margin: 18px;
+  padding: 16px;
+  background: rgb(26 29 35 / 82%);
+  border-radius: 10px;
+}
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+button { font: inherit; }
+button:focus-visible { outline: 2px solid #90e1ff; outline-offset: 2px; }
+
+#marker {
+  padding: 8px;
+  color: #180023;
+  background: #ff4bf6;
+  font-weight: bold;
+}

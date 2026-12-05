@@ -52,7 +52,7 @@ async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSign
   }
 }
 
-/** Periodic first-fragment probes of every enabled text and vision model; samples go to the core in one batch. */
+/** Periodic first-fragment probes; samples go to the core in one batch. */
 export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pick<EngineConfig, 'probeIntervalMs'>; log: Logger }):
   { runOnce(): Promise<void>; stop(): void } {
   const { core, text, log } = a;
@@ -63,7 +63,9 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
 
   async function runOnce(): Promise<void> {
     try {
-      const models = (await core.catalog()).filter((m) => m.enabled && (m.kind === 'text' || m.kind === 'vision'));
+      // The signed-in local CLI is reserved for user-initiated requests, not background traffic.
+      const models = (await core.catalog()).filter((m) => m.enabled && m.provider !== 'codex-local'
+        && (m.kind === 'text' || m.kind === 'vision'));
       // one probe per provider + model pair; its sample is recorded for every catalog key sharing the pair
       const pairs = new Map<string, CatalogModelDto[]>();
       for (const m of models) {

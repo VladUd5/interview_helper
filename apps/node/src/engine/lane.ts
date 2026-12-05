@@ -28,6 +28,8 @@ export class AudioLane {
   private readonly terms: string[];
   private readonly config: EngineConfig;
   private readonly events: LaneEvents;
+  private readonly onBytesDropped?: (n: number) => void;
+  private readonly canServe?: () => boolean;
 
   private stream: SpeechStream | null = null;
   private gen = 0;
@@ -47,15 +49,16 @@ export class AudioLane {
   private draft = '';
 
   constructor(a: { lane: Lane; provider: SpeechProvider; model: SpeechModel; language: string; terms: string[];
-                   config: EngineConfig; events: LaneEvents }) {
+                   config: EngineConfig; events: LaneEvents; onBytesDropped?: (n: number) => void; canServe?: () => boolean }) {
     this.lane = a.lane; this.provider = a.provider; this.model = a.model; this.language = a.language;
-    this.terms = a.terms; this.config = a.config; this.events = a.events;
+    this.terms = a.terms; this.config = a.config; this.events = a.events; this.onBytesDropped = a.onBytesDropped;
+    this.canServe = a.canServe;
     this.connect();
   }
 
   write(pcm: Buffer): void {
     if (pcm.length > this.config.maxChunkBytes) throw new EngineError('bad_request', 'audio chunk too large');
-    if (this.closed || pcm.length === 0) return;
+    if (!this.active() || pcm.length === 0) return;
     let buf = this.held ? Buffer.concat([this.held, pcm]) : pcm;
     this.held = null;
     if (buf.length % 2 === 1) {
@@ -97,14 +100,19 @@ export class AudioLane {
     s?.close();
   }
 
+  private active(): boolean {
+    return !this.closed && (this.canServe?.() ?? true);
+  }
+
   private connect(): void {
+    if (!this.active()) return;
     const gen = ++this.gen;
     this.connectedAt = Date.now();
     let stream: SpeechStream;
     try {
       stream = this.provider.open({
         lane: this.lane, model: this.model.model, language: this.language, terms: this.terms,
-        onSignal: (s) => { if (gen === this.gen && !this.closed) this.onSignal(s); },
+        onSignal: (s) => { if (gen === this.gen && this.active()) this.onSignal(s); },
       });
     } catch {
       this.scheduleReconnect();
@@ -116,7 +124,7 @@ export class AudioLane {
     const queued = this.offline;
     this.offline = []; this.offlineBytes = 0;
     for (const b of queued) {
-      if (gen !== this.gen || this.stream !== stream) break; // the connection dropped while replaying
+      if (gen !== this.gen || this.stream !== stream || !this.active()) break;
       this.send(stream, b.buf, b.at);
     }
   }
@@ -137,20 +145,22 @@ export class AudioLane {
       if (head.buf.length <= excess) {
         this.offline.shift();
         this.offlineBytes -= head.buf.length;
+        this.onBytesDropped?.(head.buf.length);
       } else {
         const cut = Math.ceil(excess / 2) * 2; // stay on a sample boundary
         head.buf = head.buf.subarray(cut);
         this.offlineBytes -= cut;
+        this.onBytesDropped?.(cut);
       }
     }
   }
 
   private scheduleReconnect(): void {
-    if (this.closed) return;
+    if (!this.active()) return;
     const attempt = ++this.failures;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.closed) return;
+      if (!this.active()) return;
       this.events.reconnect(attempt);
       this.connect();
     }, BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length) - 1]);

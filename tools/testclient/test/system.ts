@@ -10,10 +10,10 @@ import { HttpCore } from '../../../apps/node/src/core/http-core.js';
 import type { FakeUtterance } from '../../../apps/node/src/providers/speech-fake.js';
 
 /** The core (own database schema, dev catalog) and the node built as in production (HttpCore, fake providers) on free ports. */
-export async function startSystem(o: { script?: FakeUtterance[]; email?: string; code?: string } = {}) {
+export async function startSystem(o: { script?: FakeUtterance[]; email?: string; emails?: string[]; code?: string } = {}) {
   const email = o.email ?? 'user@mail.ru';
   const core = await startCoreApp({ listen: true, code: o.code ?? '000000' });
-  await core.allow(email);
+  await Promise.all([...new Set([email, ...(o.emails ?? [])])].map((allowedEmail) => core.allow(allowedEmail)));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ia-system-'));
   const httpCore = new HttpCore({ url: core.url, secret: SECRET });
   let scripts = 0;
@@ -34,6 +34,10 @@ export async function startSystem(o: { script?: FakeUtterance[]; email?: string;
     /** Sends what the node's event queue still holds to the core. */
     flush: (): Promise<void> => node.outbox.stop(),
     feed: (id: string): Promise<MeetingEvent[]> => meetingFeed(core.db, id),
+    async activeMeetingIds(): Promise<string[]> {
+      const result = await core.db.query("select id from meetings where state = 'active'");
+      return result.rows.map((row: { id: string }) => row.id);
+    },
     async meetingRow(id: string): Promise<Record<string, any>> {
       return (await core.db.query('select * from meetings where id = $1', [id])).rows[0];
     },

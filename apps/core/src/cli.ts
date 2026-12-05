@@ -49,6 +49,34 @@ const readText = (path: string): string => {
 const iso = (ms: number | Date): string => new Date(ms).toISOString();
 const oneLineText = (s: string): string => s.replace(/\s*\n\s*/g, ' ');
 
+interface ReportPeriod { days?: string; from?: string; to?: string }
+
+function reportPeriod(o: ReportPeriod, now: Date): { from: Date; to: Date } {
+  if (o.from !== undefined || o.to !== undefined) {
+    if (o.from === undefined || o.to === undefined || o.days !== undefined) {
+      throw invalid('Задайте вместе --from и --to без --days');
+    }
+    const date = (value: string): Date => {
+      const parsed = new Date(value);
+      // UTC avoids interpreting an experiment's bounds in the operator's local timezone.
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)
+        || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== value.slice(0, 19)) {
+        throw invalid('Границы периода должны быть ISO-временем UTC с окончанием Z');
+      }
+      return parsed;
+    };
+    const from = date(o.from), to = date(o.to);
+    if (from >= to) throw invalid('Начало периода должно быть раньше конца');
+    return { from, to };
+  }
+  const days = Number(o.days ?? '7');
+  const from = new Date(now.getTime() - days * 86_400_000);
+  if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(from.getTime())) {
+    throw invalid('Число дней должно быть положительным и задавать допустимый период');
+  }
+  return { from, to: now };
+}
+
 function buildProgram(a: CliDeps): Command {
   const { db, out } = a;
   const now = (): Date => new Date();
@@ -151,15 +179,16 @@ function buildProgram(a: CliDeps): Command {
   });
 
   const latency = group(program, 'latency');
-  configure(latency.command('report')).option('--days <n>', 'период в днях', '7').action(async (o: { days: string }) => {
-    const days = Number(o.days);
-    if (!Number.isFinite(days) || days <= 0) throw invalid('Число дней должно быть положительным');
-    const to = now();
-    const r = await latencyReport(db, { from: new Date(to.getTime() - days * 86_400_000), to });
-    out(['модель', 'ответов', 'итог', 'пауза', 'решение', 'запрос', 'первый токен', 'подтверждение', 'клиенту', 'добавка узла'].join('\t'));
-    for (const row of r.rows) out(reportLine(row));
-    out(`отменённых подготовок: ${r.prepCancelled} из ${r.announced + r.prepCancelled}`);
-  });
+  configure(latency.command('report'))
+    .option('--days <n>', 'период в днях (по умолчанию 7)')
+    .option('--from <ISO>', 'начало эксперимента в UTC, например 2026-11-17T10:00:00Z')
+    .option('--to <ISO>', 'конец эксперимента в UTC, вместе с --from')
+    .action(async (o: ReportPeriod) => {
+      const r = await latencyReport(db, reportPeriod(o, now()));
+      out(['модель', 'ответов', 'итог', 'пауза', 'решение', 'запрос', 'первый токен', 'подтверждение', 'клиенту', 'добавка узла'].join('\t'));
+      for (const row of r.rows) out(reportLine(row));
+      out(`отменённых подготовок: ${r.prepCancelled} из ${r.announced + r.prepCancelled}`);
+    });
   return program;
 }
 

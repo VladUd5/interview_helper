@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>D00 — локальная демонстрация</title>
+<button id="start" type="button">Начать демонстрацию</button>
+<button id="stop" type="button" disabled>Остановить</button>
+<p id="status" role="status">Выберите экран 1366×768 с синтетическим фоном.</p>
+<video muted autoplay playsinline width="192"></video>
+<script type="module">
+const REGION = { x: 120, y: 120, width: 640, height: 480 };
+const DISPLAY = { width: 1366, height: 768 };
+const start = document.querySelector("#start");
+const stop = document.querySelector("#stop");
+const received = document.querySelector("video");
+const status = document.querySelector("#status");
+
+const probe = window.d00 = { state: "ready", frames: [], capture: null, inbound: [] };
+let stopCurrent;
+
+function makeCanvas() {
+    const canvas = document.createElement("canvas");
+    canvas.width = REGION.width;
+    canvas.height = REGION.height;
+    return canvas;
+}
+
+async function gather(peer, description) {
+    await peer.setLocalDescription(description);
+    if (peer.iceGatheringState === "complete") return;
+    await new Promise(resolve => {
+        function check() {
+            if (peer.iceGatheringState !== "complete") return;
+            peer.removeEventListener("icegatheringstatechange", check);
+            resolve();
+        }
+        peer.addEventListener("icegatheringstatechange", check);
+        check();
+    });
+}
+
+start.onclick = async () => {
+    start.disabled = true;
+    stop.disabled = false;
+    probe.frames = [];
+    probe.inbound = [];
+    probe.state = "selecting";
+    let capture, cropped, sender, receiver, sourceVideo;
+    let active = true;
+
+    stopCurrent = async () => {
+        active = false;
+        stop.disabled = true;
+        capture?.getTracks().forEach(track => track.stop());
+        sourceVideo?.pause();
+        cropped?.getTracks().forEach(track => track.stop());
+        try {
+            if (receiver) {
+                const reports = await receiver.getStats();
+                probe.inbound = [...reports.values()].filter(report => report.type === "inbound-rtp")
+                    .map(({ framesDecoded, framesDropped, packetsReceived }) =>
+                        ({ framesDecoded, framesDropped, packetsReceived }));
+            }
+        } finally {
+            sender?.close();
+            receiver?.close();
+            received.srcObject = null;
+            probe.state = "stopped";
+            status.textContent = `Получено кадров: ${probe.frames.length}`;
+            start.disabled = false;
+        }
+        return probe;
+    };
+
+    try {
+        capture = await navigator.mediaDevices.getDisplayMedia({
+            video: { displaySurface: "monitor", width: { ideal: DISPLAY.width },
+                height: { ideal: DISPLAY.height }, frameRate: { ideal: 30 } },
+            audio: false,
+        });
+        if (!active) {
+            capture.getTracks().forEach(track => track.stop());
+            return;
+        }
+        const [screen] = capture.getVideoTracks();
+        const { displaySurface, width, height, frameRate } = screen.getSettings();
+        probe.capture = { displaySurface, width, height, frameRate };
+        if (displaySurface !== "monitor" || width !== DISPLAY.width || height !== DISPLAY.height) {
+            throw new Error("Нужен монитор с разрешением 1366×768.");
+        }
+        screen.addEventListener("ended", () => { if (active) void stopCurrent(); }, { once: true });
+
+        sourceVideo = document.createElement("video");
+        sourceVideo.muted = true;
+        sourceVideo.srcObject = capture;
+        await sourceVideo.play();
+        if (!active) return;
+        const crop = makeCanvas();
+        const cropContext = crop.getContext("2d");
+        function copyRegion() {
+            if (!active) return;
+            cropContext.drawImage(sourceVideo, REGION.x, REGION.y, REGION.width, REGION.height,
+                0, 0, REGION.width, REGION.height);
+            sourceVideo.requestVideoFrameCallback(copyRegion);
+        }
+        sourceVideo.requestVideoFrameCallback(copyRegion);
+        cropped = crop.captureStream(30);
+
+        sender = new RTCPeerConnection({ iceServers: [] });
+        receiver = new RTCPeerConnection({ iceServers: [] });
+        receiver.ontrack = event => { if (active) received.srcObject = event.streams[0]; };
+        sender.addTrack(cropped.getVideoTracks()[0], cropped);
+        await gather(sender, await sender.createOffer());
+        await receiver.setRemoteDescription(sender.localDescription);
+        await gather(receiver, await receiver.createAnswer());
+        await sender.setRemoteDescription(receiver.localDescription);
+        if (!active) return;
+
+        const pixels = makeCanvas();
+        const readContext = pixels.getContext("2d", { willReadFrequently: true });
+        function sampleFrame(_, metadata) {
+            if (!active) return;
+            readContext.drawImage(received, 0, 0, REGION.width, REGION.height);
+            const data = readContext.getImageData(0, 0, REGION.width, REGION.height).data;
+            let markerPixels = 0;
+            for (let index = 0; index < data.length; index += 4) {
+                if (data[index] >= 200 && data[index + 1] >= 35 && data[index + 1] <= 120 &&
+                    data[index + 2] >= 175) markerPixels++;
+            }
+            const sample = (x, y) => Array.from(data.slice((y * REGION.width + x) * 4,
+                (y * REGION.width + x) * 4 + 3));
+            probe.frames.push({ at: Date.now(), markerPixels, corner: sample(26, 26),
+                panel: sample(85, 50), presentedFrames: metadata.presentedFrames });
+            status.textContent = `Малиновых пикселей в кадре: ${markerPixels}`;
+            if (probe.frames.length >= 3600) {
+                void stopCurrent();
+                return;
+            }
+            received.requestVideoFrameCallback(sampleFrame);
+        }
+        probe.state = "negotiated";
+        received.requestVideoFrameCallback(sampleFrame);
+    } catch (error) {
+        if (!active) return;
+        await stopCurrent();
+        probe.state = error.message;
+        status.textContent = error.message;
+    }
+};
+stop.onclick = () => { if (stopCurrent) void stopCurrent(); };
+</script>

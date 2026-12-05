@@ -26,10 +26,11 @@ let out: UtteranceOut[];
 let meeting: Meeting;
 let handles: Record<'me' | 'them', LaneHandle>;
 
-function build(history?: MeetingEvent[]): Meeting {
+function build(history?: MeetingEvent[], searchDocuments?: EngineDeps['searchDocuments']): Meeting {
   const deps: EngineDeps = {
     core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
     prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log: pino({ level: 'silent' }),
+    searchDocuments,
   };
   return new Meeting({ snapshot, autoAnswer: true, deps, history });
 }
@@ -80,6 +81,24 @@ describe('close с ошибкой', () => {
 });
 
 describe('автоответ и запросы', () => {
+  it.each([false, true])('локальный поиск по документам, timeout=%s', async (timeout) => {
+    meeting.close();
+    const search = vi.fn(async () => timeout ? new Promise<string[]>(() => undefined) : ['архивная выдержка']);
+    meeting = build(undefined, search);
+    const output = read(meeting.ask('Найди информацию', []));
+    if (timeout) {
+      await vi.advanceTimersByTimeAsync(79);
+      expect(fake.calls).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.calls).toHaveLength(1);
+    }
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(joined(await output)).toBe('Ответ smart-model');
+    expect(search).toHaveBeenCalledWith('m1', 'Найди информацию', expect.any(AbortSignal));
+    const prompt = JSON.stringify(fake.calls[0]!.req.messages);
+    expect(prompt.includes('архивная выдержка')).toBe(!timeout);
+  });
+
   it('вопрос собеседника объявляет ход; пустой запрос получает ответ', async () => {
     say('them', 'Как работает сборщик мусора?');
     expect(out.at(-1)).toMatchObject({ lane: 'them', verdict: 'question', autoTriggered: true });

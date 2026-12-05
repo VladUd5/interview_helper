@@ -19,15 +19,33 @@ async function write(db: Db, userId: string, col: 'text' | 'terms', value: strin
     [randomUUID(), userId, value]);
 }
 
-export async function setContextText(db: Db, userId: string, raw: string): Promise<void> {
+function contextText(raw: string): string {
   const text = stripNul(raw);
   if (text.length > MAX_CONTEXT_CHARS) throw new CoreError('invalid', 'Контекст слишком длинный. Не больше 20 000 знаков');
-  await write(db, userId, 'text', text);
+  return text;
+}
+
+function checkTerms(terms: string[]): void {
+  if (terms.length > MAX_TERMS) throw new CoreError('invalid', 'Слишком много терминов. Не больше 100');
+}
+
+export async function setContextText(db: Db, userId: string, raw: string): Promise<void> {
+  await write(db, userId, 'text', contextText(raw));
 }
 
 export async function setContextTerms(db: Db, userId: string, terms: string[]): Promise<void> {
-  if (terms.length > MAX_TERMS) throw new CoreError('invalid', 'Слишком много терминов. Не больше 100');
+  checkTerms(terms);
   await write(db, userId, 'terms', terms);
+}
+
+export async function setActiveContext(db: Db, userId: string, raw: { text: string; terms: string[] }): Promise<void> {
+  const text = contextText(raw.text);
+  checkTerms(raw.terms);
+  await db.query(
+    `insert into contexts (id, user_id, text, terms) values ($1, $2, $3, $4)
+     on conflict (user_id) where active do update set text = excluded.text, terms = excluded.terms, updated_at = now()`,
+    [randomUUID(), userId, text, raw.terms.map(stripNul)],
+  );
 }
 
 export async function clearContext(db: Db, userId: string): Promise<void> {

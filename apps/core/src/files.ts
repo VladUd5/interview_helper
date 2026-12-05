@@ -37,3 +37,21 @@ export async function readFile(db: Db, dir: string, key: string): Promise<{ mime
     throw new CoreError('not_found', 'Файл не найден');
   }
 }
+
+/** Each durable cleanup is idempotent: a crash between rm and commit just retries rm. */
+export async function purgeDeletedHistoryFiles(db: Db, dir: string): Promise<void> {
+  const client = await db.connect();
+  try {
+    await client.query('begin');
+    const { rows } = await client.query<{ meeting_id: string }>(
+      'select meeting_id from desktop_history_file_deletions order by meeting_id limit 20 for update skip locked');
+    for (const { meeting_id } of rows) {
+      await rm(join(dir, meeting_id), { recursive: true, force: true });
+      await client.query('delete from desktop_history_file_deletions where meeting_id = $1', [meeting_id]);
+    }
+    await client.query('commit');
+  } catch (error) {
+    await client.query('rollback').catch(() => undefined);
+    throw error;
+  } finally { client.release(); }
+}

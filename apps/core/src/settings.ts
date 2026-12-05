@@ -3,6 +3,12 @@ import type { Db } from './db.js';
 
 const columns = { speech: 'speech_model', text: 'text_model', vision: 'vision_model' } as const;
 
+export async function getModelChoices(db: Db, userId: string) {
+  const { rows: [row] } = await db.query<{ speech_model: string | null; text_model: string | null; vision_model: string | null }>(
+    'select speech_model, text_model, vision_model from user_settings where user_id = $1', [userId]);
+  return { speech: row?.speech_model ?? null, text: row?.text_model ?? null, vision: row?.vision_model ?? null };
+}
+
 export async function setModel(db: Db, userId: string, kind: 'speech' | 'text' | 'vision', key: string): Promise<void> {
   const col = columns[kind];
   if (!col) throw new CoreError('invalid', 'Неизвестный вид модели');

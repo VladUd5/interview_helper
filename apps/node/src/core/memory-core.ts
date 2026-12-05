@@ -1,6 +1,8 @@
-import { randomInt } from 'node:crypto';
+import { verifySessionLease } from './session-lease.js';
+import { createHash, createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import {
   CoreError, generateKeyPair, newId, signToken,
+  type ActiveSession, type EndSessionInput, type SessionMeetingRef, type StartedSession, type StartSessionInput, type ResumeSessionInput, type ResumedSession, type RuntimeCloseInput,
   type CatalogModelDto, type CoreApi, type MeetingEvent, type Snapshot, type TextModel, type UserDto,
 } from '@ia/shared';
 
@@ -14,7 +16,7 @@ export interface MemoryCoreOptions {
   onCode?: (email: string, code: string) => void;
 }
 
-interface MeetingRec { snapshot: Snapshot; open: boolean }
+interface MeetingRec { snapshot: Snapshot; open: boolean; session?: { ref: SessionMeetingRef; runtimeId: string } }
 
 /** Mirrors config/catalog.dev.yaml (model names are defined here and copied there), so both cores give the same snapshots. */
 const CATALOG: CatalogModelDto[] = ([
@@ -65,6 +67,8 @@ export class MemoryCore implements CoreApi {
   private contexts = new Map<string, string>();
   private meetings = new Map<string, MeetingRec>();
   private seenEventIds = new Set<string>();
+  private readonly sessionSecret = newId();
+  private readonly sessionOperations = new Map<string, { digest: string; result: StartedSession | SessionMeetingRef | ResumedSession }>();
   private keys: Promise<{ privatePem: string; jwk: object & { kid: string } }> | null = null;
   private readonly now: () => number;
   private readonly fixedCode: string | undefined;
@@ -184,10 +188,162 @@ export class MemoryCore implements CoreApi {
     return snapshot;
   }
 
+  /** Fake-only counterpart of the account context read; no lifecycle side effects. */
+  sessionContext(userId: string): { title: string | null; revision: string } {
+    this.check();
+    const context = this.contexts.get(userId) ?? '';
+    return { title: context ? 'Контекст с сайта' : null,
+      revision: createHash('sha256').update(JSON.stringify({ userId, context,
+        language: this.languages.get(userId) ?? 'ru', overrides: this.snapshotOverrides,
+        models: CATALOG.filter((m) => !this.disabledModels.has(m.key)) })).digest('base64url') };
+  }
+
+  async verifySessionCommandLease(a: { userId: string; meetingId: string; epoch: number; commandLease: string }): Promise<number> {
+    this.checkSessionOwner(a.userId);
+    return verifySessionLease(this.sessionSecret, a.commandLease, a.userId, `${a.meetingId}:${a.epoch}`, this.now());
+  }
+  async getActiveSession(userId: string): Promise<ActiveSession> {
+    this.checkSessionOwner(userId);
+    const mine = [...this.meetings.entries()].filter(([, m]) => m.snapshot.userId === userId);
+    const entry = mine.find(([, m]) => m.open) ?? mine.at(-1);
+    let meeting: SessionMeetingRef | null = null;
+    if (entry) {
+      const [id, rec] = entry;
+      meeting = rec.session ? this.memorySessionRef(rec) : { meetingId: id, title: 'Встреча',
+        startedAtUnixMs: 0, state: rec.open ? 'active' : 'closed', epoch: 0,
+        contextRevision: '', commandLease: '', canContinue: false, canResume: false };
+    }
+    return { meeting, startCommandLease: this.sessionLease(userId, 'start') };
+  }
+
+  async startSession(a: StartSessionInput): Promise<StartedSession> {
+    this.checkSessionOwner(a.userId);
+    this.validSessionId(a.opId); this.validSessionId(a.runtimeId);
+    if (a.replaceExpectedId !== undefined) this.validSessionId(a.replaceExpectedId);
+    this.validateSessionLease(a.commandLease, a.userId, 'start');
+    const key = `${a.userId}:${a.opId}`;
+    const digest = JSON.stringify(['start', a.commandLease, a.contextRevision, a.replaceExpectedId ?? null]);
+    const previous = this.sessionOperations.get(key);
+    if (previous) {
+      if (previous.digest !== digest) throw new CoreError('not_resumable');
+      return structuredClone(previous.result as StartedSession);
+    }
+    const context = this.sessionContext(a.userId);
+    if (context.revision !== a.contextRevision) throw new CoreError('not_resumable');
+    const active = [...this.meetings.entries()].filter(([, m]) => m.open && m.snapshot.userId === a.userId);
+    if (active.length > 1 || (active[0]?.[0] ?? null) !== (a.replaceExpectedId ?? null)) throw new CoreError('not_resumable');
+    const id = newId();
+    const snapshot: Snapshot = structuredClone({ meetingId: id, userId: a.userId,
+      language: this.languages.get(a.userId) ?? 'ru', context: { text: this.contexts.get(a.userId) ?? '', terms: [] },
+      models: { speech: { key: 'fake-speech', provider: 'fake', model: 'speech-model' },
+        text: { primary: text('fake-smart'), fallbacks: [text('fake-fast'), text('fake-backup')] },
+        vision: { primary: text('fake-vision'), fallbacks: [text('fake-vision-2'), text('fake-vision-3')] },
+        fast: text('fake-fast') }, settings: { dualAnswer: false }, ...this.snapshotOverrides });
+    // Test overrides may customize configuration but must never override the authenticated ownership/ID.
+    snapshot.meetingId = id; snapshot.userId = a.userId;
+    const ref: SessionMeetingRef = { meetingId: id, title: context.title ?? 'Встреча', startedAtUnixMs: this.now(),
+      state: 'active', epoch: 1, contextRevision: context.revision,
+      commandLease: this.sessionLease(a.userId, `${id}:1`), canContinue: false, canResume: true };
+    if (active[0]) { active[0][1].open = false; this.closed.push([active[0][0], 'user']); }
+    this.meetings.set(id, { snapshot, open: true, session: { ref, runtimeId: a.runtimeId } });
+    const result: StartedSession = { meeting: ref, snapshot, runtimeId: a.runtimeId };
+    this.sessionOperations.set(key, { digest, result: structuredClone(result) });
+    return structuredClone(result);
+  }
+
+  async resumeSession(a: ResumeSessionInput): Promise<ResumedSession> {
+    this.checkSessionOwner(a.userId);
+    this.validSessionId(a.opId); this.validSessionId(a.meetingId); this.validSessionId(a.runtimeId);
+    if (!Number.isSafeInteger(a.expectedEpoch) || a.expectedEpoch < 1 || a.expectedEpoch >= Number.MAX_SAFE_INTEGER
+      || typeof a.contextRevision !== 'string' || !a.contextRevision) throw new CoreError('invalid');
+    this.validateSessionLease(a.commandLease, a.userId, `${a.meetingId}:${a.expectedEpoch}`);
+    const key = `${a.userId}:${a.opId}`;
+    const digest = JSON.stringify(['resume', a.meetingId, a.expectedEpoch, a.contextRevision, a.commandLease]);
+    const previous = this.sessionOperations.get(key);
+    if (previous) {
+      if (previous.digest !== digest) throw new CoreError('not_resumable');
+      return structuredClone(previous.result as ResumedSession);
+    }
+    const active = [...this.meetings.entries()].filter(([, m]) => m.open && m.snapshot.userId === a.userId);
+    const rec = active[0]?.[1];
+    if (active.length !== 1 || active[0]![0] !== a.meetingId || !rec?.session
+      || rec.session.ref.epoch !== a.expectedEpoch || rec.session.ref.contextRevision !== a.contextRevision) throw new CoreError('not_resumable');
+    const epoch = a.expectedEpoch + 1;
+    rec.session = { runtimeId: a.runtimeId, ref: { ...rec.session.ref, epoch,
+      commandLease: this.sessionLease(a.userId, `${a.meetingId}:${epoch}`), canContinue: false, canResume: true } };
+    const events = this.events.filter((e) => e.meetingId === a.meetingId && ['utterance', 'request', 'answer'].includes(e.type))
+      .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id)).slice(-RESUME_EVENTS);
+    const result: ResumedSession = { meeting: this.memorySessionRef(rec), snapshot: structuredClone(rec.snapshot),
+      events: structuredClone(events), runtimeId: a.runtimeId };
+    this.sessionOperations.set(key, { digest, result: structuredClone(result) });
+    return result;
+  }
+
+  async closeSessionRuntime(a: RuntimeCloseInput): Promise<{ closed: boolean }> {
+    this.check();
+    const rec = this.meetings.get(a.meetingId);
+    if (!rec?.open || rec.snapshot.userId !== a.userId || rec.session?.ref.epoch !== a.expectedEpoch
+      || rec.session.runtimeId !== a.runtimeId) return { closed: false };
+    rec.open = false; this.closed.push([a.meetingId, a.reason]);
+    return { closed: true };
+  }
+
+  async endSession(a: EndSessionInput): Promise<SessionMeetingRef> {
+    this.checkSessionOwner(a.userId);
+    this.validSessionId(a.opId); this.validSessionId(a.meetingId);
+    if (!Number.isSafeInteger(a.expectedEpoch) || a.expectedEpoch < 1) throw new CoreError('invalid');
+    this.validateSessionLease(a.commandLease, a.userId, `${a.meetingId}:${a.expectedEpoch}`);
+    const key = `${a.userId}:${a.opId}`;
+    const digest = JSON.stringify(['end', a.meetingId, a.expectedEpoch, a.commandLease]);
+    const previous = this.sessionOperations.get(key);
+    if (previous) {
+      if (previous.digest !== digest) throw new CoreError('not_resumable');
+      return structuredClone(previous.result as SessionMeetingRef);
+    }
+    const rec = this.meetings.get(a.meetingId);
+    if (!rec || rec.snapshot.userId !== a.userId) throw new CoreError('not_found');
+    if (rec.session?.ref.epoch !== a.expectedEpoch) throw new CoreError('not_resumable');
+    if (rec.open) { rec.open = false; this.closed.push([a.meetingId, 'user']); }
+    const result = this.memorySessionRef(rec);
+    this.sessionOperations.set(key, { digest, result: structuredClone(result) });
+    return result;
+  }
+
+  private memorySessionRef(rec: MeetingRec): SessionMeetingRef {
+    const ref = rec.session!.ref;
+    return { ...ref, state: rec.open ? 'active' : 'closed', canContinue: false, canResume: rec.open,
+      commandLease: this.sessionLease(rec.snapshot.userId, `${ref.meetingId}:${ref.epoch}`) };
+  }
+  private checkSessionOwner(userId: string): void {
+    this.check();
+    this.validSessionId(userId);
+    const user = [...this.users.values()].find((u) => u.id === userId);
+    if (this.denied.has(userId) || (user && !this.allowed.has(user.email))) throw new CoreError('access_denied');
+  }
+  private validSessionId(id: string): void {
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw new CoreError('invalid');
+  }
+  private sessionLease(owner: string, scope: string): string {
+    const payload = Buffer.from(JSON.stringify({ owner, scope, expires: this.now() + 5 * 60_000, window: newId() })).toString('base64url');
+    return `${payload}.${createHmac('sha256', this.sessionSecret).update(`desktop-command-v1.${payload}`).digest('base64url')}`;
+  }
+  private validateSessionLease(value: string, owner: string, scope: string): void {
+    if (typeof value !== 'string' || value.length > 2048) throw new CoreError('not_resumable');
+    const [payload, signature, extra] = value.split('.');
+    if (!payload || !signature || extra !== undefined) throw new CoreError('not_resumable');
+    const wanted = createHmac('sha256', this.sessionSecret).update(`desktop-command-v1.${payload}`).digest();
+    const given = Buffer.from(signature, 'base64url');
+    if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) throw new CoreError('not_resumable');
+    let claims: { owner: string; scope: string; expires: number };
+    try { claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as typeof claims; }
+    catch { throw new CoreError('not_resumable'); }
+    if (claims.owner !== owner || claims.scope !== scope || !Number.isSafeInteger(claims.expires) || claims.expires <= this.now()) throw new CoreError('not_resumable');
+  }
+
   async resumeMeeting(meetingId: string): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {
     this.check();
     const m = this.meetings.get(meetingId);
-    if (!m || !m.open) throw new CoreError('not_resumable');
+    if (!m || !m.open || m.session) throw new CoreError('not_resumable');
     const mine = this.events.filter((e) => e.meetingId === meetingId).sort((x, y) => x.at - y.at);
     const feed = mine.filter((e) => e.type === 'utterance' || e.type === 'request' || e.type === 'answer').slice(-RESUME_EVENTS);
     const state = (kind: string) => mine.filter((e) => e.type === 'service' && e.kind === kind).slice(-1);
@@ -198,6 +354,7 @@ export class MemoryCore implements CoreApi {
   async closeMeeting(meetingId: string, reason: 'user' | 'node'): Promise<void> {
     this.check();
     const m = this.meetings.get(meetingId);
+    if (m?.session) return;
     if (m) m.open = false;
     this.closed.push([meetingId, reason]);
   }
@@ -207,7 +364,8 @@ export class MemoryCore implements CoreApi {
     this.batches.push(events);
     for (const raw of events) {
       const e = JSON.parse(JSON.stringify(raw).replaceAll('\\u0000', '')) as MeetingEvent;
-      if (!this.meetings.has(e.meetingId) || this.seenEventIds.has(e.id)) continue;
+      const meeting = this.meetings.get(e.meetingId);
+      if (!meeting || this.seenEventIds.has(e.id) || (meeting.session && e.epoch !== meeting.session.ref.epoch)) continue;
       this.seenEventIds.add(e.id);
       this.events.push(e);
     }

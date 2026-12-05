@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type { AnswerOutcome, Lane, MeetingEvent, MeetingEventInput, RequestKind, Snapshot, TextModel, Verdict } from '@ia/shared';
+import type { AnswerOutcome, AnswerSectionName, DesktopDocumentFragment, DesktopMaterialRef, DesktopMaterialsStatus, Lane, MeetingEvent, MeetingEventInput, RequestKind, Snapshot, TextModel, Verdict } from '@ia/shared';
+import { searchWithinBudget } from '../core/document-search.js';
+import { searchDesktopDocumentsWithinBudget } from '../core/desktop-documents.js';
 import { classify } from './classifier.js';
 import { judge, normalizeText } from './detector.js';
+import { CoreError } from '@ia/shared';
+import type { DesktopEvent } from './session.js';
 import type { EngineDeps } from './deps.js';
-import { EngineError, type AnswerReader, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
+import { EngineError, type AnswerReader, type AnswerReaderOptions, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
 import { checkImages, Saving } from './files.js';
 import { generate, generateDual } from './generation.js';
+import type { TextProvider } from '../providers/text.js';
 import { replay, warmProviders } from './history.js';
 import { AudioLane } from './lane.js';
 import { Prep, type Closed } from './prep.js';
@@ -17,8 +22,13 @@ const FEED_LIMIT = 500;
 const RECENT_THEM = 3;
 const MINUTE_MS = 60_000;
 
-interface FeedItem extends TranscriptItem { verdict: Verdict | null }
+export interface DesktopTurn {
+  turnId: string; sourceQuestionId: string;
+  attach(options?: AnswerReaderOptions): AnswerReader;
+}
+interface FeedItem extends TranscriptItem { verdict: Verdict | null; id?: string }
 interface Stream { onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void }
+interface DesktopMeeting { canServe(): boolean; onEvent(event: DesktopEvent): void }
 interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
@@ -30,7 +40,8 @@ interface Run {
   /** A finished hidden turn nobody has taken yet: its answer event and qa entry wait for the announce window. */
   held: { outcome: AnswerOutcome; text: string } | null; holdTimer: NodeJS.Timeout | null;
   /** Screenshot turn: the answer event waits for the request event, which waits for the files. */
-  saving: Saving | null;
+  saving: Saving | null; sourceQuestionId: string; desktopStarted: boolean;
+  materials?: DesktopMaterialRef[]; materialsStatus?: DesktopMaterialsStatus;
 }
 
 type WithoutMeeting<T> = T extends unknown ? Omit<T, 'meetingId'> : never;
@@ -54,8 +65,12 @@ export class Meeting {
   private readonly savings = new Set<Saving>();
   private asks: number[] = [];
   private closed = false;
+  private readonly desktop?: DesktopMeeting;
+  private desktopQuestion: { id: string; text: string } | null = null;
+  private desktopLastAnswer: Run | null = null;
 
-  constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[] }) {
+  constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[]; desktop?: DesktopMeeting }) {
+    this.desktop = a.desktop;
     this.snapshot = a.snapshot; this.deps = a.deps; this.autoAnswer = a.autoAnswer;
     this.id = a.snapshot.meetingId; this.userId = a.snapshot.userId;
     this.prep = new Prep<Run, Closed>({
@@ -71,6 +86,10 @@ export class Meeting {
       utterance: (e) => capped(this.feed, { lane: e.lane, text: e.text, verdict: e.verdict }),
       qa: (pair) => capped(this.qa, pair),
     });
+    if (this.desktop) {
+      const question = a.history?.findLast((event) => event.type === 'utterance' && event.lane === 'them' && event.verdict === 'question');
+      if (question?.type === 'utterance') this.desktopQuestion = { id: question.questionId ?? question.id, text: question.text };
+    }
     warmProviders(this.snapshot, this.deps.text, this.deps.log);
   }
 
@@ -87,7 +106,7 @@ export class Meeting {
     lr.stream = stream;
     if (old) { lr.audio.resetInput(); this.end(old); }
     return {
-      audio: (pcm) => lr.audio.write(pcm),
+      audio: (pcm) => { if (lr.stream === stream) lr.audio.write(pcm); },
       close: () => { if (lr.stream === stream) { lr.stream = null; } },
     };
   }
@@ -97,33 +116,90 @@ export class Meeting {
     if (!on) this.prep.cancel('auto_off'); // nothing is announced for an utterance whose preparation is still unannounced
   }
 
-  streamCount(): number { return [...this.lanes.values()].filter((l) => l.stream).length; }
+  get desktopAutoAnswer(): boolean { return this.autoAnswer; }
+  get lastDesktopQuestion(): Readonly<{ id: string; text: string }> | null { return this.desktopQuestion; }
 
-  ask(text: string, images: ImageIn[]): AnswerReader {
-    if (this.closed) throw new EngineError('session_not_active', 'Session is not active');
-    const now = Date.now();
+  setDesktopAutoAnswer(on: boolean): void {
+    if (!this.desktop || this.closed) throw new EngineError('session_not_active');
+    this.setAutoAnswer(on);
+    if (!on) for (const run of [...this.live]) if (run.kind === 'auto') this.finish(run, 'cancelled');
+    this.desktop.onEvent({ kind: 'autoChanged', enabled: on });
+  }
+
+  /** No fallback to arbitrary phrases or open speech; expected target must still be the last question. */
+  askDesktopLast(expectedQuestionId: string): DesktopTurn {
+    if (!this.desktop || this.closed) throw new EngineError('session_not_active');
+    const question = this.desktopQuestion;
+    if (!question || question.id !== expectedQuestionId) throw new CoreError('not_resumable');
+    const previous = this.desktopLastAnswer;
+    if (previous?.sourceQuestionId === question.id) return this.desktopHandle(previous);
+    const run = this.startDesktop('ask', question.text, [], question.id);
+    this.desktopLastAnswer = run;
+    return this.desktopHandle(run);
+  }
+
+  askDesktopImage(text: string, image: ImageIn): DesktopTurn {
+    if (!this.desktop || this.closed) throw new EngineError('session_not_active');
+    checkImages([image], this.deps.config);
+    return this.desktopHandle(this.startDesktop('screenshot', text, [image], ''));
+  }
+
+  askDesktopText(text: string): DesktopTurn {
+    if (!this.desktop || this.closed) throw new EngineError('session_not_active');
+    return this.desktopHandle(this.startDesktop('text', text, [], ''));
+  }
+
+  private desktopHandle(run: Run): DesktopTurn {
+    return { turnId: run.turn.id, sourceQuestionId: run.sourceQuestionId, attach: (options) => run.turn.attach(options) };
+  }
+
+  private checkAskLimit(now: number): void {
     this.asks = this.asks.filter((t) => now - t < MINUTE_MS);
     if (this.asks.length >= this.deps.config.asksPerMinute) throw new EngineError('limit', 'Слишком много запросов (limit)');
+  }
+
+  private startDesktop(kind: 'ask' | 'text' | 'screenshot', question: string, images: ImageIn[], sourceQuestionId: string): Run {
+    const now = Date.now();
+    this.checkAskLimit(now); this.asks.push(now);
+    this.prep.cancel('ask');
+    if (this.prep.hidden) this.displaceHidden('superseded');
+    const run = this.newRun(kind, question, 'streaming');
+    run.sourceQuestionId = sourceQuestionId; run.turn.marks.decision = now;
+    const previous = this.visible; this.visible = run;
+    if (previous) this.finish(previous, 'superseded');
+    // Deliberately bypass Saving: native screenshots never reach files, disk, or event payloads.
+    this.requestEvent(run); this.generation(run, images);
+    return run;
+  }
+
+  streamCount(): number { return [...this.lanes.values()].filter((l) => l.stream).length; }
+
+  ask(text: string, images: ImageIn[], reader?: AnswerReaderOptions): AnswerReader {
+    if (this.closed) throw new EngineError('session_not_active', 'Session is not active');
+    const now = Date.now();
+    this.checkAskLimit(now);
     checkImages(images, this.deps.config);
     this.asks.push(now);
     this.prep.cancel('ask');
-    if (images.length > 0) return this.start('screenshot', text, now, images);
+    if (images.length > 0) return this.start('screenshot', text, now, images, reader);
 
     const n = normalizeText(text);
     const same = (run: Run): boolean => n === '' || n === normalizeText(run.turn.question);
     const taken = this.prep.hidden && same(this.prep.hidden) ? this.prep.hidden : null;
-    if (taken) { this.prep.hidden = null; return this.makeVisible(taken); }
-    if (this.visible?.kind === 'auto' && this.visible.turn.canAttach(now) && same(this.visible)) return this.visible.turn.attach();
-    if (n !== '') return this.start('text', text, now);
+    if (taken) { this.prep.hidden = null; return this.makeVisible(taken, reader); }
+    if (this.visible?.kind === 'auto' && this.visible.turn.canAttach(now) && same(this.visible)) return this.visible.turn.attach(reader);
+    if (n !== '') return this.start('text', text, now, [], reader);
     const question = this.pickQuestion();
     if (question === '') return this.noQuestion();
-    return this.start('ask', question, now);
+    return this.start('ask', question, now, [], reader);
   }
 
   close(err?: EngineError): void {
     if (this.closed) return;
     this.closed = true;
-    this.flushWaiting(this.prep.close());
+    const waiting = this.prep.close();
+    // Desktop callbacks outside a valid runtime lease must not create new utterances during teardown.
+    if (!this.desktop || this.desktop.canServe()) this.flushWaiting(waiting);
     for (const s of this.savings) s.flush(); // the request events go out with the files stored so far
     if (this.prep.hidden?.held) { const h = this.prep.hidden; this.prep.hidden = null; this.settleHeld(h, 'cancelled'); }
     for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
@@ -138,7 +214,8 @@ export class Meeting {
     const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null };
     rec.audio = new AudioLane({
       lane, provider: this.deps.speech, model: this.snapshot.models.speech, language: this.snapshot.language,
-      terms: this.snapshot.context.terms, config: this.deps.config,
+      terms: this.snapshot.context.terms, config: this.deps.config, onBytesDropped: (n) => this.deps.metrics?.bytesDropped(n),
+      canServe: this.desktop?.canServe,
       events: {
         draft: () => { if (lane === 'them') this.prep.newWords(); },
         pause: (p) => { rec.pauseAt = Date.now(); if (lane === 'them') this.onPause(rec, p); },
@@ -189,6 +266,7 @@ export class Meeting {
   }
 
   private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
+    if (this.desktop && !this.desktop.canServe()) return;
     const decision = Date.now();
     const prep = lane === 'them' ? this.prep.take(u.text, this.autoAnswer) : null;
     let verdict: Verdict | null = null;
@@ -198,13 +276,18 @@ export class Meeting {
       verdict = j.verdict === 'unsure' && this.prep.gate.answer(u.text) === true ? 'question' : j.verdict; questionConfidence = j.confidence;
       this.prep.gate.forget();
     }
-    this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
-    capped(this.feed, { lane, text: u.text, verdict });
+    const sourceId = randomUUID();
+    this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict,
+      ...(this.desktop && lane === 'them' && verdict === 'question' ? { questionId: sourceId } : {}) });
+    capped(this.feed, { id: sourceId, lane, text: u.text, verdict });
+    if (lane === 'them' && verdict === 'question') this.desktopQuestion = { id: sourceId, text: u.text };
+    this.desktop?.onEvent({ kind: 'utterance', questionId: lane === 'them' && verdict === 'question' ? sourceId : '',
+      questionText: u.text, lane, verdict: verdict ?? '' });
     const auto = prep !== null || (lane === 'them' && this.autoAnswer && verdict === 'question');
     if (prep) this.confirm(prep);
     else if (auto) this.startAuto(u.text, { speechEnd: u.speechEndAt, pause: pauseAt ?? undefined, decision });
     rec.stream?.onUtterance({
-      id: randomUUID(), meetingId: this.id, lane, text: u.text, confidence: u.confidence, startSec: u.startSec,
+      id: sourceId, meetingId: this.id, lane, text: u.text, confidence: u.confidence, startSec: u.startSec,
       endSec: u.endSec, verdict, questionConfidence, autoTriggered: auto });
   }
 
@@ -227,6 +310,17 @@ export class Meeting {
   }
 
   private startAuto(question: string, marks: { speechEnd: number; pause?: number; decision: number }, early = false): void {
+    if (this.desktop) {
+      const source = this.desktopQuestion;
+      if (early || !source || source.text !== question) return;
+      const run = this.newRun('auto', question, 'streaming');
+      run.sourceQuestionId = source.id; run.confirmed = true;
+      Object.assign(run.turn.marks, marks);
+      const previous = this.visible; this.visible = run; this.desktopLastAnswer = run;
+      if (previous) this.finish(previous, 'superseded');
+      this.requestEvent(run); this.generation(run);
+      return;
+    }
     if (this.prep.hidden) this.displaceHidden('cancelled');
     const run = this.newRun('auto', question, 'preparing');
     Object.assign(run.turn.marks, marks);
@@ -261,21 +355,21 @@ export class Meeting {
   }
 
   /** A new request of the client: becomes the visible turn, displacing the visible and the hidden one. */
-  private start(kind: 'ask' | 'text' | 'screenshot', question: string, now: number, images: ImageIn[] = []): AnswerReader {
+  private start(kind: 'ask' | 'text' | 'screenshot', question: string, now: number, images: ImageIn[] = [], options?: AnswerReaderOptions): AnswerReader {
     const run = this.newRun(kind, question, 'streaming');
     run.turn.marks.decision = now;
     if (this.prep.hidden) this.displaceHidden('superseded');
-    const reader = this.makeVisible(run);
-    if (kind === 'screenshot') this.saveImages(run, images); else this.requestEvent(run);
+    const reader = this.makeVisible(run, options);
+    if (kind === 'screenshot' && !this.desktop) this.saveImages(run, images); else this.requestEvent(run);
     this.generation(run, images);
     return reader;
   }
 
-  private makeVisible(run: Run): AnswerReader {
+  private makeVisible(run: Run, options?: AnswerReaderOptions): AnswerReader {
     const prev = this.visible;
     this.visible = run;
     if (prev && prev !== run) this.finish(prev, 'superseded');
-    const reader = run.turn.attach();
+    const reader = run.turn.attach(options);
     if (run.held) this.releaseHeld(run);
     return reader;
   }
@@ -317,7 +411,7 @@ export class Meeting {
 
   private newRun(kind: RequestKind, question: string, state: 'preparing' | 'streaming'): Run {
     const run: Run = {
-      kind, ac: new AbortController(), model: (kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text).primary.key, fallbackIndex: 0, usage: null, confirmed: false, silent: false, held: null, holdTimer: null, saving: null,
+      kind, ac: new AbortController(), model: (kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text).primary.key, fallbackIndex: 0, usage: null, confirmed: false, silent: false, held: null, holdTimer: null, saving: null, sourceQuestionId: '', desktopStarted: false,
       turn: new Turn({ kind, question, state, config: this.deps.config, onAbandoned: () => this.finish(run, 'cancelled') }),
     };
     this.live.add(run);
@@ -325,26 +419,77 @@ export class Meeting {
   }
 
   private requestEvent(run: Run, fileKeys: string[] = []): void {
-    this.emit({ type: 'request', turnId: run.turn.id, kind: run.kind, text: run.turn.question, fileKeys });
+    if (this.desktop && !run.desktopStarted) {
+      run.desktopStarted = true;
+      this.desktop.onEvent({ kind: 'turnStarted', turnId: run.turn.id, sourceQuestionId: run.sourceQuestionId,
+        questionText: run.turn.question, requestKind: run.kind });
+    }
+    this.emit({ type: 'request', turnId: run.turn.id, kind: run.kind, text: run.turn.question, fileKeys,
+      ...(this.desktop ? { sourceQuestionId: run.sourceQuestionId } : {}) });
   }
 
   private generation(run: Run, images: ImageIn[] = []): void {
+    if (this.desktop) {
+      if (!this.desktop.canServe()) { this.finish(run, 'cancelled'); return; }
+      const search = this.deps.desktopSearchDocuments;
+      const query = run.turn.question.trim();
+      if (!query || !search) {
+        this.generateAnswer(run, images, undefined, [], query ? 'unavailable' : 'not_requested');
+        return;
+      }
+      void searchDesktopDocumentsWithinBudget(search, this.userId, this.id, query, run.ac.signal, this.deps.config.documentSearchMs)
+        .then(({ fragments, available }) => {
+          if (!run.ac.signal.aborted) this.generateAnswer(run, images, undefined, fragments, available ? 'no_match' : 'unavailable');
+        });
+      return;
+    }
+    const search = this.deps.searchDocuments;
+    const query = run.turn.question.trim();
+    if (!search || !query || run.kind === 'screenshot') {
+      this.generateAnswer(run, images);
+      return;
+    }
+    void searchWithinBudget(search, this.id, query, run.ac.signal, this.deps.config.documentSearchMs)
+      .then((documents) => {
+        if (!run.ac.signal.aborted) this.generateAnswer(run, images, documents);
+      });
+  }
+
+  private generateAnswer(run: Run, images: ImageIn[], documents?: string[], desktopDocuments?: DesktopDocumentFragment[],
+    materialsStatus?: DesktopMaterialsStatus): void {
     const { turn } = run;
+    const desktop = this.desktop;
+    if (desktop && !desktop.canServe()) { this.finish(run, 'cancelled'); return; }
     const req = {
       snapshot: this.snapshot, transcript: this.feed.map(({ lane, text }) => ({ lane, text })), qa: [...this.qa],
-      question: turn.question, images, prompts: this.deps.prompts, config: this.deps.config,
+      question: turn.question, images, prompts: this.deps.prompts, config: this.deps.config, documents, desktopDocuments,
     };
     const body = buildRequest({ ...req, kind: run.kind === 'screenshot' ? 'screenshot' : run.kind === 'text' ? 'manual' : 'auto' });
+    if (this.desktop) {
+      run.materials = body.materials;
+      run.materialsStatus = body.materials.length ? 'included' : materialsStatus;
+    }
     const starts: number[] = [];
     const hooks = {
-      onRequest: (m: TextModel, i: number): void => { starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i]; },
+      onRequest: (m: TextModel, i: number): void => {
+        // Publish inclusion only when the budgeted request is actually being sent to a model.
+        if (this.desktop && turn.marks.request === undefined) this.desktop.onEvent({ kind: 'turnMaterials', turnId: turn.id,
+          sourceQuestionId: run.sourceQuestionId, materials: run.materials, materialsStatus: run.materialsStatus });
+        starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i];
+      },
       onFirst: (m: TextModel, i: number): void => {
         // index -1 is the short answer of a dual turn: it is not the detailed model's latency, so it marks nothing
         if (i < 0) return;
         run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i];
         turn.marks.modelFirst ??= Date.now();
       },
-      onDelta: (t: string): void => turn.push(t),
+      onDelta: (t: string, section?: AnswerSectionName): void => {
+        if (turn.state === 'finished' || (desktop && !desktop.canServe())) return;
+        const partIndex = turn.push(t, section);
+        if (run.desktopStarted && section && t) this.desktop?.onEvent({ kind: 'answerDelta', turnId: turn.id,
+          sourceQuestionId: run.sourceQuestionId, textDelta: t, section, partIndex });
+      },
+      onSectionEnd: (section: AnswerSectionName, outcome: 'done' | 'cut'): void => { this.endSection(run, section, outcome); },
       onFailure: (m: TextModel, i: number, err: unknown): void => {
         const error = err instanceof Error ? err.constructor.name : typeof err;
         this.deps.log.warn({ meetingId: this.id, model: m.key, fallbackIndex: i, error }, 'text model failed');
@@ -352,18 +497,27 @@ export class Meeting {
       },
     };
     const choice = run.kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text;
-    const common = { providers: this.deps.text, signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
-    const dual = this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
+    let answerSections: TextProvider['answerSections'];
+    if (desktop) {
+      try {
+        const provider = this.deps.text(choice.primary.provider);
+        answerSections = provider.answerSections?.bind(provider);
+      } catch { /* The regular generation path still handles unavailable providers and fallbacks. */ }
+    }
+    const common = { providers: this.deps.text, canServe: desktop?.canServe,
+      signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
+    const dual = !answerSections && this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
     void (dual
       ? generateDual({
-        ...common, main: { choice, body },
+        ...common, main: { choice, body }, boundShortWait: Boolean(desktop),
         short: {
           model: this.snapshot.models.fast,
           body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },
         },
       })
-      : generate({ ...common, choice, body })
+      : generate({ ...common, choice, body, answerSections })
     ).then((r) => {
+      if (desktop && !desktop.canServe()) { this.finish(run, 'cancelled'); return; }
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;
       if (r.outcome === 'done') this.finish(run, 'done');
       else if (r.outcome === 'cut') this.finish(run, 'cut', msg(this.snapshot.language, 'cut'));
@@ -375,6 +529,9 @@ export class Meeting {
   private finish(run: Run, outcome: AnswerOutcome, tail?: string): void {
     if (run.turn.state === 'finished') return;
     const answer = run.turn.text;
+    for (const section of run.turn.answerSections(outcome)) this.endSection(run, section.section, section.outcome);
+    if (run.desktopStarted) this.desktop?.onEvent({ kind: 'turnEnded', turnId: run.turn.id,
+      sourceQuestionId: run.sourceQuestionId, outcome });
     run.turn.finish(outcome, tail);
     run.ac.abort();
     this.live.delete(run);
@@ -390,6 +547,12 @@ export class Meeting {
     this.pushAnswer(run, outcome, answer);
   }
 
+  private endSection(run: Run, section: AnswerSectionName, outcome: AnswerOutcome): void {
+    if (run.turn.state === 'finished' || !run.turn.endSection(section, outcome)) return;
+    if (run.desktopStarted) this.desktop?.onEvent({ kind: 'sectionEnded', turnId: run.turn.id,
+      sourceQuestionId: run.sourceQuestionId, section, outcome });
+  }
+
   /** The announce window of a finished hidden turn counts from the announce. */
   private armHold(run: Run): void {
     const left = (run.turn.marks.confirm ?? Date.now()) + this.deps.config.announceTtlMs - Date.now();
@@ -397,7 +560,10 @@ export class Meeting {
   }
 
   private pushAnswer(run: Run, outcome: AnswerOutcome, text: string): void {
-    const event = { type: 'answer' as const, turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text, outcome, marks: { ...run.turn.marks }, usage: run.usage };
+    const event = { type: 'answer' as const, turnId: run.turn.id, model: run.model, fallbackIndex: run.fallbackIndex, text, outcome, marks: { ...run.turn.marks }, usage: run.usage,
+      ...(this.desktop ? { materials: run.turn.marks.request !== undefined ? run.materials ?? [] : [],
+        sections: run.turn.answerSections(outcome),
+        materialsStatus: run.turn.marks.request !== undefined ? run.materialsStatus ?? 'unavailable' : 'not_requested' as const } : {}) };
     if (run.saving) run.saving.onDone(() => this.emit(event)); else this.emit(event); // after the request event
   }
 

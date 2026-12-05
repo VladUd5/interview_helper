@@ -1,0 +1,268 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser helper contract</title>
+<output id="result">PENDING</output>
+<script type="module">
+  import { inspectHhPage } from '../page.js';
+
+  const vacancy = {
+    id: '123', title: 'Инженер', company: 'Пример',
+    url: 'https://hh.ru/vacancy/123',
+  };
+  const search = 'https://hh.ru/search/vacancy?text=engineer';
+  const application = 'https://hh.ru/applicant/vacancy_response?vacancyId=123';
+  const state = { vacancy, resumeId: 'resumeA', letter: 'Точный текст письма' };
+  const applicationForm = `
+    <form method="post" action="/applicant/vacancy_response">
+      <input type="hidden" name="vacancyId" value="123">
+      <label>Резюме
+        <select name="resumeId"><option value="resumeB">Другое</option><option value="resumeA">Нужное</option></select>
+      </label>
+      <label>Письмо <textarea name="letter"></textarea></label>
+      <button type="submit">Откликнуться</button>
+    </form>`;
+
+  function equal(actual, expected, label) {
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      throw new Error(label + ': ' + JSON.stringify(actual));
+    }
+  }
+
+  let frame;
+  async function fixture(html) {
+    frame?.remove();
+    frame = document.createElement('iframe');
+    const loaded = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+    frame.srcdoc = html;
+    document.body.append(frame);
+    await loaded;
+    return frame.contentDocument;
+  }
+
+  try {
+    const resumeLinks = await fixture(`
+      <article>
+        <h2 data-qa="resume-title">Инженер платформы</h2>
+        <p>Контакты и содержимое резюме не входят в результат</p>
+        <a href="/search/vacancy?resume=resumeA&from=resumelist&hhtmFrom=profile">1292 вакансии</a>
+      </article>
+      <article><a href="/search/vacancy?resume=resumeB&from=resumelist&hhtmFrom=profile">422 вакансии</a></article>
+      <article><a href="/search/vacancy?resume=resumeA">1292 вакансии</a></article>
+      <article><a href="https://outside.invalid/search/vacancy?resume=foreign">9 вакансий</a></article>
+      <article><a href="/search/vacancy?resume=bad-id">9 вакансий</a></article>
+      <article><a href="/search/vacancy?resume=unknown&redirect=elsewhere">9 вакансий</a></article>
+      <article><a hidden href="/search/vacancy?resume=hidden">9 вакансий</a></article>
+      <article><a href="/search/vacancy?resume=badtracker&from=https%3A%2F%2Foutside.invalid">9 вакансий</a></article>
+      <article><a href="/search/vacancy?resume=duplicate&resume=duplicate">9 вакансий</a></article>
+      <article><a href="/search/vacancy?resume=unlabeled">Открыть</a></article>`);
+    const expectedResumes = {
+      status: 'ready', value: [
+        { id: 'resumeA', title: 'Инженер платформы', resumeUrl: 'https://hh.ru/resume/resumeA' },
+        { id: 'resumeB', title: 'Резюме 2 · 422 вакансии', resumeUrl: 'https://hh.ru/resume/resumeB' },
+      ],
+    };
+    equal(inspectHhPage({ kind: 'resumes' }, resumeLinks, 'https://hh.ru/applicant/resumes'),
+      expectedResumes, 'only visible profile recommendation links identify resumes');
+    equal(inspectHhPage({ kind: 'resumes' }, resumeLinks, 'https://hh.ru/applicant/profile/me'),
+      expectedResumes, 'observed profile path supports resume discovery');
+    equal(inspectHhPage({ kind: 'resumes' }, resumeLinks, 'https://hh.ru/resume/resumeA'),
+      { status: 'blocked' }, 'resume contents are not a discovery source');
+    equal(inspectHhPage({ kind: 'resumes' }, resumeLinks, 'https://hh.ru/applicant/resumes?redirect=elsewhere'),
+      { status: 'blocked' }, 'unknown profile parameters are rejected');
+    const manyResumes = await fixture(Array.from({ length: 25 }, (_, index) =>
+      '<article><a href="/search/vacancy?resume=resume' + index + '">1 вакансия</a></article>').join(''));
+    equal(inspectHhPage({ kind: 'resumes' }, manyResumes, 'https://hh.ru/applicant/resumes').value?.length,
+      20, 'resume discovery has a hard upper bound');
+    const ambiguousTitles = await fixture(`
+      <main>
+        <article><h2 data-qa="resume-title">Один</h2><h2 data-qa="resume-title">Два</h2>
+          <a href="/search/vacancy?resume=resumeC">3 вакансии</a></article>
+        <article><a href="/search/vacancy?resume=resumeD">4 вакансии</a></article>
+      </main>`);
+    equal(inspectHhPage({ kind: 'resumes' }, ambiguousTitles, 'https://hh.ru/applicant/resumes'), {
+      status: 'ready', value: [
+        { id: 'resumeC', title: 'Резюме 1 · 3 вакансии', resumeUrl: 'https://hh.ru/resume/resumeC' },
+        { id: 'resumeD', title: 'Резюме 2 · 4 вакансии', resumeUrl: 'https://hh.ru/resume/resumeD' },
+      ],
+    }, 'ambiguous or neighboring titles are never borrowed');
+    const catalog = await fixture(`
+      <article data-qa="vacancy-serp__vacancy">
+        <a data-qa="serp-item__title" href="/vacancy/123?tracking=1"><span data-qa="serp-item__title-text">Инженер</span></a>
+        <a data-qa="vacancy-serp__vacancy-employer" href="/employer/99">Пример</a>
+      </article>
+      <article data-qa="vacancy-serp__vacancy">
+        <a data-qa="vacancy-serp__vacancy-title" href="https://outside.invalid/vacancy/123">Подмена</a>
+        <b data-qa="vacancy-serp__vacancy-employer">Пример</b>
+      </article>`);
+    equal(inspectHhPage({ kind: 'search', term: 'engineer' }, catalog, search), {
+      status: 'ready', value: [vacancy],
+    }, 'catalog is restricted to vacancy links on the selected origin');
+    equal(inspectHhPage({ kind: 'recommendations', resumeId: 'resumeA' }, catalog,
+      'https://hh.ru/search/vacancy?resume=resumeA&from=resumelist&hhtmFrom=profile'),
+      { status: 'ready', value: [vacancy] }, 'recommendations reuse the same vacancy extractor');
+    for (const unsafe of [
+      'https://hh.ru/search/vacancy?resume=resumeB',
+      'https://hh.ru/search/vacancy?resume=resumeA&resume=resumeA',
+      'https://hh.ru/search/vacancy?resume=resumeA&text=engineer',
+      'https://hh.ru/search/vacancy?resume=resumeA&from=profile&from=profile',
+      'https://hh.ru/search/vacancy?resume=resumeA&hhtmFrom=https%3A%2F%2Foutside.invalid',
+      'https://hh.ru/applicant/resumes?resume=resumeA',
+    ]) equal(inspectHhPage({ kind: 'recommendations', resumeId: 'resumeA' }, catalog, unsafe),
+      { status: 'blocked' }, 'recommendation URL and resume must match');
+    const collapsed = await fixture(`
+      <h1>Отклик на вакансию</h1>
+      <form>
+        <div>Резюме для отклика</div><button type="button">Изменить</button>
+        <button id="add" type="button">Сопроводительное письмо Добавить</button>
+        <button type="submit">Откликнуться</button>
+      </form>`);
+    const modernForm = collapsed.querySelector('form');
+    let modernSubmissions = 0;
+    let letterInput;
+    modernForm.onsubmit = (event) => { event.preventDefault(); modernSubmissions++; };
+    collapsed.querySelector('#add').onclick = (event) => {
+      const label = collapsed.createElement('label');
+      label.textContent = 'Сопроводительное письмо';
+      letterInput = collapsed.createElement('textarea');
+      label.append(letterInput);
+      event.currentTarget.replaceWith(label);
+    };
+    equal(inspectHhPage({ kind: 'prepare', ...state }, collapsed, application),
+      { status: 'letter-editor' }, 'the collapsed editor is detected without clicking');
+    equal(inspectHhPage({ kind: 'open-letter', ...state }, collapsed, application),
+      { status: 'loading' }, 'open the official letter editor and wait for the field');
+    equal(inspectHhPage({ kind: 'prepare', ...state, letterOpened: true }, collapsed, application),
+      { status: 'review', letterFilled: true }, 'unverified resume requires manual review with the letter filled');
+    equal(letterInput.value, state.letter, 'prefill the exact letter in the official editor');
+    equal(inspectHhPage({ kind: 'submit', ...state }, collapsed, application),
+      { status: 'skip' }, 'do not submit an unverified resume');
+    equal(modernSubmissions, 0, 'only the letter editor was clicked');
+
+    const employerQuestions = await fixture(applicationForm.replace('</form>',
+      '<div data-qa="vacancy-response-question"><input required name="answer"></div></form>'));
+    equal(inspectHhPage({ kind: 'prepare', ...state }, employerQuestions, application),
+      { status: 'questions-required' }, 'surface the employer questionnaire before preparing a submission');
+    equal(inspectHhPage({ kind: 'submit', ...state }, employerQuestions, application),
+      { status: 'skip' }, 'never submit when the employer requires answers');
+
+    const widget = await fixture(`
+      <header><form><input type="search"></form></header>
+      <main>
+        <h1>Отклик на&nbsp;вакансию</h1>
+        <p>Для отклика необходимо ответить на&nbsp;несколько вопросов работодателя</p>
+        <form>
+          <p>Резюме для отклика</p>
+          <span>Чтобы откликнуться на эту вакансию, поменяйте видимость резюме</span>
+          <div role="button" tabindex="0">Инженер платформы</div>
+          <div role="button" tabindex="0">Сопроводительное письмо Добавить</div>
+          <button type="submit">Откликнуться</button>
+        </form>
+      </main>`);
+    const widgetState = { ...state, letter: '', resumeTitle: 'Инженер платформы' };
+    let widgetClicks = 0;
+    widget.querySelector('main [type="submit"]').onclick = (event) => { event.preventDefault(); widgetClicks++; };
+    equal(inspectHhPage({ kind: 'prepare', ...widgetState, resumeTitle: undefined }, widget, application),
+      { status: 'verify-resume' }, 'find the application in main, not the search form');
+    equal(inspectHhPage({ kind: 'prepare', ...widgetState }, widget, application),
+      { status: 'ready' }, 'static guidance is not a validation error');
+    equal(inspectHhPage({ kind: 'submit', ...widgetState, resumeTitle: 'Другое' }, widget, application),
+      { status: 'skip' }, 'a different selected resume must not submit');
+    equal(inspectHhPage({ kind: 'submit', ...widgetState }, widget, application),
+      { status: 'ready' }, 'use the actual form button for a verified resume');
+    equal(widgetClicks, 1, 'one widget click');
+
+    const doc = await fixture(applicationForm);
+    const form = doc.querySelector('form');
+    const attempts = [];
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      attempts.push([form.elements.resumeId.value, form.elements.letter.value]);
+    });
+    equal(inspectHhPage({ kind: 'prepare', ...state }, doc, application), { status: 'ready' }, 'recognize exact form');
+    equal(attempts, [], 'prepare is read only');
+    equal(inspectHhPage({ kind: 'submit', ...state }, doc, application), { status: 'ready' }, 'invoke standard form');
+    equal(attempts, [['resumeA', state.letter]], 'send once with selected resume and exact text');
+
+    const questions = await fixture(applicationForm.replace('</form>', '<input required name="answer"></form>'));
+    equal(inspectHhPage({ kind: 'submit', ...state }, questions, application), { status: 'skip' }, 'no automatic answers');
+    const wrongVacancy = await fixture(applicationForm.replace('value="123"', 'value="456"'));
+    equal(inspectHhPage({ kind: 'submit', ...state }, wrongVacancy, application), { status: 'skip' }, 'no wrong vacancy');
+    const unsafeTarget = await fixture(applicationForm.replace('type="submit"', 'type="submit" formaction="https://outside.invalid/"'));
+    equal(inspectHhPage({ kind: 'submit', ...state }, unsafeTarget, application), { status: 'skip' }, 'no destination overrides');
+    const session = await fixture('<input type="password">');
+    equal(inspectHhPage({ kind: 'prepare', ...state }, session, 'https://hh.ru/account/login'),
+      { status: 'blocked' }, 'stop on sign-in');
+    const receipt = await fixture('<p data-qa="vacancy-response-success">Вы откликнулись</p>');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, receipt, vacancy.url), { status: 'ready' }, 'visible receipt');
+    const untrustedReceipt = await fixture('<p>Вы откликнулись</p>');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, untrustedReceipt, vacancy.url),
+      { status: 'loading' }, 'arbitrary page text is not a receipt');
+
+    // Deserialization mirrors Chrome scripting.executeScript's isolated func.
+    const isolated = (0, eval)('(' + inspectHhPage.toString() + ')');
+    equal(isolated({ kind: 'receipt', vacancy }, untrustedReceipt, vacancy.url),
+      { status: 'loading' }, 'no module-scoped dependencies');
+    equal(inspectHhPage({ kind: 'search', term: 'different' }, catalog, search),
+      { status: 'blocked' }, 'search query must match the request');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, receipt, 'https://outside.invalid/vacancy/123'),
+      { status: 'blocked' }, 'foreign origin is never trusted');
+
+    for (const [label, html] of [
+      ['optional question', applicationForm.replace('</form>', '<input name="optionalAnswer"></form>')],
+      ['unknown hidden control', applicationForm.replace('</form>', '<input type="hidden" name="unknown" value="1"></form>')],
+      ['base navigation override', '<base href="https://outside.invalid/">' + applicationForm],
+      ['base target override', '<base target="_blank">' + applicationForm],
+      ['wrong action', applicationForm.replace('action="/applicant/vacancy_response"', 'action="https://outside.invalid/applicant/vacancy_response"')],
+      ['wrong method', applicationForm.replace('method="post"', 'method="get"')],
+      ['form target override', applicationForm.replace('<form ', '<form target="_blank" ')],
+      ['missing explicit submitter', applicationForm.replace('<button type="submit">Откликнуться</button>', '')],
+      ['unknown resume', applicationForm.replace('value="resumeA"', 'value="resumeC"')],
+      ['duplicate letter', applicationForm.replace('</form>', '<textarea name="letter"></textarea></form>')],
+      ['letter wire wrapping', applicationForm.replace('<textarea ', '<textarea wrap="hard" ')],
+      ['extra direction field', applicationForm.replace('<textarea ', '<textarea dirname="extra" ')],
+      ['hidden form', applicationForm.replace('<form ', '<form hidden ')],
+    ]) {
+      const unsafe = await fixture(html);
+      let sent = false;
+      unsafe.querySelector('form').addEventListener('submit', (event) => { event.preventDefault(); sent = true; });
+      const result = inspectHhPage({ kind: 'submit', ...state }, unsafe, application);
+      if (result.status === 'ready' || sent) throw new Error(label + ' must not dispatch');
+    }
+    const csrf = await fixture(applicationForm.replace('</form>', '<input type="hidden" name="_xsrf" value="not-a-real-secret"></form>'));
+    Object.defineProperty(csrf.querySelector('[name="_xsrf"]'), 'value', {
+      get() { throw new Error('CSRF value must not be inspected'); },
+    });
+    equal(inspectHhPage({ kind: 'prepare', ...state }, csrf, application), { status: 'ready' }, 'CSRF is not read');
+    equal(csrf.querySelector('[name="resumeId"]').value, 'resumeB', 'prepare does not select a resume');
+    equal(csrf.querySelector('[name="letter"]').value, '', 'prepare does not fill a letter');
+    equal(inspectHhPage({ kind: 'prepare', ...state }, csrf, vacancy.url), { status: 'skip' }, 'form on detail page is not dispatchable');
+    equal(inspectHhPage({ kind: 'prepare', ...state }, csrf, application + '&redirect=https://outside.invalid'),
+      { status: 'skip' }, 'unknown application URL parameters are rejected');
+
+    const captcha = await fixture('<div data-qa="captcha">Проверка</div>' + applicationForm);
+    equal(inspectHhPage({ kind: 'submit', ...state }, captcha, application), { status: 'blocked' }, 'CAPTCHA blocks dispatch');
+    const hiddenReceipt = await fixture('<p data-qa="vacancy-response-success" hidden>Вы откликнулись</p>');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, hiddenReceipt, vacancy.url), { status: 'loading' }, 'hidden confirmation is not evidence');
+    const wrongReceipt = await fixture('<p data-qa="vacancy-response-success">Вы откликнулись</p>');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, wrongReceipt, 'https://hh.ru/vacancy/456'),
+      { status: 'loading' }, 'confirmation must belong to the same vacancy');
+    const appliedVacancy = await fixture(`
+      <main>
+        <h1>Инженер</h1>
+        <div id="application-status">Вы откликнулись</div>
+        <button>Отклик другим резюме</button><button>Чат</button>
+      </main>`);
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, appliedVacancy, vacancy.url),
+      { status: 'ready' }, 'recognize the real HH vacancy receipt after redirect');
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, appliedVacancy, 'https://hh.ru/vacancy/456'),
+      { status: 'loading' }, 'the actual vacancy ID must still match');
+    appliedVacancy.querySelector('#application-status').hidden = true;
+    equal(inspectHhPage({ kind: 'receipt', vacancy }, appliedVacancy, vacancy.url),
+      { status: 'loading' }, 'a hidden label or unrelated actions alone are not a receipt');
+    document.getElementById('result').textContent = 'PASS';
+  } catch (error) {
+    document.getElementById('result').textContent = 'FAIL: ' + error.message;
+  } finally {
+    frame?.remove();
+  }
+</script>

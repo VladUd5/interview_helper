@@ -3,6 +3,7 @@ import type { Db } from './db.js';
 import { loadCoreConfig } from './config.js';
 import { closeSilent } from './meetings.js';
 import { recomputeMedians } from './latency.js';
+import { purgeDeletedHistoryFiles } from './files.js';
 
 const cfg = loadCoreConfig({});
 
@@ -22,12 +23,14 @@ export function runMedians(db: Db, now: Date): Promise<void> {
 }
 
 /** Starts the periodic jobs; a failure is logged (no payload text) and never stops the others or later runs. */
-export function startJobs(a: { db: Db; log: Logger }): { stop(): void } {
+export function startJobs(a: { db: Db; log: Logger; filesDir?: string }): { stop(): void } {
   const jobs: [string, number, (db: Db, now: Date) => Promise<unknown>][] = [
     ['cleanup', 10 * 60_000, runCleanup],
     ['silence', 5 * 60_000, runSilenceClose],
     ['medians', 10 * 60_000, runMedians],
   ];
+  const filesDir = a.filesDir;
+  if (filesDir !== undefined) jobs.push(['history-file-cleanup', 5_000, (db) => purgeDeletedHistoryFiles(db, filesDir)]);
   const timers = jobs.map(([job, every, run]) => {
     let running = false;
     const timer = setInterval(() => {

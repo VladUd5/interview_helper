@@ -13,12 +13,6 @@ export async function ingestEvents(db: Db, rawEvents: MeetingEvent[], now: Date)
   const valid = rawEvents.map((e) => stripNul(e)).filter((e) =>
     isUuid(e.id) && isUuid(e.meetingId) && Number.isFinite(e.at) && e.at >= 0 && e.at <= MAX_AT);
   if (valid.length === 0) return { accepted: 0 };
-  const known = new Set<string>(
-    (await db.query('select id from meetings where id = any($1::uuid[])', [[...new Set(valid.map((e) => e.meetingId))]]))
-      .rows.map((r) => r.id));
-  const fresh = valid.filter((e) => known.has(e.meetingId.toLowerCase()));
-  if (fresh.length === 0) return { accepted: 0 };
-
   const payload = (e: MeetingEvent): string => {
     const { id: _i, meetingId: _m, at: _a, type: _t, ...rest } = e;
     return JSON.stringify(rest);
@@ -27,6 +21,17 @@ export async function ingestEvents(db: Db, rawEvents: MeetingEvent[], now: Date)
   let added: Set<string>;
   try {
     await client.query('begin');
+    // Serialize ingest with epoch CAS. Lock order is stable across multi-meeting batches.
+    // Legacy records have no epoch and retain their original acceptance policy.
+    const { rows } = await client.query<{ id: string; session_epoch: string | null }>(
+      'select id, session_epoch from meetings where id = any($1::uuid[]) order by id for update',
+      [[...new Set(valid.map((e) => e.meetingId))]]);
+    const epochs = new Map(rows.map((row) => [row.id, row.session_epoch === null ? null : Number(row.session_epoch)]));
+    const fresh = valid.filter((event) => {
+      const id = event.meetingId.toLowerCase();
+      return epochs.has(id) && (epochs.get(id) === null || event.epoch === epochs.get(id));
+    });
+    if (fresh.length === 0) { await client.query('commit'); return { accepted: 0 }; }
     const inserted = await client.query(
       `insert into meeting_events (id, meeting_id, at, type, payload)
        select id, meeting_id, to_timestamp(at / 1000.0), type, payload::jsonb
@@ -57,7 +62,7 @@ export async function ingestEvents(db: Db, rawEvents: MeetingEvent[], now: Date)
 }
 
 /** Events in ascending `at`; with `last`, only the last N utterance/request/answer events. */
-export async function feed(db: Db, meetingId: string, last?: number): Promise<MeetingEvent[]> {
+export async function feed(db: Pick<Db, 'query'>, meetingId: string, last?: number): Promise<MeetingEvent[]> {
   const { rows } = last === undefined
     ? await db.query(
       `select id, meeting_id, round(extract(epoch from at) * 1000) as at, type, payload

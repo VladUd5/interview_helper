@@ -1,0 +1,118 @@
+services:
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN is required}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [edge]
+    depends_on:
+      node:
+        condition: service_healthy
+  node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.node
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      CORE_URL: http://core:8090
+      NODE_SECRET: ${NODE_SECRET:?NODE_SECRET is required}
+      GRPC_PORT: 50051
+      HTTP_PORT: 8080
+      SPEECH_PROVIDER: ${SPEECH_PROVIDER:-deepgram}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      PROVIDER_OPENROUTER_URL: ${PROVIDER_OPENROUTER_URL:-}
+      PROVIDER_OPENROUTER_KEY: ${PROVIDER_OPENROUTER_KEY:-}
+      FAKE_SPEECH_SCRIPT: ${FAKE_SPEECH_SCRIPT:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DEBUG_TEXT: ${DEBUG_TEXT:-0}
+      PAUSE_MS: ${PAUSE_MS:-}
+      UTTERANCE_END_MS: ${UTTERANCE_END_MS:-}
+      WATCHDOG_MS: ${WATCHDOG_MS:-}
+      CONFIRM_TIMER_MS: ${CONFIRM_TIMER_MS:-}
+      ANNOUNCE_TTL_MS: ${ANNOUNCE_TTL_MS:-}
+      READER_GRACE_MS: ${READER_GRACE_MS:-}
+      EARLY_START: ${EARLY_START:-}
+      CLASSIFIER: ${CLASSIFIER:-}
+      CLASSIFIER_TIMEOUT_MS: ${CLASSIFIER_TIMEOUT_MS:-}
+      RACE_ON_DEADLINE: ${RACE_ON_DEADLINE:-}
+      TRANSCRIPT_CHARS: ${TRANSCRIPT_CHARS:-}
+      QA_PAIRS: ${QA_PAIRS:-}
+      QA_ANSWER_CHARS: ${QA_ANSWER_CHARS:-}
+      SHORT_MAX_TOKENS: ${SHORT_MAX_TOKENS:-}
+      AUDIO_BUFFER_MS: ${AUDIO_BUFFER_MS:-}
+      MAX_MEETINGS: ${MAX_MEETINGS:-}
+      ASKS_PER_MINUTE: ${ASKS_PER_MINUTE:-}
+      MAX_MEETING_MS: ${MAX_MEETING_MS:-}
+      NO_STREAM_CLOSE_MS: ${NO_STREAM_CLOSE_MS:-}
+      OUTBOX_MAX: ${OUTBOX_MAX:-}
+      PROBE_INTERVAL_MS: ${PROBE_INTERVAL_MS:-}
+      SHOW_TRACKER: ${SHOW_TRACKER:-}
+      PROMPTS_DIR: ${PROMPTS_DIR:-}
+      QUICK_ACTIONS_FILE: ${QUICK_ACTIONS_FILE:-}
+    networks: [edge, internal]
+    depends_on:
+      core:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  core:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 8090
+      DATABASE_URL: postgres://ia:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/ia
+      NODE_SECRET: ${NODE_SECRET:?NODE_SECRET is required}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required}
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      FILES_DIR: /app/data/files
+      DEV_FIXED_CODE: ${DEV_FIXED_CODE:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - core-files:/app/data/files
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8090/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ia
+      POSTGRES_DB: ia
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U ia -d ia"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+networks:
+  edge:
+  internal: {} # no published ports; core still needs outbound SMTP
+volumes:
+  db-data:
+  core-files:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,9 @@
+defaults: {speech: local-speech, text: codex-text, vision: codex-vision, fast: codex-text}
+models:
+  - {key: local-speech, kind: speech, provider: vosk, model: vosk-model-small-ru-0.22, title: Vosk Small RU}
+  - {key: codex-text, kind: text, provider: codex-local, model: default, title: Codex, reasoning: low, firstTokenDeadlineMs: 26000, fallbacks: [codex-text-medium, codex-text-high]}
+  - {key: codex-text-medium, kind: text, provider: codex-local, model: default, title: Codex Medium, reasoning: medium, firstTokenDeadlineMs: 26000, fallbacks: [codex-text, codex-text-high]}
+  - {key: codex-text-high, kind: text, provider: codex-local, model: default, title: Codex High, reasoning: high, firstTokenDeadlineMs: 26000, fallbacks: [codex-text, codex-text-medium]}
+  - {key: codex-vision, kind: vision, provider: codex-local, model: default, title: Codex (изображения), reasoning: low, firstTokenDeadlineMs: 26000, fallbacks: [codex-vision-medium, codex-vision-high]}
+  - {key: codex-vision-medium, kind: vision, provider: codex-local, model: default, title: Codex Medium (изображения), reasoning: medium, firstTokenDeadlineMs: 26000, fallbacks: [codex-vision, codex-vision-high]}
+  - {key: codex-vision-high, kind: vision, provider: codex-local, model: default, title: Codex High (изображения), reasoning: high, firstTokenDeadlineMs: 26000, fallbacks: [codex-vision, codex-vision-medium]}

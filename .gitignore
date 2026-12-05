@@ -6,3 +6,4 @@ files/
 tools/.cache/
 coverage/
 *.tsbuildinfo
+/data/backups/

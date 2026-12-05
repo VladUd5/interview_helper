@@ -24,6 +24,18 @@ describe('verifier key cache', () => {
     await verifier.verify(token);
     expect(spy).not.toHaveBeenCalled();
   });
+  it('проверяет известный ключ, не ожидая подвисшее обновление JWKS', async () => {
+    const { core, clock, verifier, token } = await setup();
+    clock.t += 11 * 60_000;
+    let resolve!: (value: Awaited<ReturnType<MemoryCore['jwks']>>) => void;
+    const spy = vi.spyOn(core, 'jwks').mockImplementation(() => new Promise((done) => { resolve = done; }));
+
+    await expect(verifier.verify(token)).resolves.toMatchObject({ email: 'user@mail.ru' });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    resolve(await new MemoryCore().jwks());
+    await verifier.stop();
+  });
   it('без загруженных ключей ядро недоступно, ключи подгружаются фоном', async () => {
     const core = new MemoryCore();
     const token = await core.issueToken('user@mail.ru');
@@ -54,6 +66,26 @@ describe('verifier key cache', () => {
 });
 
 describe('verifier key retries', () => {
+  it('остановка во время запроса ключей не запускает повтор', async () => {
+    vi.useFakeTimers();
+    try {
+      const core = new MemoryCore();
+      let reject!: (reason: Error) => void;
+      const spy = vi.spyOn(core, 'jwks').mockImplementation(() => new Promise((_resolve, fail) => { reject = fail; }));
+      const verifier = createVerifier(core);
+      const starting = verifier.start();
+      const stopping = verifier.stop();
+      let stopped = false;
+      void stopping.then(() => { stopped = true; });
+      await Promise.resolve();
+      expect(stopped).toBe(false);
+      reject(new Error('unavailable'));
+      await starting;
+      await stopping;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
   it('ключи запрашиваются с паузами 1, 2, 4… до 30 с; остановка снимает таймер', async () => {
     vi.useFakeTimers();
     try {
@@ -71,7 +103,7 @@ describe('verifier key retries', () => {
         calls += 1;
         expect(spy).toHaveBeenCalledTimes(calls);
       }
-      verifier.stop();
+      await verifier.stop();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(spy).toHaveBeenCalledTimes(calls);
     } finally { vi.useRealTimers(); }

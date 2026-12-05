@@ -1,0 +1,194 @@
+syntax = "proto3";
+
+package assistant.v1;
+
+service MeetingService {
+  rpc RequestLoginCode(RequestLoginCodeRequest) returns (Empty);
+  rpc ConfirmLoginCode(ConfirmLoginCodeRequest) returns (ConfirmLoginCodeResponse);
+  // Safe desktop lifecycle. Never fall back to OpenMeeting when unavailable.
+  rpc GetActiveMeeting(Empty) returns (GetActiveMeetingResponse);
+  rpc StartSession(StartSessionRequest) returns (MeetingRef);
+  rpc ResumeSession(ResumeSessionRequest) returns (MeetingRef);
+  rpc EndSession(EndSessionRequest) returns (MeetingRef);
+  rpc OpenMeeting(OpenMeetingRequest) returns (OpenMeetingResponse);
+  rpc AskLast(AskLastRequest) returns (stream SessionAnswer);
+  rpc AskImage(AskImageRequest) returns (stream SessionAnswer);
+  rpc SetAutoAnswer(SetAutoAnswerRequest) returns (SetAutoAnswerResponse);
+  rpc WatchSession(WatchSessionRequest) returns (stream SessionEvent);
+  rpc AskText(AskTextRequest) returns (stream AskTextResponse);
+  rpc CloseMeeting(CloseMeetingRequest) returns (Empty);
+  rpc SummarizeSession(SummarizeSessionRequest) returns (SessionSummary);
+  rpc StreamAudio(stream StreamAudioRequest) returns (stream StreamAudioResponse);
+}
+
+message Empty {}
+
+message RequestLoginCodeRequest { string email = 1; }
+message ConfirmLoginCodeRequest {
+  string email = 1;
+  string code = 2;
+}
+message ConfirmLoginCodeResponse { string access_token = 1; }
+message OpenMeetingRequest { string title = 1; }
+message OpenMeetingResponse {
+  string meeting_id = 1;
+  int64 started_at_unix_ms = 2;
+}
+message AskTextRequest {
+  string meeting_id = 1;
+  string text = 2;
+  optional int64 expected_epoch = 3;
+  optional string command_lease = 4;
+  optional string op_id = 5;
+}
+message AskTextResponse {
+  string text_delta = 1;
+  string turn_id = 2;
+  string source_question_id = 3;
+  optional string section = 4;
+  optional int64 part_index = 5;
+  optional string section_outcome = 6;
+}
+message SummarizeSessionRequest { string meeting_id = 1; }
+message SessionSummary { string state = 1; string text = 2; }
+message CloseMeetingRequest { string meeting_id = 1; }
+
+// Fixed input format is PCM S16LE, 16 kHz, mono; one stream per track.
+enum AudioTrack {
+  AUDIO_TRACK_UNSPECIFIED = 0;
+  MICROPHONE = 1;
+  SYSTEM = 2;
+}
+message AudioOpen {
+  string meeting_id = 1;
+  AudioTrack track = 2;
+  optional int64 expected_epoch = 3;
+  optional string command_lease = 4;
+}
+message StreamAudioRequest {
+  oneof frame {
+    AudioOpen open = 1;
+    bytes pcm = 2;
+  }
+}
+message StreamAudioResponse {
+  oneof event {
+    Empty ready = 1;
+    AudioUtterance utterance = 2;
+  }
+}
+message AudioUtterance {
+  string id = 1;
+  AudioTrack track = 2;
+  string text = 3;
+  int64 start_ms = 4;
+  int64 end_ms = 5;
+}
+
+// command_lease is opaque and scoped; callers must preserve it on retry.
+message MeetingRef {
+  string meeting_id = 1;
+  string title = 2;
+  int64 started_at_unix_ms = 3;
+  string state = 4;
+  int64 epoch = 5;
+  string context_revision = 6;
+  string command_lease = 7;
+  bool can_continue = 8;
+  bool can_resume = 9;
+}
+message GetActiveMeetingResponse {
+  MeetingRef meeting = 1;
+  string start_command_lease = 2;
+}
+message StartSessionRequest {
+  string command_lease = 1;
+  string op_id = 2;
+  string context_revision = 3;
+  optional string replace_expected_id = 4;
+}
+message EndSessionRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  string op_id = 4;
+}
+
+message AskLastRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  string op_id = 4;
+  string expected_question_id = 5;
+}
+message AskImageRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  string op_id = 4;
+  string mime = 5;
+  bytes image = 6;
+  string text = 7;
+  int64 preview_expires_at_unix_ms = 8;
+}
+message SetAutoAnswerRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  string op_id = 4;
+  bool enabled = 5;
+}
+message SetAutoAnswerResponse { bool enabled = 1; }
+message WatchSessionRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  int64 after_seq = 4;
+}
+// The first frame is acceptance with empty text_delta. RPC OK alone proves completion.
+message SessionAnswer {
+  string turn_id = 1;
+  string source_question_id = 2;
+  string text_delta = 3;
+  optional string section = 4;
+  optional int64 part_index = 5;
+  optional string section_outcome = 6;
+}
+// Replay is bounded. A gap explicitly identifies loss; never reconstruct missing text.
+message SessionEvent {
+  int64 epoch = 1;
+  int64 seq = 2;
+  string kind = 3;
+  string turn_id = 4;
+  string source_question_id = 5;
+  string text_delta = 6;
+  string outcome = 7;
+  string question_id = 8;
+  string question_text = 9;
+  bool enabled = 10;
+  string lane = 11;
+  string verdict = 12;
+  repeated DesktopMaterialRef materials = 13;
+  string materials_status = 14;
+  string request_kind = 15;
+  optional string section = 16;
+  optional int64 part_index = 17;
+}
+
+// Prompt inclusion is not proof that the answer's claims are supported by the material.
+message DesktopMaterialRef {
+  string document_id = 1;
+  string document_name = 2;
+  string document_version = 3;
+  string fragment_id = 4;
+  string label = 5;
+}
+
+// An explicit user action: never automatically repeat AskText or capture sources on resume.
+message ResumeSessionRequest {
+  string meeting_id = 1;
+  int64 expected_epoch = 2;
+  string command_lease = 3;
+  string op_id = 4;
+  string context_revision = 5;
+}

@@ -69,6 +69,17 @@ describe('startProbes', () => {
     const p = probes.runOnce(); await vi.advanceTimersByTimeAsync(2000); await p;
     expect(fake.calls.find((c) => c.model === 'smart-model')!.req.reasoning).toBe('medium');
   });
+  it('не запускает фоновые запросы к codex-local независимо от вида профиля', async () => {
+    const fast = (await core.catalog()).find((model) => model.key === 'fake-fast')!;
+    vi.spyOn(core, 'catalog').mockResolvedValue([
+      fast,
+      { ...fast, provider: 'codex-local', model: 'default', key: 'codex-text' },
+      { ...fast, provider: 'codex-local', model: 'default', key: 'codex-vision', kind: 'vision' },
+    ]);
+    await vi.advanceTimersByTimeAsync(62_000);
+    expect(fake.calls.map((call) => call.model)).toEqual([fast.model]);
+    expect(core.latency.map((sample) => sample.model)).toEqual([fast.key]);
+  });
   it('недоступное ядро не роняет пробы', async () => { core.failing = true; await expect(probes.runOnce()).resolves.toBeUndefined(); });
   it('расписание: через 60 с и далее каждые 30 минут', async () => {
     probes.stop();

@@ -3,11 +3,17 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "main": "src/index.ts",
-  "types": "src/index.ts",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./testkit": "./src/testkit/core-contract.ts"
+    ".": {
+      "development": "./src/index.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./testkit": {
+      "development": "./src/testkit/core-contract.ts",
+      "default": "./dist/src/testkit/core-contract.js"
+    }
   },
   "dependencies": {
     "jose": "^6.2.17",

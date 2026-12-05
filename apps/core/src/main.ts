@@ -26,7 +26,7 @@ const mailer = createMailer({ smtpUrl: config.smtpUrl, from: config.mailFrom, pr
 const app = createCoreApp({ db, signer, mailer, config, log });
 
 await app.listen({ port: config.port, host: '0.0.0.0' });
-const jobs = startJobs({ db, log });
+const jobs = startJobs({ db, log, filesDir: config.filesDir });
 
 let stopping = false;
 async function stop(): Promise<void> {

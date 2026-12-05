@@ -2,7 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
 import pg from 'pg';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { insertContext, insertUser, TEST_URL, testDb } from './helpers/db.js';
+
+const throughK6 = ['001_init.sql', '002_documents.sql', '003_meeting_reviews.sql'];
+const afterK6 = ['004_applications.sql', '005_desktop_sessions.sql', '006_desktop_resume.sql', '007_desktop_history.sql', '008_evidence_reviews.sql'];
 
 describe('migrate', () => {
   let db: Db;
@@ -21,7 +26,7 @@ describe('migrate', () => {
     await admin.query(`create schema ${schema}`);
     const d = createDb(TEST_URL, schema);
     try {
-      expect(await migrate(d)).toEqual(['001_init.sql']);
+      expect(await migrate(d)).toEqual([...throughK6, ...afterK6]);
       expect(await migrate(d)).toEqual([]);
     } finally {
       await d.end();
@@ -30,13 +35,37 @@ describe('migrate', () => {
     }
   });
 
+  it('обновляет БД после К6, сохраняя существующие данные', async () => {
+    const schema = 't_k6_' + randomUUID().replaceAll('-', '');
+    await db.query(`create schema ${schema}`);
+    const previous = createDb(TEST_URL, schema);
+    try {
+      await previous.query('create table schema_migrations (name text primary key, applied_at timestamptz not null default now())');
+      for (const name of throughK6) {
+        await previous.query(readFileSync(new URL('../src/migrations/' + name, import.meta.url), 'utf8'));
+        await previous.query('insert into schema_migrations (name) values ($1)', [name]);
+      }
+      const id = await insertUser(previous, 'existing');
+      const context = await insertContext(previous, 'existing');
+      expect(await migrate(previous)).toEqual(afterK6);
+      expect(await migrate(previous)).toEqual([]);
+      expect((await previous.query('select user_id from contexts where id = $1', [context])).rows).toEqual([{ user_id: id }]);
+    } finally {
+      await previous.end();
+      await db.query(`drop schema ${schema} cascade`);
+    }
+  });
+
   it('созданы все таблицы', async () => {
     const { rows } = await db.query(
       'select table_name from information_schema.tables where table_schema = current_schema()',
     );
     expect(rows.map((r) => r.table_name).sort()).toEqual([
-      'allowed_emails', 'app_defaults', 'catalog_models', 'contexts',
-      'files', 'latency_samples', 'login_codes', 'meeting_events', 'meetings', 'schema_migrations', 'user_settings', 'users',
+      'allowed_emails', 'app_defaults', 'application_accounts', 'application_attempts',
+      'application_confirm_keys', 'application_events', 'application_jobs', 'application_resumes',
+      'application_settings', 'catalog_models', 'contexts', 'desktop_history_file_deletions',
+      'desktop_meeting_summaries', 'desktop_session_operations',
+      'document_fragments', 'documents', 'evidence_review_jobs', 'fake_application_receipts', 'files', 'job_applications', 'latency_samples', 'login_codes', 'meeting_events', 'meeting_reviews', 'meetings', 'schema_migrations', 'user_settings', 'users',
     ]);
   });
 

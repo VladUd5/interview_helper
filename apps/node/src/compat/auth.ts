@@ -7,8 +7,8 @@ export interface Verifier {
   verify(token: string): Promise<AuthUser>;
   /** Loads the keys once; when the core is down, keeps retrying in the background with pauses doubling from 1 s up to 30 s. Resolves after the first attempt. */
   start(firstRetryMs?: number): Promise<void>;
-  /** Stops the background retries. */
-  stop(): void;
+  /** Stops background retries and waits for the current key request to settle. */
+  stop(): Promise<void>;
   /** Drops the cached keys (for tests). */
   reset(): void;
 }
@@ -36,6 +36,7 @@ export function createVerifier(core: CoreApi, now: () => number = Date.now, log:
   let lastAttempt = -Infinity;
   let inflight: Promise<boolean> | null = null;
   let retry: NodeJS.Timeout | null = null;
+  let retryGeneration = 0;
 
   /** One attempt to read the keys; true when they were loaded. Without any keys the error propagates. */
   const load = (): Promise<boolean> => {
@@ -59,11 +60,18 @@ export function createVerifier(core: CoreApi, now: () => number = Date.now, log:
 
   return {
     reset() { keys = null; fetchedAt = 0; lastAttempt = -Infinity; },
-    stop() { if (retry) clearTimeout(retry); retry = null; },
+    async stop() {
+      retryGeneration++;
+      if (retry) clearTimeout(retry);
+      retry = null;
+      await inflight?.catch(() => undefined);
+    },
     async start(firstRetryMs = KEYS_RETRY_FIRST_MS) {
+      const generation = ++retryGeneration;
       let pause = firstRetryMs;
       const attempt = async (): Promise<void> => {
         try { await load(); retry = null; } catch (e) {
+          if (generation !== retryGeneration) return;
           log.warn({ err: (e as Error).message, retryInMs: pause }, 'loading token keys failed, will retry');
           retry = setTimeout(() => void attempt(), pause);
           retry.unref();
@@ -76,9 +84,9 @@ export function createVerifier(core: CoreApi, now: () => number = Date.now, log:
       const kid = kidOf(token);
       if (kid === undefined) throw new Error('malformed token');
       if (!keys) await load();
-      else if (now() - fetchedAt >= REFRESH_MS && gapPassed()) await load();
+      else if (now() - fetchedAt >= REFRESH_MS && gapPassed()) void load();
       const known = () => (keys!.keys as { kid?: string }[]).some((k) => k.kid === kid);
-      if (!known() && gapPassed()) await load();
+      if (!known() && (inflight || gapPassed())) await load();
       if (!known()) throw new Error('unknown key id');
       return verifyToken(keys!, token, Math.floor(now() / 1000));
     },

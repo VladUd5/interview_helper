@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import type { Logger } from 'pino';
 import type { EngineConfig } from '../config.js';
 import type { SpeechOpen, SpeechProvider, SpeechSignal, SpeechStream } from './speech.js';
+import type { SpeechConnectionRecorder, SpeechConnectionsRecorder } from './speech-connections.js';
 
 // recognition is always multilingual; the answer language is not a recognition setting
 const DEFAULT_URL = 'wss://api.deepgram.com/v1/listen';
@@ -21,7 +22,7 @@ interface DeepgramMessage {
 
 /** Streaming speech recognition over the Deepgram live WebSocket. Never logs transcript text or the key. */
 export class DeepgramSpeech implements SpeechProvider {
-  constructor(private readonly a: { apiKey: string; url?: string; config: Pick<EngineConfig, 'pauseMs' | 'utteranceEndMs'>; log: Logger; handshakeTimeoutMs?: number }) {}
+  constructor(private readonly a: { apiKey: string; url?: string; config: Pick<EngineConfig, 'pauseMs' | 'utteranceEndMs'>; log: Logger; handshakeTimeoutMs?: number; connections?: SpeechConnectionsRecorder }) {}
 
   open(o: SpeechOpen): SpeechStream {
     return new DeepgramStream(this.a, o);
@@ -38,8 +39,11 @@ class DeepgramStream implements SpeechStream {
   private lastSent = Date.now();
   private awaitingSince: number | null = null;
   private readonly timer: NodeJS.Timeout;
+  private readonly connection: SpeechConnectionRecorder | undefined;
+  private closeTimer: NodeJS.Timeout | undefined;
 
   constructor(private readonly a: ConstructorParameters<typeof DeepgramSpeech>[0], private readonly o: SpeechOpen) {
+    this.connection = a.connections?.connection();
     const q = new URLSearchParams({
       model: o.model, language: 'multi', encoding: 'linear16', sample_rate: '16000', channels: '1',
       interim_results: 'true', endpointing: String(a.config.pauseMs), utterance_end_ms: String(a.config.utteranceEndMs),
@@ -75,7 +79,9 @@ class DeepgramStream implements SpeechStream {
   close(): void {
     if (this.closing || this.done) return;
     this.closing = true;
+    this.connection?.finish(false);
     this.pending = [];
+    this.pendingBytes = 0;
     clearInterval(this.timer);
     if (this.ws.readyState === WebSocket.OPEN) {
       this.ws.send('{"type":"CloseStream"}');
@@ -83,15 +89,15 @@ class DeepgramStream implements SpeechStream {
     } else if (this.ws.readyState === WebSocket.CONNECTING) {
       this.ws.terminate();
     }
-    const force = setTimeout(() => this.ws.terminate(), CLOSE_GRACE_MS);
-    force.unref();
-    this.ws.once('close', () => clearTimeout(force));
+    this.closeTimer = setTimeout(() => this.ws.terminate(), CLOSE_GRACE_MS);
+    this.closeTimer.unref();
   }
 
   private onOpen(): void {
+    if (this.closing || this.done) return;
     this.opened = true;
+    this.connection?.opened();
     this.lastSent = Date.now();
-    if (this.closing) return;
     const queued = this.pending;
     this.pending = [];
     this.pendingBytes = 0;
@@ -102,7 +108,13 @@ class DeepgramStream implements SpeechStream {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.lastSent = Date.now();
     this.awaitingSince ??= this.lastSent;
-    this.ws.send(pcm);
+    this.ws.send(pcm, (error) => {
+      if (!error) this.connection?.audioSent(pcm.length);
+      else if (!this.closing && !this.done) {
+        this.finish(new Error('Deepgram audio send failed'));
+        this.ws.terminate();
+      }
+    });
   }
 
   private keepAlive(): void {
@@ -143,7 +155,11 @@ class DeepgramStream implements SpeechStream {
   private finish(error?: Error): void {
     if (this.done) return;
     this.done = true;
+    this.connection?.finish(error !== undefined);
+    this.pending = [];
+    this.pendingBytes = 0;
     clearInterval(this.timer);
+    clearTimeout(this.closeTimer);
     if (error) this.a.log.warn({ err: error.message }, 'deepgram connection ended');
     const s: SpeechSignal = error ? { kind: 'closed', error } : { kind: 'closed' };
     this.o.onSignal(s);

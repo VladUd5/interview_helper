@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Реплика — до встречи</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 16px/1.5 system-ui, sans-serif;
+    --text: #f0f4f6; --muted: #b1bec6; --mint: #a2e7ce; --panel: #171d23;
+    --surface: #222a32; --line: #44525c; --warn: #ffd4a0;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { min-height: 100vh; margin: 0; background: radial-gradient(ellipse at 85% 16%, #344b47, transparent 66%), #19232c; color: var(--text); }
+  h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+  h1 { font-size: clamp(1.45rem, 4vw, 1.9rem); line-height: 1.2; }
+  h2 { font-size: 1rem; }
+  label, input, button, select { font: inherit; }
+  input, button, select { color: inherit; }
+  button:not(:disabled) { cursor: pointer; }
+  :is(button, input, select, a):focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+  h1:focus { outline: none; }
+  .demo, .window { width: min(655px, calc(100% - 30px)); margin-inline: auto; }
+  .demo { color: #c8d5db; font-size: .8rem; padding: 22px 0 12px; }
+  .window { border: 1px solid #60707c; border-radius: 13px; background: var(--panel); margin-bottom: 20px; box-shadow: 0 22px 50px #070e1877; }
+  .top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; padding: 10px 17px; background: var(--surface); border-radius: 12px 12px 0 0; border-bottom: 1px solid var(--line); }
+  .top strong { font-size: .94rem; }
+  .top nav { display: flex; gap: 5px; }
+  .top nav a { color: var(--muted); text-decoration: none; padding: 4px 9px; border-radius: 5px; font-size: .82rem; }
+  .top nav [aria-current] { background: #294039; color: var(--mint); }
+  .content { padding: 23px 24px 25px; }
+  .description { margin: 8px 0 17px; color: var(--muted); font-size: .88rem; }
+  form { display: grid; gap: 11px; max-width: 430px; }
+  .field { display: grid; gap: 5px; color: var(--muted); font-size: .84rem; }
+  input:not([type="checkbox"]), select { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: #151b21; }
+  .check { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .83rem; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .button { min-height: 38px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); font-size: .84rem; color: var(--text); text-decoration: none; display: inline-flex; align-items: center; }
+  .button:hover:not(:disabled) { background: #303d47; }
+  .primary { background: var(--mint); color: #122d25; border-color: transparent; font-weight: 660; }
+  .primary:hover:not(:disabled) { background: #bbf0dd; }
+  .quiet { border-color: transparent; background: transparent; color: var(--muted); }
+  .button:disabled { opacity: .55; }
+  .error { color: var(--warn); font-size: .83rem; }
+  .error:empty { display: none; }
+  .sample { color: var(--muted); font-size: .75rem; }
+  .sample b { color: var(--text); }
+  .guide { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 10px; margin-bottom: 17px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: .8rem; }
+  .guide button, .guide a { min-height: 32px; }
+  .context { padding-bottom: 13px; margin-bottom: 13px; border-bottom: 1px solid var(--line); }
+  .context-label { margin-bottom: 4px; color: var(--mint); font-size: .75rem; }
+  .audio-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin: 8px 0; }
+  .audio-card { padding: 8px; border: 1px solid var(--line); border-radius: 7px; }
+  .audio-card label { display: grid; gap: 4px; color: var(--muted); font-size: .79rem; }
+  .audio-card select { font-size: .82rem; }
+  .audio-result { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 8px; color: var(--muted); font-size: .74rem; }
+  .meter { display: flex; align-items: center; height: 16px; gap: 2px; color: var(--mint); }
+  .meter i { width: 2px; height: var(--height); background: currentColor; border-radius: 2px; }
+  .meter[data-quiet="true"] i { height: 2px; color: var(--muted); }
+  .start { padding-top: 13px; margin-top: 11px; border-top: 1px solid var(--line); }
+  .start .sample { min-height: 1.15em; }
+  @media (max-width: 430px) {
+    .content { padding: 16px 13px; }
+    .audio-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+
+<p class="demo">Макет на тестовых данных</p>
+<main class="window">
+  <header class="top">
+    <strong>Реплика</strong>
+    <nav aria-label="Разделы" id="navigation" hidden>
+      <a href="#ready" aria-current="page">Фокус</a>
+      <a href="history-preview.html">История</a>
+    </nav>
+  </header>
+
+  <div class="content">
+    <section id="checking" data-screen>
+      <h1 tabindex="-1">Проверяем сокрытие окна</h1>
+      <p class="description" role="status">Подождите, пока завершится проверка.</p>
+    </section>
+    <section id="blocked" data-screen hidden>
+      <h1 tabindex="-1">Сокрытие не подтверждено</h1>
+      <p class="description">Вход и материалы встречи пока скрыты.</p>
+      <div class="row">
+        <button type="button" class="button primary" id="retry-protection">Проверить снова</button>
+        <button type="button" class="button quiet" id="exit">Выйти</button>
+      </div>
+    </section>
+    <section id="closed" data-screen hidden>
+      <h1 tabindex="-1">Приложение закрыто</h1>
+    </section>
+
+    <section id="email" data-screen hidden>
+      <h1 tabindex="-1">Вход по почте</h1>
+      <p class="description">Введите почту, для которой открыт доступ.</p>
+      <form id="email-form">
+        <label class="field">Электронная почта
+          <input type="email" id="email-input" placeholder="name@example.test" autocomplete="email" required>
+        </label>
+        <p id="email-error" class="error" role="status"></p>
+        <div><button class="button primary" type="submit">Получить код</button></div>
+      </form>
+    </section>
+
+    <section id="code" data-screen hidden>
+      <h1 tabindex="-1">Введите код из письма</h1>
+      <p class="description" id="email-target"></p>
+      <form id="code-form">
+        <label class="field">Шесть цифр
+          <input type="text" id="code-input" pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required>
+        </label>
+        <p class="sample">Тестовый код: <b>246810</b>. Письмо не отправляется.</p>
+        <label class="check"><input type="checkbox" id="remember">Запомнить меня</label>
+        <p id="code-error" class="error" role="status"></p>
+        <div class="row">
+          <button class="button primary" type="submit">Войти</button>
+          <button class="button quiet" type="button" id="resend">Запросить новый код</button>
+          <button class="button quiet" type="button" id="edit-email">Изменить почту</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="ready" data-screen hidden>
+      <div class="guide" id="guide">
+        <span>Короткий гайд по работе с «Фокусом»</span>
+        <div class="row">
+          <a class="button" id="open-guide" href="https://www.figma.com/proto/oz4WhC2Si3KwwMYfZI0qR3?node-id=13-125" target="_blank" rel="noopener">Открыть гайд</a>
+          <button class="button quiet" type="button" id="skip-guide">Пропустить</button>
+        </div>
+      </div>
+      <div class="context">
+        <p class="context-label" id="context-label">Контекст с сайта</p>
+        <h1 tabindex="-1" id="context-title">Backend-разработчик</h1>
+        <button class="button quiet" type="button" id="retry-context" hidden>Повторить загрузку</button>
+      </div>
+      <h2>Звук</h2>
+      <div class="audio-grid">
+        <div class="audio-card">
+          <label>Микрофон
+            <select id="mic"><option>Встроенный микрофон</option><option>Гарнитура USB</option><option value="off">Выключен</option></select>
+          </label>
+          <div class="audio-result" id="mic-check" hidden>
+            <span role="status"></span>
+            <div class="meter" aria-hidden="true"><i style="--height:4px"></i><i style="--height:9px"></i><i style="--height:14px"></i><i style="--height:10px"></i><i style="--height:6px"></i></div>
+          </div>
+        </div>
+        <div class="audio-card">
+          <label>Системный звук
+            <select id="sound"><option>Наушники USB</option><option>Встроенные динамики</option><option value="off">Выключен</option></select>
+          </label>
+          <div class="audio-result" id="sound-check" hidden>
+            <span role="status"></span>
+            <div class="meter" aria-hidden="true"><i style="--height:4px"></i><i style="--height:9px"></i><i style="--height:14px"></i><i style="--height:10px"></i><i style="--height:6px"></i></div>
+          </div>
+        </div>
+      </div>
+      <button class="button quiet" type="button" id="check-audio">Проверить звук</button>
+      <div class="start row">
+        <a class="button primary" href="screenshot-preview.html" id="begin">Начать встречу</a>
+        <p class="sample" id="start-mode" role="status"></p>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+  const get = id => document.getElementById(id);
+  const mode = new URLSearchParams(location.search).get('state');
+  const demoCode = '246810';
+  const sections = [...document.querySelectorAll('[data-screen]')];
+  const audio = ['mic', 'sound'];
+  let protectionAttempts = 0;
+  let mailAttempts = 0;
+  let audioChecked = false;
+  let codeExpired = mode === 'expired';
+  let resendTimer = null;
+
+  function show(name, focusId) {
+    for (const section of sections) section.hidden = section.id !== name;
+    get('navigation').hidden = name !== 'ready';
+    if (name !== 'code') window.clearInterval(resendTimer);
+    const target = focusId ? get(focusId) : get(name).querySelector('h1');
+    target.focus();
+  }
+
+  function checkProtection() {
+    show('checking');
+    window.setTimeout(() => {
+      protectionAttempts += 1;
+      const blocked = mode === 'protection' && protectionAttempts === 1;
+      show(blocked ? 'blocked' : 'email', blocked ? 'retry-protection' : 'email-input');
+    }, 220);
+  }
+
+  function waitToResend() {
+    window.clearInterval(resendTimer);
+    const button = get('resend');
+    const until = performance.now() + 3500;
+    function update() {
+      const seconds = Math.max(0, Math.ceil((until - performance.now()) / 1000));
+      button.disabled = seconds > 0;
+      button.textContent = seconds ? 'Повтор через ' + seconds + ' с' : 'Запросить новый код';
+      if (!seconds) window.clearInterval(resendTimer);
+    }
+    update();
+    resendTimer = window.setInterval(update, 150);
+  }
+
+  get('retry-protection').addEventListener('click', checkProtection);
+  get('exit').addEventListener('click', () => show('closed'));
+
+  get('email-form').addEventListener('submit', event => {
+    event.preventDefault();
+    mailAttempts += 1;
+    if (mode === 'mail' && mailAttempts === 1) {
+      get('email-error').textContent = 'Не удалось запросить код. Попробуйте ещё раз.';
+      return;
+    }
+    get('email-error').textContent = '';
+    get('code-error').textContent = '';
+    get('code-input').value = '';
+    get('email-target').textContent = 'Адрес: ' + get('email-input').value.trim();
+    codeExpired = mode === 'expired' && mailAttempts === 1;
+    show('code', 'code-input');
+    waitToResend();
+  });
+
+  get('edit-email').addEventListener('click', () => {
+    get('code-form').reset();
+    show('email', 'email-input');
+  });
+  get('resend').addEventListener('click', () => {
+    if (get('resend').disabled) return;
+    codeExpired = false;
+    get('code-error').textContent = '';
+    get('code-input').value = '';
+    get('code-input').focus();
+    waitToResend();
+  });
+
+  function showContext(status) {
+    const title = get('context-title');
+    title.textContent = status === 'empty' ? 'Без контекста' : status === 'error' ? 'Не удалось загрузить контекст' : 'Backend-разработчик';
+    get('context-label').hidden = status === 'error';
+    get('retry-context').hidden = status !== 'error';
+    get('begin').hidden = status === 'error';
+  }
+
+  get('code-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const input = get('code-input');
+    const error = get('code-error');
+    if (codeExpired || input.value !== demoCode) {
+      error.textContent = codeExpired ? 'Срок действия кода истёк. Запросите новый.' : 'Код не подошёл. Проверьте цифры.';
+      input.focus();
+      return;
+    }
+    showContext(mode === 'no-context' ? 'empty' : mode === 'context-error' ? 'error' : 'ready');
+    updateAudio();
+    show('ready');
+  });
+  get('retry-context').addEventListener('click', () => {
+    showContext('ready');
+    get('begin').focus();
+  });
+
+  function updateAudio() {
+    const textOnly = audio.every(source => get(source).value === 'off');
+    get('start-mode').textContent = textOnly ? 'Текстовый режим: оба источника выключены.' : '';
+    const sources = new URLSearchParams();
+    for (const source of audio) sources.set(source, get(source).value);
+    get('begin').href = 'screenshot-preview.html?' + sources;
+    for (const source of audio) {
+      const checked = get(source + '-check');
+      const off = get(source).value === 'off';
+      const quiet = off || source === 'sound';
+      checked.hidden = !audioChecked;
+      checked.querySelector('span').textContent = off ? 'Выключен' : quiet ? 'Тишина' : 'Есть сигнал';
+      checked.querySelector('.meter').dataset.quiet = String(quiet);
+    }
+  }
+
+  for (const source of audio) get(source).addEventListener('change', updateAudio);
+  get('check-audio').addEventListener('click', () => { audioChecked = true; updateAudio(); });
+  for (const id of ['skip-guide', 'open-guide']) get(id).addEventListener('click', () => {
+    get('guide').hidden = true;
+    (get('begin').hidden ? get('retry-context') : get('begin')).focus();
+  });
+
+  checkProtection();
+</script>
+</html>

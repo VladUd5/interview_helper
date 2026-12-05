@@ -11,6 +11,12 @@ const open = (s: SpeechProvider, lane: 'me' | 'them', got: SpeechSignal[]) =>
   s.open({ lane, model: 'm', language: 'ru', terms: [], onSignal: (x) => got.push(x) });
 
 describe('FakeSpeech', () => {
+  it('повторяет реплику с заданным интервалом', () => {
+    const got: SpeechSignal[] = [];
+    const s = open(new FakeSpeech([{ lane: 'them', atSec: 1, text: 'раз?', repeatEverySec: 5 }]), 'them', got);
+    s.write(Buffer.alloc(32000 * 12));
+    expect(got.filter((x) => x.kind === 'piece').map((x) => x.kind === 'piece' && x.startSec)).toEqual([1, 6, 11]);
+  });
   it('сценарий речи идёт по записанному звуку', () => {
     const got: SpeechSignal[] = [];
     const s = open(new FakeSpeech([{ lane: 'them', atSec: 1, text: 'как дела?' }]), 'them', got);

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Помощник автооткликов</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Помощник автооткликов</h1>
+    <p>Войдите на hh.ru в этом профиле Chrome. Возьмите подборку по резюме или импортируйте свои фильтры из кабинета.</p>
+    <div class="actions">
+      <button id="read-profile" type="button">Найти мои резюме</button>
+      <label id="resume-chooser" hidden>Резюме <select id="profile-resume"></select></label>
+      <button id="recommendations" type="button" hidden>Подобрать вакансии</button>
+    </div>
+    <label for="campaign-file">Файл hh-campaign.json</label>
+    <input id="campaign-file" type="file" accept=".json,application/json">
+    <label for="cover-letter">Сопроводительное письмо</label>
+    <textarea id="cover-letter" rows="5"></textarea>
+    <p id="summary" hidden></p>
+    <div class="actions">
+      <button id="preview" type="button" disabled>Проверить подборку</button>
+    </div>
+    <fieldset id="vacancies" hidden>
+      <legend>Вакансии</legend>
+      <ul id="results"></ul>
+    </fieldset>
+    <p id="selection" hidden></p>
+    <div class="actions">
+      <button id="start" type="button" disabled>Отправить один отклик</button>
+      <button id="stop" type="button" disabled>Остановить</button>
+    </div>
+    <p id="status" role="status">Отклики не запущены.</p>
+    <a id="history" href="https://hh.ru/applicant/negotiations" target="_blank" rel="noopener noreferrer" hidden>Проверить отклики на HH</a>
+  </main>
+</body>
+</html>

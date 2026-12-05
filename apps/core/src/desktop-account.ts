@@ -1,0 +1,215 @@
+import { createHash } from 'node:crypto';
+import type { FastifyPluginAsync } from 'fastify';
+import { z } from 'zod';
+import { CoreError, verifyToken, type DesktopContext, type DesktopHistoryResponse,
+  type DesktopHistoryDetailResponse, type DesktopMeetingSummary, type MeetingEvent } from '@ia/shared';
+import type { Db } from './db.js';
+import { isUuid } from './ids.js';
+import { readDesktopSummary } from './desktop-summaries.js';
+import { readEvidenceReview, requestEvidenceReview } from './evidence-review-jobs.js';
+import { readDesktopAnswerFragment } from './desktop-documents.js';
+import { listCatalog } from './catalog.js';
+import { getModelChoices, setModel } from './settings.js';
+
+export const DESKTOP_ACCOUNT_PREFIX = '/desktop/v1';
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 100;
+const uuid = z.string().refine(isUuid);
+const pageQuery = z.object({
+  limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().int().min(1).max(MAX_LIMIT)).optional(),
+  cursor: z.string().min(1).max(512).regex(/^[A-Za-z0-9_-]+$/).optional(),
+}).strict();
+const cursorSchema = z.tuple([z.literal(1), z.string(), uuid, z.iso.datetime({ precision: 6 }), uuid]);
+type QueryDb = Pick<Db, 'query'>;
+type MeetingRow = { id: string; title: string; started_at: Date; ended_at: Date | null; state: 'active' | 'closed' };
+
+async function readDesktopModels(db: Db, userId: string) {
+  const catalog = await listCatalog(db, { enabledOnly: true });
+  const choices = await getModelChoices(db, userId);
+  const { rows } = await db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults');
+  const defaults = new Map(rows.map((row) => [row.name, row.model_key]));
+  const models = catalog.flatMap((model) => model.kind === 'speech' ? [] : [{
+    key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
+  }]);
+  const applicable = (kind: 'text' | 'vision', key: string | null | undefined): string | null =>
+    models.find((model) => model.key === key && model.kind === kind)?.key ?? null;
+  return {
+    choices: { text: applicable('text', choices.text), vision: applicable('vision', choices.vision) },
+    defaults: { text: applicable('text', defaults.get('text')), vision: applicable('vision', defaults.get('vision')) },
+    models,
+  };
+}
+
+/** Single SQL snapshot: unrelated owners cannot invalidate this revision. Safe inside a transaction. */
+export async function readDesktopContext(db: QueryDb, userId: string): Promise<DesktopContext> {
+  const { rows: [row] } = await db.query<{ title: string | null; revision_input: string }>(
+    `select case when jsonb_typeof(c.fields->'title') = 'string' and length(trim(c.fields->>'title')) > 0
+                   then left(trim(c.fields->>'title'), 200)
+                 when length(trim(coalesce(c.text, ''))) > 0 or cardinality(c.terms) > 0 then 'Контекст с сайта'
+                 else null end as title,
+       jsonb_build_object('version', 1, 'owner', u.id, 'language', u.language,
+         'settings', (select to_jsonb(s) - 'user_id' from user_settings s where s.user_id = u.id),
+         'context', case when c.id is null then null else to_jsonb(c) - 'user_id' end,
+         'documents', coalesce((select jsonb_agg(jsonb_build_array(d.id, d.name, d.format, d.digest, d.state) order by d.id)
+                                from documents d where d.user_id = u.id), '[]'::jsonb),
+         'defaults', coalesce((select jsonb_agg(to_jsonb(a) order by a.name) from app_defaults a), '[]'::jsonb),
+         'models', coalesce((select jsonb_agg(to_jsonb(m) - 'median_first_token_ms' order by m.key)
+                             from catalog_models m where m.enabled), '[]'::jsonb))::text as revision_input
+     from users u left join contexts c on c.user_id = u.id and c.active where u.id = $1`, [userId]);
+  if (!row) throw new CoreError('not_found');
+  return { title: row.title, revision: createHash('sha256').update(row.revision_input).digest('base64url') };
+}
+
+function summary(row: MeetingRow): DesktopMeetingSummary {
+  return { id: row.id, title: row.title, startedAt: row.started_at.toISOString(),
+    endedAt: row.ended_at?.toISOString() ?? null, state: row.state };
+}
+
+function decodeCursor(cursor: string | undefined, scope: string, ownerId: string): [string | null, string | null] {
+  if (!cursor) return [null, null];
+  try {
+    const [version, cursorScope, owner, at, id] = cursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')));
+    if (version !== 1 || cursorScope !== scope || owner !== ownerId) throw new Error('scope');
+    return [at, id];
+  } catch { throw new CoreError('invalid', 'Неверный курсор'); }
+}
+
+const encodeCursor = (scope: string, owner: string, at: string, id: string): string =>
+  Buffer.from(JSON.stringify([1, scope, owner, at, id])).toString('base64url');
+
+export async function listDesktopHistory(db: QueryDb, ownerId: string, rawQuery: unknown): Promise<DesktopHistoryResponse> {
+  const { limit = DEFAULT_LIMIT, cursor } = pageQuery.parse(rawQuery);
+  const [at, id] = decodeCursor(cursor, 'history', ownerId);
+  const { rows } = await db.query<MeetingRow & { cursor_at: string }>(
+    `select id, title, started_at, ended_at, state,
+       to_char(started_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
+     from meetings where user_id = $1 and ($2::timestamptz is null or (started_at, id) < ($2::timestamptz, $3::uuid))
+     order by started_at desc, id desc limit $4`, [ownerId, at, id, limit + 1]);
+  const last = rows[limit - 1];
+  return { meetings: rows.slice(0, limit).map(summary),
+    nextCursor: rows.length > limit && last ? encodeCursor('history', ownerId, last.cursor_at, last.id) : null };
+}
+
+export async function readDesktopHistory(db: QueryDb, ownerId: string, meetingId: string,
+  rawQuery: unknown): Promise<DesktopHistoryDetailResponse> {
+  const { limit = DEFAULT_LIMIT, cursor } = pageQuery.parse(rawQuery);
+  const scope = `events:${meetingId}`;
+  const [at, id] = decodeCursor(cursor, scope, ownerId);
+  const { rows: [meeting] } = await db.query<MeetingRow>(
+    'select id, title, started_at, ended_at, state from meetings where id = $1 and user_id = $2', [meetingId, ownerId]);
+  if (!meeting) throw new CoreError('not_found');
+  const { rows } = await db.query<{ id: string; at: string; type: MeetingEvent['type']; payload: object; cursor_at: string }>(
+    `select e.id, round(extract(epoch from e.at) * 1000) as at, e.type, e.payload,
+       to_char(e.at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
+     from meeting_events e join meetings m on m.id = e.meeting_id
+     where m.id = $1 and m.user_id = $2 and ($3::timestamptz is null or (e.at, e.id) > ($3::timestamptz, $4::uuid))
+     order by e.at, e.id limit $5`, [meetingId, ownerId, at, id, limit + 1]);
+  const last = rows[limit - 1];
+  return { meeting: summary(meeting),
+    events: rows.slice(0, limit).map((e) => ({ ...e.payload, id: e.id, meetingId, at: Number(e.at), type: e.type }) as MeetingEvent),
+    nextCursor: rows.length > limit && last ? encodeCursor(scope, ownerId, last.cursor_at, last.id) : null };
+}
+
+export async function deleteDesktopHistory(db: Db, ownerId: string, meetingId: string): Promise<{ deleted: true }> {
+  const client = await db.connect();
+  try {
+    await client.query('begin');
+    // Use the same lock order as desktop lifecycle commands before scrubbing their receipts.
+    await client.query('select id from users where id = $1 for update', [ownerId]);
+    const { rows: [meeting] } = await client.query<{ state: string }>(
+      'select state from meetings where id = $1 and user_id = $2 for update', [meetingId, ownerId]);
+    if (!meeting) throw new CoreError('not_found');
+    if (meeting.state !== 'closed') throw new CoreError('not_resumable', 'Сначала завершите встречу.');
+    await client.query(`insert into desktop_history_file_deletions (meeting_id) values ($1) on conflict do nothing`, [meetingId]);
+    // Keep a tombstone to prevent a retry of the original start from creating a replacement meeting.
+    await client.query(`update desktop_session_operations set result = '{"deleted":true}'::jsonb
+      where user_id = $2 and coalesce(result->'meeting'->>'meetingId', result->>'meetingId') = ($1::uuid)::text`,
+    [meetingId, ownerId]);
+    await client.query('delete from files where meeting_id = $1', [meetingId]);
+    await client.query('delete from meeting_events where meeting_id = $1', [meetingId]);
+    await client.query('delete from meetings where id = $1 and user_id = $2', [meetingId, ownerId]);
+    await client.query('commit');
+    return { deleted: true };
+  } catch (error) {
+    await client.query('rollback').catch(() => undefined);
+    throw error;
+  } finally { client.release(); }
+}
+
+async function readDesktopHistoryTurn(db: QueryDb, ownerId: string, meetingId: string, turnId: string): Promise<{ answer: MeetingEvent | null }> {
+  const { rows: [row] } = await db.query<{ answer: MeetingEvent | null }>(
+    `select (select e.payload || jsonb_build_object('id', e.id, 'meetingId', e.meeting_id,
+         'at', round(extract(epoch from e.at) * 1000), 'type', e.type)
+       from meeting_events e where e.meeting_id = m.id and e.type = 'answer' and e.payload->>'turnId' = $3
+       order by e.at desc, e.id desc limit 1) as answer
+     from meetings m where m.id = $1 and m.user_id = $2`, [meetingId, ownerId, turnId]);
+  if (!row) throw new CoreError('not_found');
+  return row;
+}
+
+export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEnabled: boolean; signer: { jwks(): { keys: object[] } } }> =
+  async (app, { db, signer, evidenceReviewEnabled }) => {
+    app.decorateRequest('desktopOwnerId', '');
+    app.addHook('onRequest', async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(req.headers.authorization ?? '');
+      let ownerId: string | undefined;
+      try { if (match) ownerId = (await verifyToken(signer.jwks(), match[1]!)).userId; } catch { /* No token details in logs. */ }
+      if (!ownerId || !isUuid(ownerId)) return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
+      const { rows: [user] } = await db.query<{ allowed: boolean }>(
+        `select a.email is not null as allowed from users u left join allowed_emails a on a.email = u.email where u.id = $1`, [ownerId]);
+      if (!user) return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
+      if (!user.allowed) return reply.code(403).send({ error: 'forbidden', message: 'Нет доступа' });
+      (req as typeof req & { desktopOwnerId: string }).desktopOwnerId = ownerId;
+    });
+    const owner = (req: unknown): string => (req as { desktopOwnerId: string }).desktopOwnerId;
+    app.get('/models', async (req) => readDesktopModels(db, owner(req)));
+    app.put('/models', async (req) => {
+      const { kind, key } = z.object({ kind: z.enum(['text', 'vision']), key: z.string().min(1) }).strict().parse(req.body);
+      await setModel(db, owner(req), kind, key);
+      return readDesktopModels(db, owner(req));
+    });
+    app.get('/context', async (req) => ({ context: await readDesktopContext(db, owner(req)) }));
+    app.get('/history', async (req) => listDesktopHistory(db, owner(req), req.query));
+    app.get('/history/:meetingId', async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      return readDesktopHistory(db, owner(req), meetingId, req.query);
+    });
+    app.get('/history/:meetingId/summary', async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      return readDesktopSummary(db, { userId: owner(req), meetingId });
+    });
+    app.get('/history/:meetingId/review', async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      return readEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled);
+    });
+    app.post('/history/:meetingId/review', { bodyLimit: 1024 }, async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      return requestEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled);
+    });
+    app.get('/history/:meetingId/events/:eventId', async (req) => {
+      const { meetingId, eventId } = z.object({ meetingId: uuid, eventId: uuid }).parse(req.params);
+      const { rows: [event] } = await db.query<{
+        id: string; meeting_id: string; type: MeetingEvent['type']; payload: object; at: string;
+      }>(
+        `select e.id, e.meeting_id, e.type, e.payload, round(extract(epoch from e.at) * 1000) as at
+         from meeting_events e join meetings m on m.id = e.meeting_id
+         where m.user_id = $1 and e.meeting_id = $2 and e.id = $3`, [owner(req), meetingId, eventId]);
+      if (!event) throw new CoreError('not_found');
+      return { event: { ...event.payload, id: event.id, meetingId: event.meeting_id, type: event.type, at: Number(event.at) } as MeetingEvent };
+    });
+    app.get('/history/:meetingId/turns/:turnId', async (req) => {
+      const { meetingId, turnId } = z.object({ meetingId: uuid, turnId: uuid }).parse(req.params);
+      return readDesktopHistoryTurn(db, owner(req), meetingId, turnId);
+    });
+    app.get('/history/:meetingId/turns/:turnId/material', async (req) => {
+      const scope = z.object({ meetingId: uuid, turnId: uuid }).parse(req.params);
+      const ref = z.object({ documentId: uuid, version: z.string().min(1).max(128),
+        fragmentId: z.string().min(1).max(128) }).strict().parse(req.query);
+      return readDesktopAnswerFragment(db, { userId: owner(req), ...scope, ...ref });
+    });
+    app.delete('/history/:meetingId', async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      return deleteDesktopHistory(db, owner(req), meetingId);
+    });
+  };

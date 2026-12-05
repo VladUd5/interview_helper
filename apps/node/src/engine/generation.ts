@@ -1,11 +1,12 @@
 import type { TextChoice, TextModel } from '@ia/shared';
-import type { ChatMessage, TextProviders } from '../providers/text.js';
+import type { ChatMessage, TextProvider, TextProviders } from '../providers/text.js';
 
 export interface GenerationHooks {
   onRequest(model: TextModel, index: number): void;
   /** The model that produced the first fragment (the winner when racing). */
   onFirst(model: TextModel, index: number): void;
-  onDelta(text: string): void;
+  onDelta(text: string, section?: 'short' | 'detail'): void;
+  onSectionEnd?(section: 'short' | 'detail', outcome: 'done' | 'cut'): void;
   /** A model failed or returned nothing before its first fragment (not called on abort). */
   onFailure?(model: TextModel, index: number, err: unknown): void;
 }
@@ -17,16 +18,17 @@ export interface GenerationResult {
 
 interface GenerateArgs {
   choice: TextChoice; body: { system: string; messages: ChatMessage[]; maxTokens?: number };
-  providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean;
+  providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
+  answerSections?: TextProvider['answerSections'];
 }
 
 /**
  * Tries the primary model, then the two fallbacks. Without racing a fallback is used only after a failure before the
  * first fragment; with `raceOnDeadline` the next one also starts, in parallel, when the running one misses its
- * first-token deadline, and the first model to produce a fragment wins.
+ * first-token deadline, and the first model to produce a fragment wins. Structured answers use one call, without fallback.
  */
 export function generate(a: GenerateArgs): Promise<GenerationResult> {
-  return a.raceOnDeadline ? race(a) : sequential(a);
+  return a.raceOnDeadline && !a.answerSections ? race(a) : sequential(a);
 }
 
 /** Key of the final grace timer among the deadline timers (which are keyed by model index). */
@@ -68,6 +70,7 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
     };
     const start = (): void => {
       if (done || next >= models.length) return;
+      if (a.canServe?.() === false) { aborted(); return; }
       const index = next++; const m = at(index);
       const ac = new AbortController(); ctrls.push(ac); running++;
       a.hooks.onRequest(m, index);
@@ -91,7 +94,7 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
                 a.hooks.onFirst(m, index);
                 ctrls.forEach((c, i) => { if (i !== index) c.abort(); });
               }
-              a.hooks.onDelta(ev.text);
+              a.hooks.onDelta(ev.text, 'detail');
             } else usage = { in: ev.in, out: ev.out };
           }
         } catch (err) {
@@ -111,22 +114,33 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
 }
 
 async function sequential(a: GenerateArgs): Promise<GenerationResult> {
-  const models = [a.choice.primary, ...a.choice.fallbacks];
+  const models = a.answerSections ? [a.choice.primary] : [a.choice.primary, ...a.choice.fallbacks];
   for (const [index, m] of models.entries()) {
-    if (a.signal.aborted) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
+    if (a.signal.aborted || a.canServe?.() === false) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
     a.hooks.onRequest(m, index);
     let first = false;
     let usage: { in: number; out: number } | null = null;
     try {
-      const stream = a.providers(m.provider).stream({
+      const request = {
         model: m.model, reasoning: m.reasoning, system: a.body.system, messages: a.body.messages,
         maxTokens: a.body.maxTokens, signal: a.signal,
-      });
-      for await (const ev of stream) {
-        if (ev.type === 'delta') {
-          if (!first) { first = true; a.hooks.onFirst(m, index); }
-          a.hooks.onDelta(ev.text);
-        } else usage = { in: ev.in, out: ev.out };
+      };
+      if (a.answerSections) {
+        const sections = await a.answerSections(request);
+        if (a.signal.aborted || a.canServe?.() === false) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
+        first = true;
+        a.hooks.onFirst(m, index);
+        a.hooks.onDelta(sections.short, 'short');
+        a.hooks.onSectionEnd?.('short', 'done');
+        a.hooks.onDelta(DUAL_SEPARATOR);
+        a.hooks.onDelta(sections.detail, 'detail');
+      } else {
+        for await (const ev of a.providers(m.provider).stream(request)) {
+          if (ev.type === 'delta') {
+            if (!first) { first = true; a.hooks.onFirst(m, index); }
+            a.hooks.onDelta(ev.text, 'detail');
+          } else usage = { in: ev.in, out: ev.out };
+        }
       }
     } catch (err) {
       if (a.signal.aborted) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
@@ -142,11 +156,13 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
 }
 
 export const DUAL_SEPARATOR = '\n\n---\n\n';
+const DESKTOP_HELD_DETAIL_LIMIT = 64 * 1024;
 
 interface DualArgs {
   short: { model: TextModel; body: { system: string; messages: ChatMessage[]; maxTokens: number } };
   main: { choice: TextChoice; body: { system: string; messages: ChatMessage[] } };
-  providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean;
+  providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
+  boundShortWait?: boolean;
 }
 
 export class ShortTimeoutError extends Error {}
@@ -155,8 +171,8 @@ export class ShortTimeoutError extends Error {}
  * A short answer from the fast model and a detailed one (`generate`) start together. The short fragments go out
  * first; the detailed ones wait for the short answer to end, then follow after DUAL_SEPARATOR (none when the short
  * answer produced no text). The short call has its own AbortController and is bounded by the fast model's
- * `firstTokenDeadlineMs`, both for the first fragment and for every gap between fragments; expiry aborts it and
- * counts as a failure. Any short failure is reported as `hooks.onFailure(model, -1, err)`. The result is the
+ * `firstTokenDeadlineMs` (an overall limit for desktop, a per-fragment idle limit for legacy); expiry aborts it and
+ * counts as a failure. Desktop also cuts short when held detail exceeds its buffer budget. The result is the
  * detailed one's, except that a failed detailed answer after a short text is `cut`. Both calls always settle before
  * this returns or rethrows: an error in one aborts the other, and the external signal aborts both (held detailed
  * fragments are then discarded, nothing is delivered after the abort).
@@ -165,13 +181,24 @@ export class ShortTimeoutError extends Error {}
 export async function generateDual(a: DualArgs): Promise<GenerationResult> {
   const { hooks } = a;
   let first = false; let shortText = false; let shortEnded = false; let stopped = false; let held: string[] = [];
+  let heldSize = 0;
   const shortCtrl = new AbortController(); const detailedCtrl = new AbortController();
   const onExternal = (): void => { shortCtrl.abort(); detailedCtrl.abort(); };
   if (a.signal.aborted) onExternal(); else a.signal.addEventListener('abort', onExternal, { once: true });
   const firstFragment = (m: TextModel, index: number): void => { if (!first) { first = true; hooks.onFirst(m, index); } };
+  const releaseDetail = (shortOutcome: 'done' | 'cut'): void => {
+    shortEnded = true;
+    if (shortText) {
+      hooks.onSectionEnd?.('short', shortOutcome);
+      hooks.onDelta(DUAL_SEPARATOR);
+    }
+    const out = held; held = [];
+    for (const text of out) hooks.onDelta(text, 'detail');
+  };
 
   const short = async (): Promise<void> => {
     const m = a.short.model; const sig = shortCtrl.signal;
+    if (sig.aborted || a.canServe?.() === false) return;
     let timedOut = false; let failure: unknown;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = (): void => {
@@ -187,8 +214,9 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
       for await (const ev of stream) {
         if (sig.aborted) break;
         if (ev.type !== 'delta') continue;
-        arm(); firstFragment(m, -1); shortText = true;
-        hooks.onDelta(ev.text);
+        if (!a.boundShortWait) arm();
+        firstFragment(m, -1); shortText = true;
+        hooks.onDelta(ev.text, 'short');
       }
       if (!shortText && !sig.aborted) failure = new EmptyStreamError('empty stream');
     } catch (err) {
@@ -196,13 +224,11 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
     } finally {
       clearTimeout(timer);
     }
+    if (shortEnded) return;
     if (a.signal.aborted || stopped) { held = []; shortEnded = true; return; }
     if (timedOut) failure = new ShortTimeoutError('short answer missed its deadline');
     if (failure !== undefined) hooks.onFailure?.(m, -1, failure);
-    shortEnded = true;
-    if (shortText) hooks.onDelta(DUAL_SEPARATOR);
-    const out = held; held = [];
-    for (const t of out) hooks.onDelta(t);
+    releaseDetail(failure !== undefined ? 'cut' : 'done');
   };
 
   type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -214,12 +240,20 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
   try {
     detailedStarted = generate({
       choice: a.main.choice, body: a.main.body, providers: a.providers, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
+      canServe: a.canServe,
       hooks: {
         ...hooks,
         onFirst: (m, i) => { first = true; hooks.onFirst(m, i); },
         onDelta: (t) => {
           if (a.signal.aborted) return;
-          if (shortEnded) hooks.onDelta(t); else held.push(t);
+          if (!shortEnded && a.boundShortWait) {
+            heldSize += Math.max(t.length, 1);
+            if (heldSize > DESKTOP_HELD_DETAIL_LIMIT) {
+              shortCtrl.abort();
+              releaseDetail('cut');
+            }
+          }
+          if (shortEnded) hooks.onDelta(t, 'detail'); else held.push(t);
         },
       },
     });

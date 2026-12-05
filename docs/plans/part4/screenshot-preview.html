@@ -1,0 +1,714 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Реплика — рабочий «Фокус»</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 16px/1.5 system-ui, sans-serif;
+    --ink: #f0f4f6; --muted: #afbdc5; --accent: #a2e7ce; --rail: #222a32;
+    --line: #45535d; --active: #294039; --warn: #ffd4a0;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { min-height: 100vh; margin: 0; color: var(--ink); background: radial-gradient(ellipse at 85% 16%, #344b47, transparent 65%), #19232c; }
+  h1, h2, h3, p, fieldset { margin: 0; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :is(a, button, input, select, summary, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .demo, main { width: min(875px, calc(100% - 36px)); margin-inline: auto; }
+  .demo { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 22px 0 12px; color: #cadae1; font-size: .79rem; }
+  main { margin-bottom: 20px; border: 1px solid #61717c; border-radius: 13px; background: rgb(23 28 34 / var(--background, .94)); box-shadow: 0 18px 48px #080e1470; }
+  main[data-wide="true"] { width: min(1080px, calc(100% - 36px)); }
+  .topbar { display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; padding: 9px 13px; border-bottom: 1px solid var(--line); border-radius: 12px 12px 0 0; background: rgb(34 42 50 / var(--background, .94)); }
+  .topbar nav, .metrics, .indicators, .window-actions { display: flex; align-items: center; gap: 5px; }
+  .topbar nav a { color: var(--muted); font-size: .8rem; text-decoration: none; padding: 5px 9px; border-radius: 5px; }
+  .topbar nav [aria-current] { background: var(--active); color: var(--accent); }
+  .metrics { margin-inline-start: auto; gap: 7px; flex-wrap: wrap; }
+  .button, summary { min-height: 33px; border: 1px solid var(--line); border-radius: 6px; background: var(--rail); padding: 5px 9px; font-size: .79rem; }
+  .button:hover, summary:hover { background: #303d47; }
+  .button.primary { color: #122e26; background: var(--accent); border-color: transparent; font-weight: 650; }
+  .button.quiet, summary { border-color: transparent; background: transparent; }
+  .button[aria-pressed="true"] { background: var(--active); border-color: #648e7e; color: var(--accent); }
+  .button:disabled { opacity: .58; cursor: default; }
+  .icon-button { min-width: 33px; padding: 4px 6px; font-size: 1rem; }
+  details { position: relative; }
+  summary { list-style: none; display: flex; align-items: center; cursor: pointer; }
+  summary::-webkit-details-marker { display: none; }
+  .glyph { width: 14px; height: 15px; flex: none; display: inline-block; position: relative; }
+  .mic::before { content: ""; position: absolute; width: 5px; height: 9px; inset: 0 auto auto 4px; border: 1px solid currentColor; border-radius: 4px; }
+  .mic::after { content: ""; position: absolute; width: 11px; height: 7px; bottom: 2px; left: 1px; border: solid currentColor; border-width: 0 1px 1px; border-radius: 0 0 7px 7px; }
+  .sound::before { content: ""; position: absolute; inset: 2px 2px 2px 0; background: currentColor; clip-path: polygon(0 35%, 35% 35%, 76% 0, 76% 100%, 35% 65%, 0 65%); }
+  .sound::after { content: ""; position: absolute; inset: 3px 1px 3px auto; width: 5px; border-right: 1px solid currentColor; border-radius: 50%; }
+  .dot { height: 5px; width: 5px; border-radius: 50%; flex: none; display: inline-block; margin-inline-start: 3px; background: var(--accent); }
+  .off .dot, #auto:disabled .dot, #auto[aria-pressed="false"] .dot { background: #8797a1; }
+  .lost .dot { background: var(--warn); }
+  .shield { display: inline-flex; gap: 3px; align-items: center; color: var(--muted); white-space: nowrap; font-size: .74rem; }
+  .shield b { font-size: .86rem; font-weight: 500; }
+  .wave { display: flex; align-items: center; height: 22px; gap: 2px; padding: 0 4px; color: var(--accent); }
+  .wave i { width: 2px; height: var(--h); border-radius: 3px; background: currentColor; transform-origin: center; animation: wave .95s ease-in-out infinite alternate; }
+  .wave i:nth-child(2n) { animation-delay: -.5s; }
+  .wave i:nth-child(3n) { animation-delay: -.85s; }
+  .wave[data-quiet="true"] i { height: 2px; animation: none; color: var(--muted); }
+  @keyframes wave { from { transform: scaleY(.35); } to { transform: scaleY(1); } }
+  @media (prefers-reduced-motion: reduce) { .wave i { animation: none; } }
+  .popover { position: absolute; z-index: 2; min-width: 205px; max-width: min(260px, 80vw); top: calc(100% + 3px); left: 0; padding: 9px; border: 1px solid var(--line); border-radius: 7px; background: #202a33; box-shadow: 0 8px 25px #070c12aa; }
+  .popover label { display: grid; gap: 4px; font-size: .77rem; }
+  .popover select { width: 100%; }
+  .signal-warning { color: var(--warn); }
+  .live { padding: 22px 24px 19px; font-size: var(--answer-font, 15px); opacity: var(--text-visibility, 1); }
+  .layout { display: grid; }
+  main[data-wide="true"] .layout { grid-template-columns: minmax(0, 1fr) minmax(180px, .37fr); gap: 20px; }
+  .transcript { display: none; border-left: 1px solid var(--line); padding-left: 14px; }
+  main[data-wide="true"] .transcript { display: grid; align-content: start; gap: 12px; }
+  .transcript p { font-size: .86em; }
+  .label { color: var(--muted); font-size: .76rem; }
+  .source { color: var(--accent); }
+  .current { margin-bottom: 10px; }
+  h1 { font-size: .92rem; font-weight: 540; overflow-wrap: anywhere; }
+  h2 { font-size: 1.06rem; }
+  .answer { margin-top: 11px; padding-top: 12px; border-top: 1px solid #45535dbb; }
+  .answer h2 { margin-bottom: 3px; font-size: .76rem; color: var(--muted); }
+  .answer .short { font-size: 1.26em; font-weight: 650; line-height: 1.38; }
+  .composer { margin-top: 18px; }
+  .input-row, .actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .input-row input { flex: 1 1 190px; min-width: 0; width: 100%; }
+  input:not([type="checkbox"], [type="range"]), select {
+    padding: 6px 8px; min-height: 33px; background: #151b22; border: 1px solid var(--line); border-radius: 5px; font-size: .83rem;
+  }
+  .actions { margin-top: 6px; }
+  kbd { margin-left: 5px; padding: 1px 4px; border: 1px solid #586874; border-radius: 4px; font: .69rem system-ui, sans-serif; color: var(--muted); white-space: nowrap; }
+  .attachment { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 6px; padding: 4px; border: 1px solid var(--line); background: rgb(34 42 50 / var(--background, .94)); border-radius: 6px; font-size: .77rem; }
+  .thumbnail { flex: none; height: 27px; width: 34px; background: #151e26; padding: 4px; border-radius: 3px; display: flex; align-items: end; gap: 2px; }
+  .thumbnail i { flex: 1; background: #7fcba8; height: var(--h); }
+  .attachment button { min-height: 27px; }
+  .notice { font-size: .77rem; color: var(--muted); }
+  .notice[data-error="true"] { color: var(--warn); }
+  .notice:not(:empty) { margin-top: 6px; }
+  .connection-notice, .model-connection, .end-notice {
+    display: flex; justify-content: space-between; align-items: center; gap: 7px 12px; flex-wrap: wrap;
+    padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; font-size: .78rem;
+  }
+  .connection-notice { margin: 0 0 13px; color: var(--warn); }
+  .connection-notice p + p { color: var(--muted); }
+  .end-notice { margin: 0 0 13px; }
+  .end-notice p + p, .end-dialog p { color: var(--muted); }
+  .end-notice[data-phase="unknown"] #end-title { color: var(--warn); }
+  .end-notice a { display: inline-flex; align-items: center; text-decoration: none; }
+  .end-dialog { width: min(435px, calc(100% - 22px)); }
+  .end-dialog form { padding: 16px; }
+  .end-dialog p { margin: 7px 0 13px; font-size: .86rem; }
+  .answer .partial { color: var(--warn); font-size: .74rem; font-weight: 500; }
+  dialog { width: min(690px, calc(100% - 22px)); max-width: none; max-height: calc(100dvh - 22px); color: var(--ink); padding: 0; overflow: auto; background: #191f26; border: 1px solid #6b7a84; border-radius: 12px; box-shadow: 0 22px 65px #060a10b0; }
+  dialog::backdrop { background: #0c131ac2; }
+  .settings-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 13px 17px; border-bottom: 1px solid var(--line); }
+  .settings-tabs { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 17px; }
+  .settings-pane { padding: 5px 17px 17px; }
+  .settings-pane h3 { font-size: .88rem; margin: 8px 0 5px; }
+  .settings-pane label { font-size: .82rem; }
+  .check { display: flex; align-items: center; gap: 7px; min-height: 34px; }
+  .field-row { display: flex; justify-content: space-between; align-items: center; gap: 6px 12px; flex-wrap: wrap; padding: 5px 0; border-bottom: 1px solid #45535d77; }
+  .field-row :is(select, input[type="range"]) { width: min(185px, 100%); }
+  .model-grid { display: grid; gap: 8px; }
+  fieldset { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); gap: 7px 10px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px 10px; }
+  fieldset label { display: grid; gap: 3px; }
+  fieldset select { width: 100%; min-width: 0; }
+  fieldset legend { padding: 0 4px; font-size: .84rem; font-weight: 600; }
+  .model-connection { margin-bottom: 9px; color: var(--muted); }
+  .model-connection output { margin-inline-start: 5px; color: var(--ink); }
+  .model-connection output.signal-warning { color: var(--warn); }
+  .model-time { grid-column: 1 / -1; color: var(--muted); font-size: .75rem; }
+  .model-time output { margin-left: 5px; color: var(--ink); }
+  .pane-note { margin-top: 8px; color: var(--muted); font-size: .76rem; }
+  .guide-link { display: inline-block; color: var(--accent); text-decoration: none; }
+  #region-note { min-height: 1.2em; }
+  @media (max-width: 620px) {
+    .demo, main, main[data-wide="true"] { width: calc(100% - 22px); }
+    .live { padding: 15px 13px 12px; }
+    .topbar { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 9px; }
+    .window-actions { grid-column: 2; grid-row: 1; }
+    .indicators { grid-column: 1; grid-row: 2; }
+    .metrics { grid-column: 2; grid-row: 2; justify-self: end; }
+    .indicators details { position: static; }
+    .popover { left: 8px; }
+    .metrics { justify-content: flex-start; margin-inline-start: 0; }
+    main[data-wide="true"] .layout { grid-template-columns: minmax(0, 1fr); }
+    main[data-wide="true"] .transcript { border-left: 0; border-top: 1px solid var(--line); padding: 8px 0 0; }
+  }
+  @media (max-width: 365px) {
+    fieldset { grid-template-columns: minmax(0, 1fr); }
+    .topbar { padding-inline: 6px; }
+    .topbar nav a { padding-inline: 6px; }
+  }
+</style>
+
+<div class="demo">
+  <span>Макет на тестовых данных</span>
+  <button class="button" type="button" id="restore" hidden>Вернуть видимость</button>
+</div>
+<main id="app">
+  <header class="topbar">
+    <nav aria-label="Разделы"><a href="#focus" aria-current="page">Фокус</a><a href="history-preview.html">История</a></nav>
+    <div class="indicators" aria-label="Состояние функций">
+      <details name="source" id="mic-status">
+        <summary title="Микрофон · выбрать вход" aria-label="Микрофон: выбрать вход"><span class="glyph mic" aria-hidden="true"></span><span class="dot" aria-hidden="true"></span></summary>
+        <div class="popover"><label for="mic-source">Микрофон
+          <select id="mic-source"><option>Встроенный микрофон</option><option>Гарнитура USB</option><option value="off">Выключен</option></select>
+        </label></div>
+      </details>
+      <details name="source" id="sound-status">
+        <summary title="Системный звук · выбрать источник" aria-label="Системный звук: выбрать источник"><span class="glyph sound" aria-hidden="true"></span><span class="dot" aria-hidden="true"></span></summary>
+        <div class="popover"><label for="sound-source">Системный звук
+          <select id="sound-source"><option>Наушники USB</option><option>Встроенные динамики</option><option value="off">Выключен</option></select>
+        </label></div>
+      </details>
+      <button class="button quiet icon-button" type="button" id="auto" title="Автоответ на распознанные вопросы" aria-label="Автоответ" aria-pressed="true">ϟ<span class="dot" aria-hidden="true"></span></button>
+      <span class="shield" title="Сокрытие окна: демонстрационный статус" tabindex="0"><b aria-hidden="true">◈</b>Сокрытие<span class="dot" aria-hidden="true"></span></span>
+    </div>
+    <div class="metrics">
+      <div class="wave" id="wave" role="img" aria-label="Демонстрация уровня звука" title="Уровень сигнала, не статус распознавания">
+        <i style="--h:5px"></i><i style="--h:9px"></i><i style="--h:14px"></i><i style="--h:8px"></i><i style="--h:17px"></i><i style="--h:21px"></i><i style="--h:12px"></i><i style="--h:17px"></i><i style="--h:8px"></i><i style="--h:5px"></i>
+      </div>
+    </div>
+    <div class="window-actions">
+      <button class="button icon-button" type="button" id="settings-button" aria-label="Настройки" title="Настройки" aria-haspopup="dialog">⚙</button>
+      <button class="button quiet" type="button" id="meeting-toggle">Завершить</button>
+    </div>
+  </header>
+
+  <div class="live" id="focus">
+    <section class="end-notice" id="end-notice" aria-label="Завершение встречи" hidden>
+      <div role="status">
+        <p id="end-title"></p>
+        <p id="end-detail"></p>
+      </div>
+      <button class="button" type="button" id="check-end" hidden>Проверить статус</button>
+      <a class="button primary" id="open-history" href="history-preview.html?meeting=backend" hidden>Открыть в истории</a>
+    </section>
+    <section class="connection-notice" id="connection-notice" aria-label="Связь со встречей" hidden>
+      <div role="status">
+        <p id="connection-title"></p>
+        <p id="connection-detail"></p>
+      </div>
+      <button class="button" type="button" id="reconnect">Восстановить связь</button>
+    </section>
+    <section class="connection-notice" id="audio-notice" aria-label="Звуковая дорожка" hidden>
+      <div role="status">
+        <p id="audio-title"></p>
+        <p id="audio-detail"></p>
+      </div>
+      <button class="button" type="button" id="choose-source">Выбрать источник</button>
+    </section>
+    <div class="layout">
+      <div>
+        <header class="current" id="turn">
+          <p class="label source" id="turn-source">Последние слова рекрутера</p>
+          <h1 id="turn-question">Как вы нашли причину роста p95?</h1>
+        </header>
+        <section class="answer" aria-labelledby="short-heading">
+          <h2 id="short-heading">Короткий ответ</h2>
+          <p class="short" id="short-answer">По трассировкам стало видно: задержка росла не в запросах к базе, а в очереди за соединением.</p>
+        </section>
+        <section class="answer" aria-labelledby="full-heading">
+          <h2 id="full-heading">Полный ответ <span class="partial" id="partial" hidden>· прерван</span></h2>
+          <p id="full-answer">Сравнил запросы по этапам, проверил метрику ожидания соединения и повторил замер на той же нагрузке.</p>
+        </section>
+      </div>
+      <aside class="transcript" aria-label="Последние реплики">
+        <h2>Реплики</h2>
+        <p><span class="label">Рекрутер</span><br>Как вы нашли причину роста p95?</p>
+        <p><span class="label">Вы</span><br>Сначала я посмотрел на трассировки запросов.</p>
+        <p class="notice" id="audio-gap" hidden></p>
+      </aside>
+    </div>
+    <form class="composer" id="composer">
+      <div class="attachment" id="attachment" hidden>
+        <div class="thumbnail" aria-hidden="true"><i style="--h:29%"></i><i style="--h:35%"></i><i style="--h:48%"></i><i style="--h:77%"></i><i style="--h:86%"></i></div>
+        <span>Снимок</span>
+        <button class="button quiet" type="button" id="remove" aria-label="Удалить вложение" title="Удалить вложение">×</button>
+      </div>
+      <div class="input-row">
+        <input id="manual" type="text" maxlength="350" aria-label="Вопрос" placeholder="Задать вопрос вручную">
+        <button class="button primary" type="submit" id="ask">Спросить</button>
+      </div>
+      <div class="actions">
+        <button class="button quiet" type="button" id="last">Ответить на последний вопрос <kbd id="last-key">Ctrl+Shift+1</kbd></button>
+        <button class="button quiet" type="button" id="capture">Снимок <kbd id="capture-key">Ctrl+Shift+2</kbd></button>
+      </div>
+      <p class="notice" id="capture-status" role="status"></p>
+    </form>
+  </div>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-heading">
+  <form method="dialog" class="settings-head">
+    <h2 id="settings-heading">Настройки</h2>
+    <button class="button quiet">Закрыть</button>
+  </form>
+  <nav class="settings-tabs" aria-label="Разделы настроек">
+    <button class="button" type="button" data-pane="controls" aria-pressed="true" aria-controls="pane-controls">Управление</button>
+    <button class="button" type="button" data-pane="models" aria-pressed="false" aria-controls="pane-models">Модели</button>
+    <button class="button" type="button" data-pane="network" aria-pressed="false" aria-controls="pane-network">Связь</button>
+  </nav>
+  <section class="settings-pane" id="pane-controls">
+    <h3>Снимки и клавиши</h3>
+    <label class="check"><input type="checkbox" id="defer"> Не отправлять снимок сразу</label>
+    <label class="field-row">Снимок<select id="shot-binding"><option>Ctrl+Shift+2</option><option>Ctrl+Alt+2</option></select></label>
+    <label class="field-row">Последний вопрос<select id="last-binding"><option>Ctrl+Shift+1</option><option>Ctrl+Alt+1</option></select></label>
+    <h3>Вид окна</h3>
+    <label class="field-row">Режим<select id="layout"><option value="compact">Компактный</option><option value="wide">Развёрнутый</option></select></label>
+    <label class="check"><input type="checkbox" id="recruiter" checked> Показывать слова рекрутера</label>
+    <label class="field-row">Размер шрифта<select id="font-size"><option>13</option><option selected>15</option><option>17</option><option>19</option></select></label>
+    <label class="field-row">Видимость фона <input type="range" min="0" max="100" value="94" id="background"></label>
+    <label class="field-row">Видимость текста <input type="range" min="0" max="100" value="100" id="text-visibility"></label>
+    <a class="button quiet guide-link" href="https://www.figma.com/proto/oz4WhC2Si3KwwMYfZI0qR3?node-id=13-125" target="_blank" rel="noopener">Пройти гайд снова</a>
+  </section>
+  <section class="settings-pane" id="pane-models" hidden>
+    <div class="model-connection">
+      <p><span id="model-host"></span> · пинг <output id="model-ping" title="Время до хоста и обратно"></output></p>
+      <button class="button quiet" type="button" id="choose-region">Сменить регион</button>
+    </div>
+    <div class="model-grid" id="model-grid"></div>
+    <p class="pane-note">Задержки, модели и режимы в макете условные. Рассуждение доступно только у моделей, которые его поддерживают.</p>
+  </section>
+  <section class="settings-pane" id="pane-network" hidden>
+    <h3>Хост встречи</h3>
+    <label class="field-row">Предпочитаемый регион<select id="region">
+      <option value="west">Запад · 146 мс</option><option value="north">Север · 43 мс</option><option value="central">Центр · 89 мс</option>
+    </select></label>
+    <p id="region-note" class="pane-note" role="status"></p>
+    <p class="pane-note">Значения в списке — тестовый пинг до хостов. Оценки времени ответа находятся рядом с моделями.</p>
+  </section>
+</dialog>
+
+<dialog class="end-dialog" id="confirm-end" aria-labelledby="confirm-end-title">
+  <form id="end-form">
+    <h2 id="confirm-end-title">Завершить встречу?</h2>
+    <p id="discard-detail"></p>
+    <div class="actions">
+      <button class="button quiet" id="keep-meeting" type="button" autofocus>Продолжить встречу</button>
+      <button class="button primary" type="submit">Завершить встречу</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+  const get = id => document.getElementById(id);
+  const app = get('app');
+  const settings = get('settings');
+  const composer = get('composer');
+  const manual = get('manual');
+  const panes = [...document.querySelectorAll('[data-pane]')];
+  const parameters = new URLSearchParams(location.search);
+  const mode = parameters.get('state');
+  const audioLabels = {
+    mic: { title: 'Микрофон', action: 'выбрать вход' },
+    sound: { title: 'Системный звук', action: 'выбрать выход' }
+  };
+  const regions = { west: { name: 'Запад', ping: 146 }, north: { name: 'Север', ping: 43 }, central: { name: 'Центр', ping: 89 } };
+  const connectionDemo = mode === 'reconnect' || mode === 'reconnect-error';
+  const state = { meeting: 'active', region: 'west', attachment: false, kind: 'recruiter', connection: connectionDemo ? 'lost' : 'ready' };
+  const isActive = () => state.meeting === 'active';
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  const lastTurn = {
+    question: 'Как вы нашли причину роста p95?',
+    short: 'По трассировкам стало видно: задержка росла не в запросах к базе, а в очереди за соединением.',
+    full: 'Сравнил запросы по этапам, проверил метрику ожидания соединения и повторил замер на той же нагрузке.'
+  };
+
+  function setNotice(message, error = false) {
+    const status = get('capture-status');
+    status.textContent = message;
+    status.dataset.error = String(error);
+  }
+
+  function showTurn(kind, source, turn) {
+    state.kind = kind;
+    get('turn').hidden = kind === 'recruiter' && !get('recruiter').checked;
+    get('turn-source').textContent = source;
+    get('turn-question').textContent = turn.question;
+    get('short-answer').textContent = turn.short;
+    get('full-answer').textContent = turn.full;
+    get('partial').hidden = true;
+  }
+
+  function showLast() {
+    if (!isActive() || state.connection !== 'ready') return;
+    showTurn('recruiter', 'Последние слова рекрутера', lastTurn);
+    setNotice('');
+  }
+
+  function setAttachment(attached) {
+    state.attachment = attached;
+    get('attachment').hidden = !attached;
+  }
+
+  function sendShot(question) {
+    if (mode === 'send-error') {
+      setNotice('Не удалось отправить снимок.', true);
+      return false;
+    }
+    showTurn('shot', 'Вопрос по снимку', {
+      question: question || 'Что видно на снимке?',
+      short: 'На графике p95 вырос после 14:40. По одному снимку причину не определить.',
+      full: 'Сопоставьте этот интервал со временем ожидания соединения и выполнения запросов. Если выросло только ожидание, проверьте нагрузку на пул и подтвердите гипотезу трассировками.'
+    });
+    setNotice('');
+    return true;
+  }
+
+  function captureShot() {
+    if (!isActive()) return;
+    if (state.connection !== 'ready' && !get('defer').checked) {
+      setNotice('Для прямой отправки сначала восстановите связь.', true);
+      return;
+    }
+    if (mode === 'denied') {
+      setNotice('Не удалось получить снимок. Ничего не отправлено.', true);
+      return;
+    }
+    if (get('defer').checked) {
+      setAttachment(true);
+      setNotice('');
+      manual.focus();
+    } else {
+      sendShot('');
+    }
+  }
+
+  composer.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!isActive() || state.connection !== 'ready') return;
+    const question = manual.value.trim();
+    if (state.attachment) {
+      if (!sendShot(question)) return;
+      setAttachment(false);
+    } else {
+      if (!question) return;
+      showTurn('manual', 'Ручной вопрос', {
+        question, short: 'Сначала уточните, где появилась задержка.',
+        full: 'Сравните исходные метрики, выделите изменившийся этап и проверьте гипотезу на той же нагрузке.'
+      });
+      setNotice('');
+    }
+    manual.value = '';
+  });
+  get('remove').addEventListener('click', () => { setAttachment(false); manual.focus(); });
+  get('capture').addEventListener('click', captureShot);
+  get('last').addEventListener('click', showLast);
+
+  function updateKeys() {
+    for (const [button, input, label] of [['capture', 'shot-binding', 'capture-key'], ['last', 'last-binding', 'last-key']]) {
+      const value = get(input).value;
+      get(label).textContent = value;
+      get(button).setAttribute('aria-keyshortcuts', value.replace('Ctrl', 'Control'));
+    }
+  }
+
+  function matches(event, value, digit) {
+    return event.code === 'Digit' + digit && event.ctrlKey && !event.metaKey
+      && event.shiftKey === value.includes('Shift') && event.altKey === value.includes('Alt');
+  }
+
+  for (const binding of ['shot-binding', 'last-binding']) get(binding).addEventListener('change', updateKeys);
+  document.addEventListener('keydown', event => {
+    if (!isActive() || settings.open || get('confirm-end').open || event.repeat) return;
+    if (matches(event, get('shot-binding').value, 2)) {
+      event.preventDefault();
+      captureShot();
+    } else if (matches(event, get('last-binding').value, 1)) {
+      event.preventDefault();
+      showLast();
+    }
+  });
+
+  function choosePane(name) {
+    for (const button of panes) {
+      const chosen = button.dataset.pane === name;
+      button.setAttribute('aria-pressed', String(chosen));
+      get(button.getAttribute('aria-controls')).hidden = !chosen;
+    }
+  }
+
+  function openSettings(name) {
+    choosePane(name);
+    if (!settings.open) settings.showModal();
+  }
+
+  for (const button of panes) button.addEventListener('click', () => choosePane(button.dataset.pane));
+  get('settings-button').addEventListener('click', () => openSettings('controls'));
+  get('choose-region').addEventListener('click', () => {
+    choosePane('network');
+    get('region').focus();
+  });
+
+  function modelSelect(id, label, choices) {
+    const field = document.createElement('label');
+    field.textContent = label;
+    const select = document.createElement('select');
+    select.id = id;
+    for (const choice of choices) select.add(new Option(choice));
+    field.append(select);
+    return field;
+  }
+
+  for (const config of [
+    { id: 'stt', title: 'Распознавание звука', choices: ['Речь · Быстрая', 'Речь · Точная'] },
+    { id: 'vision', title: 'Ответ по снимку', timeLabel: 'До первого текста', choices: ['Зрение · Быстрая', 'Зрение · Подробная'] },
+    { id: 'short', title: 'Короткий ответ', timeLabel: 'До первого текста', choices: ['Текст · Быстрая', 'Текст · Рассуждение'] },
+    { id: 'full', title: 'Подробный ответ', timeLabel: 'До полного ответа', choices: ['Текст · Рассуждение', 'Текст · Быстрая'] }
+  ]) {
+    const group = document.createElement('fieldset');
+    const title = document.createElement('legend');
+    title.textContent = config.title;
+    group.append(title, modelSelect(config.id + '-model', 'Модель', config.choices));
+    if (config.timeLabel) {
+      group.append(modelSelect(config.id + '-reasoning', 'Рассуждение', ['По модели', 'Без рассуждения', 'Низкое', 'Среднее', 'Высокое']));
+      const timing = document.createElement('p');
+      timing.className = 'model-time';
+      timing.textContent = config.timeLabel;
+      const output = document.createElement('output');
+      output.id = config.id + '-time';
+      timing.append(output);
+      group.append(timing);
+    }
+    get('model-grid').append(group);
+  }
+
+  function updateNetwork() {
+    const host = regions[state.region];
+    const connected = state.connection === 'ready';
+    get('model-host').textContent = host.name;
+    get('model-ping').textContent = connected ? host.ping + ' мс' : 'недоступен';
+    get('model-ping').classList.toggle('signal-warning', connected && host.ping >= 120);
+    for (const [role, base] of [['short', 1.25], ['vision', 1.65], ['full', 3.2]]) {
+      const effort = get(role + '-reasoning').value;
+      const extra = { 'Без рассуждения': -.25, 'Среднее': .5, 'Высокое': 1 }[effort] ?? 0;
+      const model = get(role + '-model').value;
+      const modelExtra = model.endsWith('Быстрая') ? 0 : .25;
+      const time = (base + extra + modelExtra + host.ping / 1000).toFixed(1).replace('.', ',');
+      get(role + '-time').textContent = connected ? '≈ ' + time + ' с' : 'нет оценки';
+    }
+    const preferred = get('region').value;
+    get('region-note').textContent = preferred === state.region
+      ? 'Текущий хост: ' + host.name + '.'
+      : 'Текущий хост: ' + host.name + '. Следующая встреча: ' + regions[preferred].name + '.';
+  }
+
+  get('region').addEventListener('change', () => {
+    if (state.meeting === 'done') state.region = get('region').value;
+    updateNetwork();
+  });
+  get('model-grid').addEventListener('change', updateNetwork);
+
+  function updateAvailability() {
+    const online = state.connection === 'ready';
+    get('connection-notice').hidden = !isActive() || online;
+    get('capture').disabled = !isActive() || (!online && !get('defer').checked);
+    for (const id of ['ask', 'last']) get(id).disabled = !isActive() || !online;
+    const autoPaused = isActive() && audioStatus('sound') !== 'available';
+    get('auto').disabled = !isActive() || !online || autoPaused;
+    get('auto').title = autoPaused ? 'Автоответ на паузе: нет системного звука' : 'Автоответ на распознанные вопросы';
+    manual.disabled = !isActive();
+
+    const waiting = state.connection === 'reconnecting';
+    const failed = state.connection === 'failed';
+    get('connection-title').textContent = waiting ? 'Восстанавливаем ту же встречу…'
+      : failed ? 'Не удалось восстановить связь.' : 'Связь прервана.';
+    get('connection-detail').textContent = 'Ответ и черновик остались. Запрос не отправлен повторно.';
+    get('reconnect').textContent = failed ? 'Повторить' : 'Восстановить связь';
+    get('reconnect').disabled = waiting;
+    updateNetwork();
+  }
+
+  function reconnect() {
+    if (!isActive() || state.connection === 'ready' || reconnectTimer !== null) return;
+    state.connection = 'reconnecting';
+    updateAvailability();
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      reconnectAttempts += 1;
+      state.connection = mode === 'reconnect-error' && reconnectAttempts === 1 ? 'failed' : 'ready';
+      updateAvailability();
+      if (state.connection === 'ready') {
+        setNotice('Связь восстановлена. Черновик не отправлен.');
+        manual.focus();
+      } else {
+        get('reconnect').focus();
+      }
+    }, 550);
+  }
+
+  get('defer').addEventListener('change', updateAvailability);
+  get('reconnect').addEventListener('click', reconnect);
+
+  function audioStatus(kind) {
+    const source = get(kind + '-source');
+    if (!isActive() || source.value === 'off') return 'off';
+    return source.selectedOptions[0].disabled ? 'lost' : 'available';
+  }
+
+  function updateAudio() {
+    const summaryLabels = { off: 'выключен', lost: 'источник недоступен', available: 'подключён' };
+    const statuses = {};
+    for (const [kind, label] of Object.entries(audioLabels)) {
+      const status = audioStatus(kind);
+      statuses[kind] = status;
+      const control = get(kind + '-status');
+      control.classList.toggle('off', status === 'off');
+      control.classList.toggle('lost', status === 'lost');
+      const text = label.title + ': ' + summaryLabels[status] + ' · ' + label.action;
+      const trigger = control.querySelector('summary');
+      trigger.title = text;
+      trigger.setAttribute('aria-label', text);
+    }
+    const quiet = mode === 'audio-silence' || Object.values(statuses).every(status => status !== 'available');
+    get('wave').dataset.quiet = String(quiet);
+    get('wave').setAttribute('aria-label', quiet ? 'Демонстрация: тишина' : 'Демонстрация уровня звука');
+
+    const lost = Object.keys(statuses).find(kind => statuses[kind] === 'lost');
+    const notice = get('audio-notice');
+    notice.hidden = !lost;
+    if (!lost) return;
+    get('choose-source').dataset.kind = lost;
+    const title = audioLabels[lost].title;
+    get('audio-title').textContent = title + ': устройство недоступно (' + get(lost + '-source').value + ').';
+    const other = lost === 'sound' ? 'mic' : 'sound';
+    get('audio-detail').textContent = statuses[other] === 'available'
+      ? audioLabels[other].title + ' работает. Ручной ввод и снимок доступны.'
+      : 'Ручной ввод и снимок доступны.';
+    get('audio-gap').textContent = title + ': есть пропуск. Звук за этот интервал не восстановится.';
+    get('audio-gap').hidden = false;
+  }
+
+  for (const kind of Object.keys(audioLabels)) get(kind + '-source').addEventListener('change', () => {
+    updateAudio();
+    updateAvailability();
+  });
+  get('choose-source').addEventListener('click', event => {
+    const kind = event.currentTarget.dataset.kind;
+    get(kind + '-status').open = true;
+    get(kind + '-source').focus();
+  });
+  get('auto').addEventListener('click', () => {
+    const button = get('auto');
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+  });
+  function updateMeeting() {
+    const phase = state.meeting;
+    const done = phase === 'done';
+    const saving = mode === 'close-saving';
+    get('meeting-toggle').disabled = !isActive() && !done;
+    get('meeting-toggle').textContent = done ? 'Начать встречу' : 'Завершить';
+    const panel = get('end-notice');
+    panel.dataset.phase = phase;
+    panel.hidden = isActive();
+    get('check-end').hidden = phase !== 'unknown';
+    const history = get('open-history');
+    history.hidden = !done;
+    history.href = 'history-preview.html?meeting=backend' + (saving ? '&state=updating' : '');
+    get('end-title').textContent = done ? 'Встреча завершена.'
+      : phase === 'unknown' ? 'Завершение не подтверждено.' : 'Завершаем встречу…';
+    get('end-detail').textContent = done ? (saving ? 'История ещё обновляется.' : 'Вопросы и ответы можно открыть в истории.')
+      : phase === 'unknown' ? 'Захват остановлен. Проверьте статус перед новой встречей.' : 'Захват остановлен.';
+    updateAudio();
+    updateAvailability();
+  }
+
+  function confirmClosed(result) {
+    state.meeting = result;
+    updateMeeting();
+    if (!settings.open && document.activeElement === document.body) {
+      get(result === 'done' ? 'open-history' : 'check-end').focus();
+    }
+  }
+
+  function endMeeting() {
+    if (!isActive()) return;
+    state.meeting = 'closing';
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    setAttachment(false);
+    manual.value = '';
+    setNotice('');
+    updateMeeting();
+    window.setTimeout(() => confirmClosed(mode === 'close-error' ? 'unknown' : 'done'), 500);
+  }
+
+  get('check-end').addEventListener('click', () => {
+    if (state.meeting !== 'unknown') return;
+    state.meeting = 'closing';
+    updateMeeting();
+    window.setTimeout(() => confirmClosed('done'), 500);
+  });
+
+  get('meeting-toggle').addEventListener('click', () => {
+    if (state.meeting === 'done') {
+      state.meeting = 'active';
+      state.region = get('region').value;
+      state.connection = 'ready';
+      get('audio-gap').hidden = true;
+      showLast();
+      updateMeeting();
+    } else if (isActive()) {
+      const text = Boolean(manual.value.trim());
+      if (!text && !state.attachment) {
+        endMeeting();
+        return;
+      }
+      get('discard-detail').textContent = text && state.attachment ? 'Черновик и снимок будут удалены без отправки.'
+        : text ? 'Черновик будет удалён без отправки.' : 'Снимок будет удалён без отправки.';
+      get('confirm-end').showModal();
+    }
+  });
+
+  get('keep-meeting').addEventListener('click', () => get('confirm-end').close());
+  get('end-form').addEventListener('submit', event => {
+    event.preventDefault();
+    get('confirm-end').close();
+    endMeeting();
+  });
+
+  function updateView() {
+    app.dataset.wide = String(get('layout').value === 'wide');
+    app.style.setProperty('--answer-font', get('font-size').value + 'px');
+    app.style.setProperty('--background', Number(get('background').value) / 100);
+    app.style.setProperty('--text-visibility', Number(get('text-visibility').value) / 100);
+    get('turn').hidden = state.kind === 'recruiter' && !get('recruiter').checked;
+    const hidden = get('background').value === '0' && get('text-visibility').value === '0';
+    app.hidden = hidden;
+    get('restore').hidden = !hidden;
+  }
+
+  for (const id of ['layout', 'font-size', 'recruiter', 'background', 'text-visibility']) get(id).addEventListener('input', updateView);
+  get('restore').addEventListener('click', () => {
+    get('background').value = '94';
+    get('text-visibility').value = '100';
+    updateView();
+    get('settings-button').focus();
+  });
+
+  updateKeys();
+  updateView();
+  for (const kind of Object.keys(audioLabels)) {
+    const source = get(kind + '-source');
+    const selected = parameters.get(kind);
+    if ([...source.options].some(option => option.value === selected)) source.value = selected;
+  }
+  const unavailable = { 'audio-loss': 'sound', 'mic-loss': 'mic' }[mode];
+  if (unavailable) {
+    const selected = get(unavailable + '-source').selectedOptions[0];
+    if (selected.value !== 'off') selected.disabled = true;
+  }
+  if (connectionDemo) {
+    get('full-answer').textContent = 'Сначала нужно сопоставить медленные и обычные запросы. Затем проверить…';
+    get('partial').hidden = false;
+    manual.value = 'Какая метрика подтверждает причину?';
+    get('defer').checked = true;
+    setAttachment(true);
+  }
+  updateMeeting();
+</script>
+</html>

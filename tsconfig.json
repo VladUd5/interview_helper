@@ -4,7 +4,9 @@
     { "path": "packages/shared" },
     { "path": "tools/bundle" },
     { "path": "tools/testclient" },
+    { "path": "tools/load" },
     { "path": "apps/node" },
-    { "path": "apps/core" }
+    { "path": "apps/core" },
+    { "path": "apps/review-worker" }
   ]
 }

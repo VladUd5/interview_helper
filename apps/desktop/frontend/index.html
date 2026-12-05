@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Реплика</title>
+<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./guide.css">
+<div class="shell">
+  <header class="topbar" data-tauri-drag-region="deep">
+    <strong>Реплика</strong>
+    <nav id="navigation" aria-label="Разделы" hidden>
+      <button id="focus-tab" type="button" aria-current="page">Фокус</button>
+      <button id="history-tab" type="button">История</button>
+    </nav>
+    <div id="focus-topbar"></div>
+    <details id="window-actions" class="window-actions">
+      <summary aria-label="Действия с окном" title="Действия с окном">⋯</summary>
+      <div class="window-menu">
+      <button id="size" type="button">Развернуть</button>
+      <button id="click-through" type="button" aria-pressed="false" disabled>Сквозные клики</button>
+      <button id="quit" type="button" aria-label="Закрыть приложение">Закрыть</button>
+      </div>
+    </details>
+    <p id="input-status" class="muted" role="status" hidden></p>
+  </header>
+  <main id="surface">
+    <section class="page">
+      <h1>Проверяем защиту окна</h1>
+      <p class="muted">Личные данные не загружаются до проверки.</p>
+    </section>
+  </main>
+</div>
+
+<template id="login-template">
+  <section class="page login-page">
+    <h1 id="login-title" tabindex="-1">Вход по почте</h1>
+    <p id="login-description" class="muted">Введите почту, для которой открыт доступ.</p>
+    <form id="email-form">
+      <label for="email">Электронная почта</label>
+      <input id="email" type="email" autocomplete="email" placeholder="name@example.test" maxlength="320" required>
+      <div><button class="primary" type="submit">Получить код</button></div>
+    </form>
+    <form id="code-form" hidden>
+      <label for="code">Код</label>
+      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+      <div class="row">
+        <button class="primary" type="submit">Войти</button>
+        <button id="resend-code" class="quiet" type="button">Запросить новый код</button>
+        <button id="edit-email" class="quiet" type="button">Изменить почту</button>
+      </div>
+    </form>
+    <p class="muted">Вход сохраняется до закрытия приложения.</p>
+    <p id="feedback" role="status"></p>
+  </section>
+</template>
+
+<template id="focus-template">
+  <section class="focus" aria-label="Фокус">
+    <header class="focus-header">
+      <div class="focus-heading">
+        <div>
+          <h1 id="meeting-title">Фокус</h1>
+          <p id="meeting-state" class="muted" role="status"></p>
+          <p id="focus-context" class="muted"><span>Контекст · </span><strong id="context-title"></strong></p>
+        </div>
+        <div class="row focus-meeting-actions">
+          <button id="start-meeting" class="primary" type="button" hidden>Начать встречу</button>
+          <button id="resume-meeting" class="primary" type="button" hidden>Продолжить встречу</button>
+          <button id="replace-meeting" type="button" hidden>Начать новую встречу</button>
+        </div>
+      </div>
+      <div class="focus-toolbar">
+        <div id="audio-controls" class="row" hidden>
+          <button id="mic-controls" class="quiet signal-control" type="button" aria-label="Микрофон" aria-controls="mic-panel" aria-expanded="false" aria-describedby="mic-tooltip"><span class="audio-glyph mic-glyph" aria-hidden="true"></span></button>
+          <button id="system-controls" class="quiet signal-control" type="button" aria-label="Системный звук" aria-controls="system-panel" aria-expanded="false" aria-describedby="system-tooltip"><span class="audio-glyph sound-glyph" aria-hidden="true"></span></button>
+        </div>
+        <button id="auto" class="quiet signal-control" type="button" aria-label="Автоответ" aria-pressed="false" aria-describedby="auto-tooltip" disabled hidden><span aria-hidden="true">ϟ</span></button>
+        <span class="protection-indicator" title="Сокрытие изображения этого окна проверено">Сокрытие</span>
+        <button id="open-settings" class="quiet" type="button" aria-label="Настройки" title="Настройки" aria-haspopup="dialog"><span aria-hidden="true">⚙</span></button>
+        <button id="end-meeting" class="quiet" type="button" hidden>Завершить</button>
+        <div id="mic-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать вход микрофона и проверить уровень.</div>
+        <div id="system-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать выход системного звука и проверить уровень.</div>
+        <div id="auto-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Автоматически отвечать на распознанные вопросы.</div>
+      </div>
+    </header>
+
+    <div class="focus-scroll" role="region" aria-label="Текущий ответ и реплики" tabindex="0">
+      <div class="focus-scroll-content">
+        <div id="focus-guide-slot" hidden><div id="focus-guide-offer"></div></div>
+        <div id="replace-confirm" class="row focus-notice" hidden>
+          <p>Завершить текущую встречу и начать новую?</p>
+          <button id="confirm-replace" type="button">Заменить встречу</button>
+          <button id="cancel-replace" class="quiet" type="button">Отмена</button>
+        </div>
+        <div id="end-confirm" class="row focus-notice" hidden>
+          <p>Завершить и удалить неотправленный черновик?</p>
+          <button id="confirm-end" type="button">Удалить черновик и завершить</button>
+          <button id="cancel-end" class="quiet" type="button">Отмена</button>
+        </div>
+        <section id="audio" class="audio-panel" aria-label="Источник звука" tabindex="-1" hidden>
+          <div id="mic-panel" hidden>
+            <label for="mic-source">Микрофон</label>
+            <div class="source-row">
+              <select id="mic-source" disabled></select>
+              <button id="mic-toggle" type="button" disabled>Включить</button>
+            </div>
+            <div class="row audio-level-row">
+              <button id="mic-check" class="quiet" type="button" disabled aria-label="Проверить уровень микрофона">Проверить уровень</button>
+              <meter id="mic-level" aria-label="Уровень микрофона" min="0" max="1" hidden></meter>
+              <span id="mic-status" class="muted" role="status"></span>
+            </div>
+          </div>
+          <div id="system-panel" hidden>
+            <label for="system-source">Системный звук</label>
+            <div class="source-row">
+              <select id="system-source" disabled></select>
+              <button id="system-toggle" type="button" disabled>Включить</button>
+            </div>
+            <div class="row audio-level-row">
+              <button id="system-check" class="quiet" type="button" disabled aria-label="Проверить уровень системного звука">Проверить уровень</button>
+              <meter id="system-level" aria-label="Уровень системного звука" min="0" max="1" hidden></meter>
+              <span id="system-status" class="muted" role="status"></span>
+            </div>
+          </div>
+          <button id="load-sources" class="quiet" type="button">Обновить источники</button>
+          <p id="audio-sources-status" class="muted" role="status"></p>
+        </section>
+        <div class="focus-layout">
+          <div class="focus-content">
+            <section id="recent-utterance" class="recent-utterance" aria-label="Последняя реплика" hidden>
+              <strong id="recent-track"></strong><p id="recent-text"></p>
+            </section>
+            <button id="previous-turns" class="quiet" type="button" aria-haspopup="dialog" aria-controls="previous-turns-dialog" hidden>Предыдущие ответы</button>
+            <article id="turn" aria-label="Текущий ответ" hidden>
+              <h2 id="last-question" class="question"></h2>
+              <div id="answer" class="answer"></div>
+              <section id="short-answer" class="answer-section" hidden>
+                <h3>Короткий ответ</h3><p class="answer"></p><p class="muted" hidden></p>
+              </section>
+              <section id="detail-answer" class="answer-section" hidden>
+                <h3>Полный ответ</h3><p class="answer"></p><p class="muted" hidden></p>
+              </section>
+              <div id="answer-materials" hidden></div>
+            </article>
+            <p id="focus-empty" class="focus-empty muted" hidden>Задайте вопрос или приложите снимок.</p>
+            <p id="stream-status" class="muted" role="status"></p>
+            <div id="answer-status" role="status"></div>
+          </div>
+          <aside id="transcript-panel" class="transcript-panel" aria-label="Последние реплики" hidden>
+            <h2>Реплики</h2>
+            <p id="transcript-empty" class="muted">Реплик пока нет</p>
+            <ol id="live-transcript"></ol>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <footer class="focus-footer">
+      <section id="snapshot-preview" hidden>
+        <img id="preview-image" alt="Предпросмотр выбранной области">
+        <div class="row">
+          <button id="snapshot-send" type="button">Отправить снимок</button>
+          <button id="snapshot-cancel" class="quiet" type="button">Убрать снимок</button>
+        </div>
+      </section>
+      <form id="ask-form" class="composer" hidden>
+        <textarea id="question" rows="2" maxlength="4000" aria-label="Вопрос" placeholder="Задать вопрос вручную" required></textarea>
+        <button class="primary" type="submit" title="Ctrl+Enter">Спросить</button>
+      </form>
+      <div class="row composer-actions" id="live-actions" hidden>
+        <button id="ask-last" class="quiet" type="button" disabled>Ответить на последний вопрос <kbd id="last-key" aria-hidden="true"></kbd></button>
+        <button id="snapshot" class="quiet" type="button">Снимок <kbd id="capture-key" aria-hidden="true"></kbd></button>
+      </div>
+      <p id="feedback" role="status"></p>
+    </footer>
+
+    <dialog id="previous-turns-dialog" aria-labelledby="previous-turns-heading">
+      <form method="dialog" class="settings-heading">
+        <h2 id="previous-turns-heading">Предыдущие ответы</h2>
+        <button id="close-previous-turns" class="quiet" type="submit" autofocus>Закрыть</button>
+      </form>
+      <ol id="previous-turns-list" aria-label="Предыдущие вопросы"></ol>
+      <article id="previous-turn-detail" aria-label="Выбранный ответ"></article>
+    </dialog>
+
+    <dialog id="focus-settings" aria-labelledby="focus-settings-heading">
+      <form method="dialog" class="settings-heading">
+        <h2 id="focus-settings-heading">Настройки</h2>
+        <button class="quiet" type="submit">Закрыть</button>
+      </form>
+      <div class="settings-fields">
+        <label>Последний вопрос
+          <select id="last-binding"><option value="Shift">Ctrl+Shift+1</option><option value="Alt">Ctrl+Alt+1</option></select>
+        </label>
+        <label>Снимок области
+          <select id="shot-binding"><option value="Shift">Ctrl+Shift+2</option><option value="Alt">Ctrl+Alt+2</option></select>
+        </label>
+        <label>Вид окна
+          <select id="focus-layout"><option value="compact">Компактный</option><option value="expanded">Развёрнутый</option></select>
+        </label>
+        <label>Размер текста
+          <select id="focus-font"><option value="13">13</option><option value="15">15</option><option value="17">17</option><option value="19">19</option></select>
+        </label>
+        <label class="settings-check"><input id="focus-recent" type="checkbox"> Показывать последнюю реплику</label>
+      </div>
+      <h3>Модели для следующей встречи</h3>
+      <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
+      <div class="settings-fields">
+        <label>Текст
+          <select id="text-model" disabled aria-describedby="models-feedback"></select>
+        </label>
+        <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
+        <label>Снимок
+          <select id="vision-model" disabled aria-describedby="models-feedback"></select>
+        </label>
+        <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
+      </div>
+      <p id="vision-model-note" class="muted" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>
+      <p id="models-feedback" role="status"></p>
+      <div class="row settings-actions">
+        <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
+        <button id="refresh-context" type="button">Обновить контекст с сайта</button>
+        <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
+      </div>
+      <p id="settings-feedback" role="status"></p>
+    </dialog>
+  </section>
+</template>
+
+<template id="history-template">
+  <section class="page">
+    <button id="back" class="quiet" type="button" hidden>← К встречам</button>
+    <button id="history-back-to-questions" class="quiet" type="button" hidden>← К вопросам</button>
+    <h1 id="history-title">История</h1>
+    <p id="feedback" role="status"></p>
+    <div id="history-actions" class="row" hidden>
+      <button id="get-summary" type="button" hidden>Сделать сводку</button>
+      <button id="refresh-history" type="button">Обновить хронологию</button>
+      <button id="history-events-toggle" type="button" aria-controls="history-timeline" disabled>Все события</button>
+      <button id="delete-history" type="button" hidden>Удалить встречу</button>
+    </div>
+    <section id="delete-history-confirm" hidden aria-label="Подтверждение удаления">
+      <p>Удалить встречу, её реплики, ответы, сводку и разбор? Это действие нельзя отменить.</p>
+      <div class="row">
+        <button id="confirm-delete-history" type="button">Удалить</button>
+        <button id="cancel-delete-history" type="button">Отмена</button>
+      </div>
+    </section>
+    <section id="summary" aria-label="Сводка встречи" aria-live="polite" hidden></section>
+    <section id="history-review" aria-labelledby="review-title" hidden>
+      <div id="review-content">
+        <h2 id="review-title" tabindex="-1">Доказательный разбор</h2>
+        <p id="review-status" class="muted" role="status"></p>
+        <button id="review-action" type="button" hidden>Сделать разбор</button>
+        <ol id="review-items"></ol>
+      </div>
+      <div id="review-source" hidden>
+        <button id="review-source-back" class="quiet" type="button">← К пункту разбора</button>
+        <h2 id="review-source-title" tabindex="-1">Исходное событие</h2>
+        <p id="review-source-status" class="muted" role="status"></p>
+        <p id="review-source-text"></p>
+      </div>
+    </section>
+    <ol id="history-items"></ol>
+    <div id="history-detail" data-step="questions" hidden>
+      <div id="history-reading-layout">
+        <section id="history-questions" aria-labelledby="history-questions-title">
+          <h2 id="history-questions-title" tabindex="-1">Вопросы встречи</h2>
+          <p id="history-empty" class="muted" hidden></p>
+          <ol id="history-turns"></ol>
+        </section>
+        <article id="history-answer" aria-labelledby="history-answer-title" hidden>
+          <p id="history-answer-meta" class="muted" hidden></p>
+          <h2 id="history-answer-title" tabindex="-1"></h2>
+          <div id="history-answer-content"></div>
+          <button id="history-answer-source" type="button" data-history-source hidden>К реплике</button>
+        </article>
+      </div>
+      <section id="history-timeline" aria-labelledby="history-timeline-title" hidden>
+        <h2 id="history-timeline-title" tabindex="-1">Все события</h2>
+        <p id="history-events-empty" class="muted" hidden>События встречи ещё не появились в истории.</p>
+        <ol id="history-events"></ol>
+      </section>
+    </div>
+    <button id="more" type="button" hidden>Показать ещё</button>
+  </section>
+</template>
+<script type="module" src="./main.js"></script>
+</html>

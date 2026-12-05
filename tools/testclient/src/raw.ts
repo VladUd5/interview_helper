@@ -1,10 +1,12 @@
 import { GRPC_MODULE, PROTO_MODULE, loadBundleModule } from '@ia/bundle-tools/loader';
+import { clientCredentials } from './tls.js';
 
 /** Client built from the real client's own protocol code and grpc-js, with its channel options. */
-export function connect(addr: string, opts: { token?: string; secure?: boolean } = {}): { client: any; close(): void } {
+export function connect(addr: string, opts: { token?: string; secure?: boolean; caFile?: string } = {}): { client: any; close(): void } {
   const grpc = loadBundleModule(GRPC_MODULE);
+  const credentials = clientCredentials(opts, grpc.credentials);
   const proto = loadBundleModule(PROTO_MODULE);
-  const client = new proto.InterviewServiceClient(addr, opts.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), {
+  const client = new proto.InterviewServiceClient(addr, credentials, {
     interceptors: [
       (options: unknown, nextCall: (o: unknown) => unknown) =>
         new grpc.InterceptingCall(nextCall(options), {

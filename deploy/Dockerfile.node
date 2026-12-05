@@ -1,0 +1,25 @@
+FROM node:24-bookworm-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json tsconfig.json tsconfig.base.json ./
+COPY packages packages
+COPY apps apps
+COPY tools tools
+COPY config config
+COPY proto proto
+RUN npm ci && npm run build && npm prune --omit=dev
+
+FROM node:24-bookworm-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules node_modules
+COPY --from=build /app/packages/shared/package.json packages/shared/package.json
+COPY --from=build /app/packages/shared/dist packages/shared/dist
+COPY --from=build /app/apps/node/package.json apps/node/package.json
+COPY --from=build /app/apps/node/dist apps/node/dist
+COPY --from=build /app/config config
+COPY --from=build /app/apps/node/prompts apps/node/prompts
+COPY --from=build /app/proto proto
+RUN mkdir -p /app/data/files && chown node:node /app/data/files
+USER node
+CMD ["node", "apps/node/dist/src/main.js"]

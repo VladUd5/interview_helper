@@ -1,0 +1,17 @@
+:root { color-scheme: light; font: 1rem system-ui, sans-serif; color: #172a25; background: #f1f5f2; }
+body { margin: 0; }
+main { margin: 2rem auto; padding: 1.5rem; max-width: 44rem; background: #fff; border-radius: 1rem; }
+h1 { margin: 0 0 1rem; font-size: 1.65rem; }
+label { display: block; font-weight: 600; margin-bottom: .4rem; }
+button, input, textarea { font: inherit; }
+#campaign-file + label { margin-top: 1rem; }
+#cover-letter { box-sizing: border-box; width: 100%; padding: .6rem; resize: vertical; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+.actions + label { margin-top: 1rem; }
+button { padding: .6rem 1rem; border: 1px solid #b5c9bf; border-radius: .5rem; color: #16352f; background: #e4efe9; }
+#start:not(:disabled) { color: white; background: #23604e; }
+button:disabled { opacity: .5; }
+:focus-visible { outline: 3px solid #a75100; outline-offset: 2px; }
+#vacancies { margin: 1rem 0 0; min-width: 0; border: 1px solid #b5c9bf; border-radius: .5rem; }
+#vacancies label { display: inline; margin-right: .35rem; font-weight: inherit; }
+li { margin-bottom: .4rem; overflow-wrap: anywhere; }

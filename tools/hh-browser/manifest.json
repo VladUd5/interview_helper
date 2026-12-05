@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Помощник автооткликов",
+  "version": "0.1.1",
+  "description": "Локальная кампания откликов в браузере пользователя.",
+  "permissions": ["scripting", "storage"],
+  "optional_host_permissions": ["https://hh.ru/*"],
+  "action": { "default_title": "Открыть помощника автооткликов" },
+  "background": { "service_worker": "open-panel.js" }
+}

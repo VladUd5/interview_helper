@@ -1,7 +1,7 @@
 import type { Lane } from '@ia/shared';
 import type { SpeechOpen, SpeechProvider, SpeechSignal, SpeechStream } from './speech.js';
 
-export interface FakeUtterance { lane: Lane; atSec: number; text: string }
+export interface FakeUtterance { lane: Lane; atSec: number; text: string; repeatEverySec?: number }
 export interface FakeSpeechStream extends SpeechStream { emit(s: SpeechSignal): void; readonly bytes: number; readonly closed: boolean }
 
 const BYTES_PER_SEC = 32_000;
@@ -20,8 +20,7 @@ export class FakeSpeech implements SpeechProvider {
 
   /** Every newly opened stream replays the script from byte 0: positions are per connection. */
   open(o: SpeechOpen): FakeSpeechStream {
-    const steps = this.script.filter((u) => u.lane === o.lane).flatMap(stepsOf).sort((a, b) => a.atByte - b.atByte);
-    const stream = new FakeStream(o, steps);
+    const stream = new FakeStream(o, this.script.filter((u) => u.lane === o.lane));
     this.opened[o.lane].push(stream);
     return stream;
   }
@@ -46,15 +45,26 @@ function stepsOf(u: FakeUtterance): Step[] {
 class FakeStream implements FakeSpeechStream {
   bytes = 0;
   closed = false;
-  private next = 0;
+  private steps: Step[] = [];
+  private readonly nextAt: number[];
 
-  constructor(private readonly o: SpeechOpen, private readonly steps: Step[]) {}
+  constructor(private readonly o: SpeechOpen, private readonly script: FakeUtterance[]) {
+    this.nextAt = script.map((u) => u.atSec);
+  }
 
   write(pcm: Buffer): void {
     if (this.closed) return;
     this.bytes += pcm.length;
-    for (let step = this.steps[this.next]; step && step.atByte <= this.bytes; step = this.steps[this.next]) {
-      this.next++;
+    this.script.forEach((u, i) => {
+      while (this.nextAt[i]! * BYTES_PER_SEC <= this.bytes) {
+        this.steps.push(...stepsOf({ ...u, atSec: this.nextAt[i]! }));
+        this.nextAt[i] = u.repeatEverySec && u.repeatEverySec > 0 && Number.isFinite(u.repeatEverySec)
+          ? this.nextAt[i]! + u.repeatEverySec : Infinity;
+      }
+    });
+    this.steps.sort((a, b) => a.atByte - b.atByte);
+    while (this.steps[0] && this.steps[0].atByte <= this.bytes) {
+      const step = this.steps.shift()!;
       for (const sig of step.signals) this.o.onSignal(sig);
     }
   }

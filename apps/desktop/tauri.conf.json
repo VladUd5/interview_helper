@@ -1,0 +1,38 @@
+{
+  "productName": "Replika",
+  "mainBinaryName": "replika",
+  "version": "0.1.12",
+  "identifier": "local.replika.desktop",
+  "build": {
+    "beforeBuildCommand": "bash packaging/prepare.sh",
+    "frontendDist": "web-build"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/64x64.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "packaging/resources/": "platform/",
+      "runtime/bundle/": "runtime/"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "pulseaudio-utils",
+          "libpng16-16",
+          "libx11-6",
+          "libxext6"
+        ]
+      }
+    }
+  }
+}

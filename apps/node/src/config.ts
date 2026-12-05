@@ -11,6 +11,8 @@ export interface EngineConfig {
   maxMeetings: number; asksPerMinute: number; maxMeetingMs: number; noStreamCloseMs: number;
   aliveMs: number; outboxFlushMs: number; outboxBatch: number; outboxMax: number;
   probeIntervalMs: number; showTracker: boolean;
+  documentSearchMs: number;
+  desktopDocumentChars: number;
 }
 
 const num = (env: NodeJS.ProcessEnv, name: string, def: number): number => {
@@ -55,6 +57,8 @@ export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
     outboxMax: num(env, 'OUTBOX_MAX', 10_000),
     probeIntervalMs: num(env, 'PROBE_INTERVAL_MS', 1_800_000),
     showTracker: flag(env, 'SHOW_TRACKER', true),
+    documentSearchMs: Math.max(1, Math.min(150, num(env, 'DOCUMENT_SEARCH_MS', 80))),
+    desktopDocumentChars: Math.max(0, Math.min(9600, num(env, 'DESKTOP_DOCUMENT_CHARS', 4800))),
   };
 }
 

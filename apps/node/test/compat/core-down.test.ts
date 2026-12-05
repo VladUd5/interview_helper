@@ -2,23 +2,29 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bundleAvailable } from '@ia/bundle-tools/loader';
 import { connect } from '@ia/testclient/raw';
 import { MemoryCore } from '../../src/core/memory-core.js';
-import { call, closeSessions, collect, session, sleep, startNode } from '../harness.js';
+import { call, closeSessions, collect, session, startNode } from '../harness.js';
 
 const have = bundleAvailable();
 
-/** Time from sending a manual request to its first chunk; the minimum of three runs, real time. */
+/** Time from sending a manual request to its first non-empty text delta; the minimum of three real-time runs. */
 async function timeToFirstChunk(o: { coreDown: boolean }): Promise<number> {
   const runs: number[] = [];
   for (let i = 0; i < 3; i++) {
     const s = await session();
     s.node.deps.core.failing = o.coreDown;
-    const st = s.manual('Вопрос');
     const t0 = performance.now();
-    const first = await new Promise<number>((resolve) => {
-      st.once('data', () => resolve(performance.now() - t0));
-      st.once('end', () => resolve(performance.now() - t0));
+    const st = s.manual('Вопрос');
+    const fullResponse = collect(st);
+    const first = await new Promise<number>((resolve, reject) => {
+      st.on('data', (message: { content?: string }) => {
+        if (message.content?.trim()) resolve(performance.now() - t0);
+      });
+      st.once('end', () => reject(new Error('response ended before a non-empty text delta')));
+      st.once('error', reject);
     });
-    await collect(st);
+    const response = await fullResponse;
+    expect(response.error).toBeNull();
+    expect(response.text.trim().length).toBeGreaterThan(0);
     runs.push(first);
     s.node.deps.core.failing = false;
   }
@@ -51,11 +57,14 @@ describe.skipIf(!have)('узел при недоступном ядре', () => 
   });
   it('узел стартует без ядра; до получения ключей — код 14, после — работа', async () => {
     const core2 = new MemoryCore(); const token = await core2.issueToken('user@mail.ru'); core2.failing = true;
+    const jwks = vi.spyOn(core2, 'jwks');
     const n = await startNode({ core: core2 });
     try {
       expect((await call(n.connect(token).client, 'getUserInfo', {}).catch((e) => e)).code).toBe(14);
-      core2.failing = false; await sleep(1500);
-      expect((await call(n.connect(token).client, 'getUserInfo', {})).user).toBeDefined();
+      core2.failing = false;
+      await vi.waitFor(() => expect(jwks).toHaveBeenCalledTimes(3), { timeout: 5000 });
+      expect((await call(n.connect(token).client, 'getUserInfo', {})).user.email).toBe('user@mail.ru');
+      expect(jwks).toHaveBeenCalledTimes(3);
     } finally { await n.stop(); }
   });
 });

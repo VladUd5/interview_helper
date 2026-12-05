@@ -1,0 +1,8 @@
+{
+  "name": "@ia/load",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "load": "tsx src/main.ts" },
+  "dependencies": { "@ia/testclient": "*" }
+}

@@ -2,6 +2,7 @@ export interface CoreConfig {
   port: number;
   databaseUrl: string;
   nodeSecret: string;
+  reviewWorkerSecret?: string;
   jwtPrivateKey: string;
   smtpUrl: string;
   mailFrom: string;
@@ -30,6 +31,7 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     port: env.PORT?.trim() && Number.isFinite(port) ? port : 8090,
     databaseUrl: str(env, 'DATABASE_URL', 'postgres://ia:ia@127.0.0.1:54329/ia'),
     nodeSecret: str(env, 'NODE_SECRET', ''),
+    reviewWorkerSecret: str(env, 'REVIEW_WORKER_SECRET', ''),
     jwtPrivateKey: str(env, 'JWT_PRIVATE_KEY', ''),
     smtpUrl: str(env, 'SMTP_URL', ''),
     mailFrom: str(env, 'MAIL_FROM', ''),
@@ -45,3 +47,15 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     medianWindowMs: 24 * 3_600_000,
   };
 }
+
+// Worker-only policy. The lease outlasts the adapter deadline and DB statement timeout.
+export const applicationWorkerPolicy = {
+  pollMs: 500,
+  leaseMs: 30_000,
+  callTimeoutMs: 5_000,
+  retryBaseMs: 1_000,
+  maxSubmissions: 3,
+  reconcileDelayMs: 2_000,
+  maxReconciliations: 3,
+  dbTimeoutMs: 8_000,
+};

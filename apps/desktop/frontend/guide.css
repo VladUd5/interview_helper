@@ -1,0 +1,50 @@
+.focus-guide-offer {
+  margin-bottom: 12px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.focus-guide-offer p { margin: 0 0 7px; }
+.focus-guide-dialog {
+  width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  color: var(--ink);
+  background: #191f26;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.focus-guide-dialog::backdrop { background: #0c131ac2; }
+.focus-guide-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--line);
+}
+.focus-guide-heading h2 { font-size: 15px; margin: 0; }
+.focus-guide-body { padding: 0 13px 10px; }
+.focus-guide-body section { margin-top: 16px; }
+.focus-guide-body h3 { font-size: 14px; margin: 0 0 6px; }
+.focus-guide-body .row { gap: 5px; }
+.focus-guide-dialog button, .focus-guide-offer button { font-size: 13px; white-space: normal; }
+.focus-guide-signal { padding: 8px 0; }
+.focus-guide-signal meter { width: min(170px, 100%); }
+.focus-guide-signal p { margin: 3px 0 0; }
+.focus-guide-signal[data-state="lost"] { color: var(--warn); }
+.focus-guide-question { color: var(--accent); }
+.focus-guide-answer { border-top: 1px solid var(--line); padding-top: 8px; }
+.focus-guide-answer h4 { color: var(--muted); font-size: 12px; margin: 0; }
+.focus-guide-answer p { margin: 4px 0 10px; }
+.focus-guide-actions { padding: 10px 13px; border-top: 1px solid var(--line); }
+.focus-guide-dialog :focus-visible, .focus-guide-offer :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

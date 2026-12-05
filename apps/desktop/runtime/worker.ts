@@ -1,0 +1,450 @@
+import { NativeClient, NativeRequestError, type NativeConnectionOptions, type NativeMeetingRef,
+  type NativeSessionScope, type NativeSessionAnswer } from '../../../tools/testclient/src/native.js';
+import { linuxAvailableSources, linuxAudioLevel, streamLinuxAudio } from '../../../tools/testclient/src/linux-capture.js';
+import { AudioTrack } from '../../../tools/testclient/src/native-audio.js';
+import { AccountApi, PublicError, loopback } from './http.js';
+
+type Args = Record<string, unknown>;
+type Request = { id: string; op: string; args?: Args };
+type Event = { id: string; event: 'chunk' | 'result' | 'error'; value: unknown };
+type Pending = { stop: AbortController; generation: number };
+type AudioChannel = 'microphone' | 'system';
+const AUDIO_CHANNELS: readonly AudioChannel[] = ['microphone', 'system'];
+const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const INPUT_MAX_BYTES = 8 * 1024 * 1024;
+const ANSWER_REPLAY_MAX_CHARS = 256 * 1024;
+const ANSWER_REPLAY_MAX_FRAMES = 4096;
+function channel(value: unknown): AudioChannel {
+  if (value !== 'microphone' && value !== 'system') throw new PublicError('invalid', 'Выберите аудиоканал.');
+  return value;
+}
+
+function text(value: unknown, limit: number): string {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || value.length > limit) {
+    throw new PublicError('invalid', 'Проверьте заполненные поля.');
+  }
+  return value.trim();
+}
+function encodeHistoryId(value: unknown): string {
+  const id = text(value, 200);
+  if (id === '.' || id === '..') throw new PublicError('invalid', 'Проверьте заполненные поля.');
+  return encodeURIComponent(id);
+}
+function positiveInteger(value: unknown): number {
+  if (!Number.isSafeInteger(value) || Number(value) < 1) throw new PublicError('invalid', 'Неверный номер версии.');
+  return Number(value);
+}
+function scope(args: Args): NativeSessionScope {
+  return { meetingId: text(args.meetingId, 200), expectedEpoch: positiveInteger(args.expectedEpoch), commandLease: text(args.commandLease, 8192) };
+}
+function screenshot(args: Args): { mime: string; image: Buffer; text: string; previewExpiresAtUnixMs: number } {
+  const mime = args.mime;
+  if (mime !== 'image/png' && mime !== 'image/jpeg') throw new PublicError('invalid', 'Поддерживаются PNG и JPEG.');
+  const encoded = text(args.imageBase64, 4 * Math.ceil(IMAGE_MAX_BYTES / 3));
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) throw new PublicError('invalid', 'Неверное изображение.');
+  const image = Buffer.from(encoded, 'base64');
+  if (!image.length || image.length > IMAGE_MAX_BYTES || image.toString('base64') !== encoded) throw new PublicError('invalid', 'Изображение превышает допустимый размер.');
+  const now = Date.now();
+  const previewExpiresAtUnixMs = args.previewExpiresAtUnixMs === undefined ? now + 60_000 : positiveInteger(args.previewExpiresAtUnixMs);
+  if (previewExpiresAtUnixMs <= now || previewExpiresAtUnixMs > now + 120_000) throw new PublicError('expired', 'Предпросмотр устарел. Сделайте новый снимок.');
+  return { mime, image, text: args.text === undefined || args.text === '' ? '' : text(args.text, 4000), previewExpiresAtUnixMs };
+}
+function page(args: Args, maximum: number): string {
+  const query = new URLSearchParams();
+  if (args.cursor !== undefined) query.set('cursor', text(args.cursor, 4096));
+  if (args.limit !== undefined) {
+    const limit = positiveInteger(args.limit);
+    if (limit > maximum) throw new PublicError('invalid', 'Неверный размер страницы.');
+    query.set('limit', String(limit));
+  }
+  return query.size ? '?' + query.toString() : '';
+}
+function publicFailure(error: unknown): { code: string; message: string } {
+  if (error instanceof PublicError) return { code: error.code, message: error.message };
+  if (error instanceof NativeRequestError) {
+    if (error.status === 9 || error.status === 10 || error.status === 6) return { code: 'conflict', message: 'Состояние изменилось. Обновите встречу и повторите действие.' };
+    if (error.status === 16) return { code: 'unauthorized', message: 'Сессия истекла. Войдите снова.' };
+    if (error.status === 7) return { code: 'forbidden', message: 'Доступ закрыт.' };
+    if (error.status === 8) return { code: 'limit', message: 'Достигнут лимит. Повторите позже.' };
+    if (error.status === 3) return { code: 'invalid', message: 'Проверьте введённые данные.' };
+    if (error.status === 12) return { code: 'unsupported', message: 'Сервер ещё не поддерживает безопасные встречи.' };
+  }
+  return { code: 'unavailable', message: 'Не удалось выполнить действие. Проверьте соединение с сервером.' };
+}
+
+export class DesktopRuntime {
+  private client?: NativeClient;
+  private signedIn = false;
+  private generation = 0;
+  private meetingGeneration = 0;
+  private mediaScope?: string;
+  private readonly audioGeneration = { microphone: 0, system: 0 };
+  private transition = false;
+  private starting = false;
+  private modelWrite = false;
+  private stopped = false;
+  private readonly pending = new Map<string, Pending>();
+  private question?: AbortController;
+  private watch?: { stop: AbortController; task: Promise<void> };
+  private readonly capture = new Map<AudioChannel, { stop: AbortController; task: Promise<boolean> }>();
+  private readonly levels = new Map<AudioChannel, { stop: AbortController; task: Promise<{ rms: number; peak: number }> }>();
+  private readonly api: AccountApi;
+  private readonly connection: NativeConnectionOptions;
+
+  constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
+    const addr = env.IA_DESKTOP_NODE_ADDR ?? '127.0.0.1:50051';
+    const rawHost = /^(\[[^\]]+\]|[^:]+):\d+$/.exec(addr)?.[1] ?? '';
+    const tls = env.IA_DESKTOP_NODE_TLS;
+    if (tls !== undefined && tls !== '0' && tls !== '1') throw new PublicError('configuration', 'Неверная настройка TLS.');
+    this.connection = { addr, secure: tls === '1' || (tls !== '0' && !loopback(rawHost)), caFile: env.IA_DESKTOP_CA_FILE };
+    this.api = new AccountApi(env.IA_DESKTOP_CORE_URL ?? 'http://127.0.0.1:8090', env.IA_DESKTOP_CA_FILE);
+  }
+
+  async handle(request: Request): Promise<void> {
+    if (this.pending.has(request.id)) return;
+    if (this.pending.size >= 32 && !['cancel', 'sign-out', 'shutdown'].includes(request.op)) {
+      this.emit({ id: request.id, event: 'error', value: { code: 'limit', message: 'Слишком много одновременных операций.' } });
+      return;
+    }
+    const pending = { stop: new AbortController(), generation: this.generation };
+    this.pending.set(request.id, pending);
+    try {
+      if (this.stopped) throw new PublicError('closed', 'Приложение закрывается.');
+      const value = await this.run(request, pending);
+      if (pending.stop.signal.aborted || pending.generation !== this.generation) throw new PublicError('cancelled', 'Операция отменена.');
+      this.emit({ id: request.id, event: 'result', value });
+    } catch (error) {
+      this.emit({ id: request.id, event: 'error', value: publicFailure(
+        pending.stop.signal.aborted || pending.generation !== this.generation ? new PublicError('cancelled', 'Операция отменена.') : error) });
+    } finally { this.pending.delete(request.id); }
+  }
+
+  private authenticate(): NativeClient {
+    if (!this.client || !this.signedIn) throw new PublicError('unauthorized', 'Сначала войдите в аккаунт.');
+    return this.client;
+  }
+  private check(pending: Pending): void {
+    if (pending.stop.signal.aborted || pending.generation !== this.generation || this.stopped) throw new PublicError('cancelled', 'Операция отменена.');
+  }
+  private async stopMedia(): Promise<void> {
+    ++this.meetingGeneration;
+    this.mediaScope = undefined;
+    this.question?.abort();
+    await this.stopWatch();
+    await this.stopCapture();
+  }
+  private async stopWatch(): Promise<void> {
+    const watch = this.watch;
+    watch?.stop.abort();
+    await watch?.task.catch(() => undefined);
+    if (this.watch === watch) this.watch = undefined;
+  }
+  private async stopCapture(track?: AudioChannel): Promise<void> {
+    const tracks = track ? [track] : AUDIO_CHANNELS;
+    const pending: Promise<unknown>[] = [];
+    for (const item of tracks) {
+      ++this.audioGeneration[item];
+      const capture = this.capture.get(item);
+      const level = this.levels.get(item);
+      capture?.stop.abort();
+      level?.stop.abort();
+      if (capture) pending.push(capture.task);
+      if (level) pending.push(level.task);
+    }
+    await Promise.allSettled(pending);
+  }
+  private async run(request: Request, pending: Pending): Promise<unknown> {
+    const { op } = request;
+    const args = request.args ?? {};
+    if (op === 'cancel') {
+      const id = text(args.requestId, 128);
+      this.pending.get(id)?.stop.abort();
+      return { cancelled: true };
+    }
+    if (op === 'sign-out' || op === 'shutdown') {
+      ++this.generation;
+      pending.generation = this.generation;
+      for (const item of this.pending.values()) if (item !== pending) item.stop.abort();
+      this.signedIn = false;
+      this.client?.close(); this.client = undefined;
+      await this.stopMedia();
+      if (op === 'shutdown') this.stopped = true;
+      // Local sign-out deliberately does not mutate or close a server meeting.
+      return { signedIn: false };
+    }
+    if (op === 'request-code' || op === 'confirm-code' || op === 'start' || op === 'end' || op === 'resume') {
+      if (this.transition || (op === 'start' && this.modelWrite)) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      this.transition = true;
+      if (op === 'start') this.starting = true;
+      try {
+        if (op === 'request-code' || op === 'confirm-code') {
+          if (this.signedIn) throw new PublicError('conflict', 'Сначала выйдите из аккаунта.');
+          const email = text(args.email, 320);
+          const client = this.client ??= new NativeClient(this.connection);
+          if (op === 'request-code') { await client.requestLoginCode(email); return { sent: true }; }
+          try {
+            await client.confirmLogin(email, text(args.code, 32));
+            this.check(pending);
+          } catch (error) {
+            client.close();
+            if (this.client === client) this.client = undefined;
+            throw error;
+          }
+          this.signedIn = true;
+          return { signedIn: true };
+        }
+        const client = this.authenticate();
+        await this.stopMedia();
+        this.check(pending);
+        if (op === 'start') return await client.startSession({
+          commandLease: text(args.commandLease, 8192), opId: text(args.opId, 128),
+          contextRevision: text(args.contextRevision, 256),
+          ...(args.replaceExpectedId === undefined ? {} : { replaceExpectedId: text(args.replaceExpectedId, 200) }),
+        });
+        if (op === 'resume') return await client.resumeSession({ ...scope(args), opId: text(args.opId, 128),
+          contextRevision: text(args.contextRevision, 256) });
+        return await client.endSession({ meetingId: text(args.meetingId, 200), expectedEpoch: positiveInteger(args.expectedEpoch),
+          commandLease: text(args.commandLease, 8192), opId: text(args.opId, 128) });
+      } finally { this.transition = false; if (op === 'start') this.starting = false; }
+    }
+    if (op === 'audio-sources') return await linuxAvailableSources(pending.stop.signal);
+    if (op === 'audio-level') {
+      this.authenticate();
+      if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      const track = channel(args.track);
+      if (this.levels.has(track) || this.capture.has(track)) throw new PublicError('busy', 'Этот источник уже используется.');
+      const sourceId = text(args.sourceId, 512);
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
+      const task = linuxAudioLevel(track, sourceId, signal);
+      this.levels.set(track, { stop, task });
+      try { return await task; }
+      catch (error) {
+        if (signal.aborted) throw new PublicError('cancelled', 'Измерение отменено.');
+        throw new PublicError('audio-unavailable', 'Не удалось получить сигнал от источника. Проверьте подключение и права.');
+      } finally { if (this.levels.get(track)?.stop === stop) this.levels.delete(track); }
+    }
+    const client = this.authenticate();
+    if (op === 'active') {
+      const generation = this.meetingGeneration;
+      const result = await client.getActiveMeeting();
+      this.check(pending);
+      if (generation !== this.meetingGeneration || this.transition) {
+        throw new PublicError('conflict', 'Состояние встречи изменилось. Обновите его.');
+      }
+      const next = result.meeting?.canContinue ? `${result.meeting.meetingId}:${result.meeting.epoch}` : undefined;
+      if (this.mediaScope !== undefined && this.mediaScope !== next) await this.stopMedia();
+      return result;
+    }
+    if (op === 'models') return await this.api.get('/desktop/v1/models', client.getAccessToken(), pending.stop.signal);
+    if (op === 'models-set') {
+      if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      if (args.kind !== 'text' && args.kind !== 'vision') throw new PublicError('invalid', 'Выберите тип ответа.');
+      const key = args.key;
+      if (typeof key !== 'string' || !key.length || key.includes('\0')) throw new PublicError('invalid', 'Выберите профиль.');
+      this.modelWrite = true;
+      try { return await this.api.put('/desktop/v1/models', { kind: args.kind, key }, client.getAccessToken(), pending.stop.signal); }
+      finally { this.modelWrite = false; }
+    }
+    if (op === 'context') return await this.api.get('/desktop/v1/context', client.getAccessToken(), pending.stop.signal);
+    if (op === 'history') return await this.api.get('/desktop/v1/history' + page(args, 100), client.getAccessToken(), pending.stop.signal);
+    if (op === 'history-detail') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + page(args, 100), client.getAccessToken(), pending.stop.signal);
+    if (op === 'history-summary') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + '/summary', client.getAccessToken(), pending.stop.signal);
+    if (op === 'history-review' || op === 'history-review-request') {
+      const path = '/desktop/v1/history/' + encodeHistoryId(args.meetingId) + '/review';
+      return op === 'history-review'
+        ? await this.api.get(path, client.getAccessToken(), pending.stop.signal)
+        : await this.api.post(path, client.getAccessToken(), pending.stop.signal);
+    }
+    if (op === 'history-event') return await this.api.get('/desktop/v1/history/' + encodeHistoryId(args.meetingId)
+      + '/events/' + encodeHistoryId(args.eventId), client.getAccessToken(), pending.stop.signal);
+    if (op === 'history-turn') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200))
+      + '/turns/' + encodeURIComponent(text(args.turnId, 200)), client.getAccessToken(), pending.stop.signal);
+    if (op === 'history-material') {
+      const path = '/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200))
+        + '/turns/' + encodeURIComponent(text(args.turnId, 200)) + '/material';
+      const query = new URLSearchParams({ documentId: text(args.documentId, 200),
+        version: text(args.version, 128), fragmentId: text(args.fragmentId, 128) });
+      return await this.api.get(path + '?' + query, client.getAccessToken(), pending.stop.signal);
+    }
+    if (op === 'history-delete') return await this.api.delete('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)), client.getAccessToken(), pending.stop.signal);
+    if (op === 'summarize') return await client.summarizeSession(text(args.meetingId, 200));
+    if (op === 'watch-stop') { await this.stopWatch(); return { watching: false }; }
+    if (op === 'watch-start') return this.startWatch(request.id, args, pending);
+    if (op === 'set-auto') {
+      if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      if (typeof args.enabled !== 'boolean') throw new PublicError('invalid', 'Выберите режим автоответа.');
+      return await client.setAutoAnswer({ ...scope(args), opId: text(args.opId, 128), enabled: args.enabled });
+    }
+    if (op === 'ask' || op === 'ask-last' || op === 'ask-image' || op === 'audio-start') {
+      if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      const meetingId = text(args.meetingId, 200);
+      const generation = this.meetingGeneration;
+      const audioGeneration = op === 'audio-start' ? this.audioGeneration[channel(args.track)] : undefined;
+      const active = await client.getActiveMeeting();
+      this.check(pending);
+      if (generation !== this.meetingGeneration || this.transition || active.meeting?.meetingId !== meetingId ||
+          active.meeting.epoch !== positiveInteger(args.expectedEpoch) || !active.meeting.canContinue) {
+        throw new PublicError('conflict', 'Эту встречу нельзя продолжить. Обновите её состояние.');
+      }
+      if (op === 'audio-start') return await this.startAudio(request.id, active.meeting, args, pending, generation, audioGeneration!);
+      if (this.question) throw new PublicError('busy', 'Дождитесь текущего ответа.');
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
+      this.question = stop;
+      this.mediaScope = `${meetingId}:${active.meeting.epoch}`;
+      try {
+        let answerFrames: NativeSessionAnswer[] | undefined = [];
+        let replayChars = 0;
+        const emit = (answer: NativeSessionAnswer): void => {
+          if (!signal.aborted && generation === this.meetingGeneration && pending.generation === this.generation && !this.stopped) {
+            // Forward each original delta once on the live channel.
+            this.emit({ id: request.id, event: 'chunk', value: { ...answer, text: answer.textDelta } });
+            if (answerFrames) {
+              replayChars += JSON.stringify(answer).length;
+              if (replayChars > ANSWER_REPLAY_MAX_CHARS || answerFrames.length >= ANSWER_REPLAY_MAX_FRAMES) answerFrames = undefined;
+              else answerFrames.push(answer);
+            }
+          }
+        };
+        if (op === 'ask-last') await client.askLast({ ...scope(args), opId: text(args.opId, 128),
+          expectedQuestionId: text(args.expectedQuestionId, 200) }, emit, signal);
+        else if (op === 'ask-image') await client.askImage({ ...scope(args), opId: text(args.opId, 128), ...screenshot(args) }, emit, signal);
+        else await client.askSessionText({ ...scope(args), opId: text(args.opId, 128), text: text(args.text, 4000) }, emit, signal);
+        // The invoke result and WebView channel are delivered independently. Keep
+        // a bounded, in-memory copy for reconciling a late or incomplete channel.
+        return { complete: true, answerFrames };
+      } catch (error) {
+        if (signal.aborted || generation !== this.meetingGeneration) throw new PublicError('cancelled', 'Ответ отменён. Полученный текст сохранён.');
+        throw error;
+      } finally { if (this.question === stop) this.question = undefined; }
+    }
+    if (op === 'audio-stop') {
+      const track = channel(args.track);
+      await this.stopCapture(track);
+      return { recording: false, track };
+    }
+    throw new PublicError('unsupported', 'Неизвестное действие.');
+  }
+
+  private startWatch(id: string, args: Args, pending: Pending): unknown {
+    if (this.transition || this.watch) throw new PublicError('busy', 'Наблюдение уже запущено или состояние изменяется.');
+    const request = { ...scope(args), afterSeq: args.afterSeq === undefined || args.afterSeq === 0 ? 0 : positiveInteger(args.afterSeq) };
+    this.mediaScope = `${request.meetingId}:${request.expectedEpoch}`;
+    const client = this.authenticate();
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
+    const generation = this.meetingGeneration;
+    const emit = (value: unknown): void => {
+      if (!signal.aborted && generation === this.meetingGeneration && pending.generation === this.generation && !this.stopped) this.emit({ id, event: 'chunk', value });
+    };
+    // Dispatch only after handle() has emitted the acknowledgement. Persistent events keep the start ID.
+    const task = new Promise<void>((resolve, reject) => setImmediate(() => {
+      if (signal.aborted) { resolve(); return; }
+      client.watchSession(request, (event) => emit(event), signal).then(resolve, reject);
+    })).catch((error: unknown) => { emit({ kind: 'watch-error', ...publicFailure(error) }); });
+    this.watch = { stop, task };
+    void task.finally(() => {
+      if (this.watch?.stop === stop) {
+        this.watch = undefined;
+        this.emit({ id, event: 'chunk', value: { kind: 'watch-stopped' } });
+      }
+    });
+    return { watching: true };
+  }
+
+  private async startAudio(id: string, meeting: NativeMeetingRef, args: Args, pending: Pending, generation: number, audioGeneration: number): Promise<unknown> {
+    const track = channel(args.track);
+    const sourceId = text(args.sourceId, 512);
+    if (this.capture.has(track)) throw new PublicError('busy', 'Запись этого канала уже запущена.');
+    if (audioGeneration !== this.audioGeneration[track]) throw new PublicError('cancelled', 'Операция отменена.');
+    const available = await linuxAvailableSources(pending.stop.signal);
+    this.check(pending);
+    if (!available[track].some((source) => source.id === sourceId)) throw new PublicError('invalid', 'Источник больше недоступен. Обновите список устройств.');
+    if (generation !== this.meetingGeneration || audioGeneration !== this.audioGeneration[track] || this.capture.has(track)) throw new PublicError('cancelled', 'Операция отменена.');
+    if (this.levels.has(track)) throw new PublicError('busy', 'Дождитесь окончания проверки уровня.');
+    this.mediaScope = `${meeting.meetingId}:${meeting.epoch}`;
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
+    const emit = (value: unknown) => {
+      if (!signal.aborted && generation === this.meetingGeneration && audioGeneration === this.audioGeneration[track] && pending.generation === this.generation && !this.stopped) this.emit({ id, event: 'chunk', value });
+    };
+    const client = this.authenticate();
+    const session = { meetingId: meeting.meetingId, expectedEpoch: meeting.epoch, commandLease: meeting.commandLease };
+    const task = streamLinuxAudio({ sources: track === 'microphone' ? [sourceId, ''] : ['', sourceId],
+      tracks: [track === 'microphone' ? AudioTrack.MICROPHONE : AudioTrack.SYSTEM],
+      client: { openAudio: (_id, lane, onUtterance, abort) => client.openSessionAudio(session, lane, onUtterance, abort) },
+      meetingId: meeting.meetingId, signal, reconnect: false,
+      ready: () => emit({ kind: 'audio-ready', track }),
+      utterance: ({ text }) => emit({ kind: 'utterance', text, track }),
+      error: () => emit({ kind: 'audio-loss', message: 'Часть аудио не передана.', track }),
+    }).catch(() => { emit({ kind: 'audio-loss', message: 'Запись прервана.', track }); return true; });
+    this.capture.set(track, { stop, task });
+    void task.finally(() => {
+      if (this.capture.get(track)?.stop === stop) {
+        this.capture.delete(track);
+        this.emit({ id, event: 'chunk', value: { kind: 'audio-stopped', track } });
+      }
+    });
+    return { connecting: true, track };
+  }
+
+  async shutdown(): Promise<void> {
+    this.stopped = true;
+    ++this.generation;
+    for (const pending of this.pending.values()) pending.stop.abort();
+    this.client?.close(); this.client = undefined; this.signedIn = false;
+    await this.stopMedia();
+  }
+}
+
+// Tauri owns these pipes. There is no TCP listener, shell command interface or renderer-provided endpoint.
+let closing = false;
+let runtime: DesktopRuntime;
+const stop = (): void => {
+  if (closing) return;
+  closing = true;
+  process.stdin.pause();
+  void runtime?.shutdown().finally(() => process.exit(0));
+};
+function emit(event: Event): void {
+  if (closing) return;
+  if (process.stdout.writableLength > 1024 * 1024) { stop(); return; }
+  process.stdout.write(JSON.stringify(event) + '\n');
+}
+try { runtime = new DesktopRuntime(emit); }
+catch {
+  // Do not include environment, paths, addresses, token or raw exception diagnostics.
+  process.stderr.write('Desktop runtime configuration is invalid.\n');
+  process.exit(1);
+}
+let input = Buffer.alloc(0);
+const seen = new Set<string>();
+process.stdin.on('data', (chunk: Buffer) => {
+  if (closing) return;
+  input = Buffer.concat([input, chunk]);
+  for (;;) {
+    const newline = input.indexOf(10);
+    if (newline < 0) break;
+    if (newline > INPUT_MAX_BYTES) { stop(); return; }
+    const line = input.subarray(0, newline).toString('utf8');
+    input = input.subarray(newline + 1);
+    let message: unknown;
+    try { message = JSON.parse(line); } catch { stop(); return; }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) { stop(); return; }
+    const request = message as Request;
+    if (typeof request.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(request.id)
+      || typeof request.op !== 'string' || request.op.length > 64
+      || (request.args !== undefined && (!request.args || typeof request.args !== 'object' || Array.isArray(request.args)))) { stop(); return; }
+    // Duplicate commands never execute twice. New IDs still reuse the original lifecycle opId on an intentional retry.
+    if (seen.has(request.id) || seen.size >= 100_000) { stop(); return; }
+    seen.add(request.id);
+    void runtime.handle(request).finally(() => { if (request.op === 'shutdown') stop(); });
+  }
+  if (input.length > INPUT_MAX_BYTES) stop();
+});
+process.stdin.on('end', stop);
+process.stdin.on('error', stop);
+process.stdout.on('error', stop);
+process.once('SIGINT', stop);
+process.once('SIGTERM', stop);

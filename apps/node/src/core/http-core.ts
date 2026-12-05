@@ -1,12 +1,14 @@
+import { verifySessionLease } from './session-lease.js';
+import type { DesktopSummaryClaim, DesktopSummaryFinish, DesktopSummaryResult, DesktopSummaryScope } from '@ia/shared';
 import { Agent, fetch } from 'undici';
 import {
-  CORE_ERROR_STATUS, CoreError, type CatalogModelDto, type CoreApi, type CoreErrorCode, type MeetingEvent, type Snapshot, type UserDto,
+  CORE_ERROR_STATUS, CoreError, type CatalogModelDto, type CoreApi, type CoreErrorCode, type MeetingEvent, type Snapshot, type UserDto, type ActiveSession, type StartSessionInput, type StartedSession, type EndSessionInput, type SessionMeetingRef, type ResumeSessionInput, type ResumedSession, type RuntimeCloseInput,
 } from '@ia/shared';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const LONG_TIMEOUT_MS = 10_000;
 
-interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean }
+interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean; signal?: AbortSignal }
 
 /** CoreApi over the core's internal HTTP API; every network failure becomes CoreError('unavailable'). */
 export class HttpCore implements CoreApi {
@@ -35,9 +37,10 @@ export class HttpCore implements CoreApi {
     let status: number;
     let text: string;
     try {
+      const timeout = AbortSignal.timeout(c.long ? this.timeouts.long : this.timeouts.default);
       const res = await fetch(`${this.base}${c.path}`, {
         method: c.method, headers, ...(body !== undefined ? { body } : {}), dispatcher: this.agent,
-        signal: AbortSignal.timeout(c.long ? this.timeouts.long : this.timeouts.default),
+        signal: c.signal ? AbortSignal.any([c.signal, timeout]) : timeout,
       });
       status = res.status;
       text = await res.text();
@@ -85,6 +88,30 @@ export class HttpCore implements CoreApi {
   }
   async clearContext(userId: string): Promise<void> {
     await this.call({ method: 'DELETE', path: `${this.user(userId)}/context` });
+  }
+  async verifySessionCommandLease(a: { userId: string; meetingId: string; epoch: number; commandLease: string }): Promise<number> {
+    return verifySessionLease(this.secret, a.commandLease, a.userId, `${a.meetingId}:${a.epoch}`, Date.now());
+  }
+  getActiveSession(userId: string, signal?: AbortSignal): Promise<ActiveSession> {
+    return this.call({ method: 'GET', path: `/desktop/active?userId=${encodeURIComponent(userId)}`, signal });
+  }
+  resumeSession(a: ResumeSessionInput): Promise<ResumedSession> {
+    return this.call({ method: 'POST', path: '/desktop/resume', body: a });
+  }
+  closeSessionRuntime(a: RuntimeCloseInput): Promise<{ closed: boolean }> {
+    return this.call({ method: 'POST', path: '/desktop/runtime-close', body: a });
+  }
+  startSession(a: StartSessionInput): Promise<StartedSession> {
+    return this.call({ method: 'POST', path: '/desktop/start', body: a });
+  }
+  endSession(a: EndSessionInput): Promise<SessionMeetingRef> {
+    return this.call({ method: 'POST', path: '/desktop/end', body: a });
+  }
+  claimDesktopSummary(a: DesktopSummaryScope, signal?: AbortSignal): Promise<DesktopSummaryClaim> {
+    return this.call({ method: 'POST', path: '/desktop/summary/claim', body: a, signal });
+  }
+  finishDesktopSummary(a: DesktopSummaryFinish, signal?: AbortSignal): Promise<DesktopSummaryResult> {
+    return this.call({ method: 'POST', path: '/desktop/summary/finish', body: a, signal });
   }
   openMeeting(a: { userId: string; title: string }): Promise<Snapshot> {
     return this.call({ method: 'POST', path: '/meetings', body: a });

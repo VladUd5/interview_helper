@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyReply } from 'fastify';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { CORE_ERROR_STATUS, CoreError, meetingEventSchema, type UserDto } from '@ia/shared';
+import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, type UserDto } from '@ia/shared';
 import type { Db } from './db.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
@@ -10,11 +10,18 @@ import { confirmCode, requestCode } from './auth/codes.js';
 import { listCatalog } from './catalog.js';
 import { clearContext, getContext, setContextText } from './contexts.js';
 import { getLanguage, setLanguage } from './settings.js';
-import { closeMeeting, openMeeting, resumeMeeting } from './meetings.js';
+import { resumeSession, closeSessionRuntime, closeMeeting, endSession, getActiveSession, openMeeting, resumeMeeting, startSession } from './meetings.js';
 import { ingestEvents } from './events.js';
 import { addSamples } from './latency.js';
 import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
+import { cabinetPlugin, CABINET_PREFIX } from './cabinet.js';
+import { cabinetPage } from './cabinet-page.js';
+import { findDocumentFragments } from './documents.js';
+import { desktopAccountPlugin, DESKTOP_ACCOUNT_PREFIX } from './desktop-account.js';
+import { findDesktopDocumentFragments } from './desktop-documents.js';
+import { claimDesktopSummary, finishDesktopSummary } from './desktop-summaries.js';
+import { claimEvidenceReview, finishEvidenceReview } from './evidence-review-jobs.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 
@@ -58,11 +65,58 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
     }
   });
 
+  const reviewCredential = config.reviewWorkerSecret;
+  const reviewSecret = reviewCredential && reviewCredential !== config.nodeSecret ? digest(reviewCredential) : null;
+
+  void app.register(cabinetPage);
+  void app.register(desktopAccountPlugin, {
+    prefix: DESKTOP_ACCOUNT_PREFIX, db, signer, evidenceReviewEnabled: reviewSecret !== null,
+    logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
+  });
+  void app.register(cabinetPlugin, {
+    prefix: CABINET_PREFIX, db, signer, mailer, config,
+    // Do not log query strings, headers or bodies on browser-facing routes.
+    logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
+  });
+
+  void app.register(async (worker) => {
+    worker.addHook('onRequest', async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const given = req.headers['x-review-worker-secret'];
+      if (!reviewSecret || typeof given !== 'string' || !timingSafeEqual(digest(given), reviewSecret)) {
+        return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
+      }
+    });
+    worker.post('/claim', { bodyLimit: 1024 }, async (req) => {
+      z.strictObject({}).parse(req.body ?? {});
+      return claimEvidenceReview(db);
+    });
+    worker.post('/finish', { bodyLimit: 450_000 }, async (req) => {
+      const job = { meetingId: uuid, token: uuid };
+      const input = z.discriminatedUnion('outcome', [
+        z.strictObject({ ...job, outcome: z.literal('completed'), items: z.unknown() }),
+        z.strictObject({ ...job, outcome: z.literal('retryable') }),
+        z.strictObject({ ...job, outcome: z.literal('failed') }),
+      ]).parse(req.body);
+      return finishEvidenceReview(db, input);
+    });
+  }, { prefix: '/internal/review-worker' });
+
   const secret = digest(config.nodeSecret);
+  const hasNodeSecret = (given: unknown) => config.nodeSecret !== '' && typeof given === 'string' && timingSafeEqual(digest(given), secret);
+  app.post('/service/document-search', { bodyLimit: 24_000 }, async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!hasNodeSecret(req.headers['x-node-secret'])) return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
+    const { meetingId, query } = z.object({ meetingId: uuid, query: z.string().trim().min(1).max(2_000) }).strict().parse(req.body);
+    const { rows: [meeting] } = await db.query<{ user_id: string }>(
+      `select m.user_id from meetings m join users u on u.id = m.user_id
+       join allowed_emails a on a.email = u.email where m.id = $1 and m.state = 'active'`, [meetingId]);
+    return { fragments: meeting ? await findDocumentFragments(db, meeting.user_id, query) : [] };
+  });
   void app.register(async (r) => {
     r.addHook('onRequest', async (req, reply) => {
       const given = req.headers['x-node-secret'];
-      const ok = config.nodeSecret !== '' && typeof given === 'string' && timingSafeEqual(digest(given), secret);
+      const ok = hasNodeSecret(given);
       if (!ok) return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
     });
 
@@ -78,6 +132,60 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
       return { token: await signer.sign(user), user };
     });
     r.get('/auth/jwks', async () => signer.jwks());
+
+    r.post('/desktop/document-search', { bodyLimit: 24000 }, async (req) => {
+      const input = z.object({ userId: uuid, meetingId: uuid,
+        query: z.string().trim().min(1).max(2000) }).strict().parse(req.body);
+      return { fragments: await findDesktopDocumentFragments(db, input) };
+    });
+
+    // Desktop lifecycle and model job execution are service-to-service only.
+    r.post('/desktop/summary/claim', async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const input = z.object({ userId: uuid, meetingId: uuid }).strict().parse(req.body);
+      return claimDesktopSummary(db, input);
+    });
+    r.post('/desktop/summary/finish', async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const input = z.object({ userId: uuid, meetingId: uuid, token: uuid,
+        text: z.string().trim().min(1).max(DESKTOP_SUMMARY_MAX_CHARS).nullable() }).strict().parse(req.body);
+      return finishDesktopSummary(db, input);
+    });
+    r.get('/desktop/active', async (req, reply) => {
+      const { userId } = z.object({ userId: uuid }).strict().parse(req.query);
+      reply.header('Cache-Control', 'no-store');
+      return getActiveSession(db, userId, config.nodeSecret, new Date());
+    });
+    r.post('/desktop/start', async (req) => {
+      const input = z.object({
+        userId: uuid, commandLease: z.string().min(1).max(4096), opId: uuid,
+        contextRevision: z.string().min(1).max(256), replaceExpectedId: uuid.optional(),
+        runtimeId: uuid,
+      }).strict().parse(req.body);
+      return startSession(db, input, config.nodeSecret, new Date());
+    });
+    r.post('/desktop/resume', async (req) => {
+      const input = z.object({
+        userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1),
+        commandLease: z.string().min(1).max(2048), opId: uuid, runtimeId: uuid,
+        contextRevision: z.string().min(1).max(200),
+      }).strict().parse(req.body);
+      return resumeSession(db, input, config.nodeSecret, new Date());
+    });
+    r.post('/desktop/runtime-close', async (req) => {
+      const input = z.object({
+        userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+        runtimeId: uuid, reason: z.enum(['user', 'node']),
+      }).strict().parse(req.body);
+      return closeSessionRuntime(db, input, new Date());
+    });
+    r.post('/desktop/end', async (req) => {
+      const input = z.object({
+        userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+        commandLease: z.string().min(1).max(4096), opId: uuid,
+      }).strict().parse(req.body);
+      return endSession(db, input, config.nodeSecret, new Date());
+    });
 
     r.get('/users/:id/language', async (req) => ({ language: await getLanguage(db, userParams.parse(req.params).id) }));
     r.put('/users/:id/language', async (req) => {

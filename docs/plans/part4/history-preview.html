@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Реплика — макет истории</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font: 16px/1.52 system-ui, sans-serif;
+    --ink: #f0f4f6;
+    --muted: #aab7be;
+    --accent: #a2e7ce;
+    --surface: #171c22;
+    --rail: #20272f;
+    --hover: #242e34;
+    --selected: #263b35;
+    --line: #394550;
+    --warn: #ffd7a2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    margin: 0;
+    color: var(--ink);
+    background: radial-gradient(ellipse at 90% 15%, #314742, transparent 63%), #161f28;
+  }
+  button { font: inherit; color: inherit; }
+  button, a { -webkit-tap-highlight-color: transparent; }
+  button { min-height: 38px; cursor: pointer; }
+  a { color: inherit; }
+  :is(button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  :is(h1, h2)[tabindex="-1"]:focus { outline: none; }
+  h1, h2, h3, p, ol, ul { margin: 0; }
+  h1, h2, h3, p { overflow-wrap: anywhere; }
+  h1 { font-size: clamp(1.55rem, 3.1vw, 2.05rem); line-height: 1.18; letter-spacing: -.025em; }
+  h2 { font-size: 1.15rem; line-height: 1.3; }
+  h3 { font-size: .85rem; line-height: 1.35; }
+  .demo, .window { width: min(1100px, calc(100% - 48px)); margin-inline: auto; }
+  .demo {
+    padding: 26px 0 15px;
+    color: #c4d2d6;
+    font-size: .8rem;
+  }
+  .window {
+    margin-bottom: 32px;
+    min-height: 456px;
+    background: var(--surface);
+    border: 1px solid #606c77;
+    border-radius: 13px;
+    box-shadow: 0 26px 60px #0b121b70;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    flex-wrap: wrap;
+    padding: 11px 22px;
+    background: var(--rail);
+    border-bottom: 1px solid var(--line);
+    border-radius: 12px 12px 0 0;
+  }
+  .wordmark { font-size: .95rem; font-weight: 700; }
+  .tabs { display: flex; gap: 5px; }
+  .tabs a { padding: 7px 12px; border-radius: 6px; color: var(--muted); font-size: .82rem; text-decoration: none; }
+  .tabs a:hover { background: var(--hover); color: var(--ink); }
+  .tabs [aria-current] { background: var(--selected); color: var(--accent); }
+  .body { padding: 26px 29px 32px; }
+  .meta { color: var(--muted); font-size: .79rem; }
+  .status { color: var(--warn); font-size: .78rem; }
+  .status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+    padding: 6px 11px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--muted);
+    font-size: .78rem;
+  }
+  .control {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 7px 10px;
+    text-decoration: none;
+    font-size: .83rem;
+  }
+  .control:hover { color: var(--ink); background: var(--hover); }
+  .action { display: inline-block; background: var(--rail); border-color: var(--line); color: var(--ink); }
+  .action:is(:disabled, [aria-disabled="true"]) { cursor: default; color: var(--muted); }
+  .meeting-list { list-style: none; margin-top: 16px; padding: 0; border-top: 1px solid var(--line); }
+  .meeting-list > li { border-bottom: 1px solid var(--line); }
+  .meeting {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 14px;
+    align-items: center;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    padding: 13px 10px;
+    text-align: left;
+  }
+  .meeting :is(strong, .meta) { grid-column: 1; }
+  .meeting .status { grid-column: 2; grid-row: 1 / span 2; }
+  .meeting:hover, .turn:hover { background: var(--hover); }
+  .meeting strong { font-size: .96rem; font-weight: 620; }
+  .heading { margin: 8px 0 18px; }
+  .heading .meta { margin-top: 5px; }
+  .summary { margin-bottom: 20px; }
+  .summary-panel {
+    margin-top: 10px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--rail);
+    font-size: .9rem;
+  }
+  .summary-panel h2 { margin-bottom: 7px; font-size: .98rem; }
+  .summary-panel ul { padding-left: 1.2em; }
+  .summary-panel li + li { margin-top: 4px; }
+  .summary-panel .status, .summary > .status { margin-top: 7px; }
+  .grid { display: grid; grid-template-columns: minmax(195px, .9fr) minmax(0, 2.1fr); gap: 22px; }
+  .questions { border-right: 1px solid var(--line); padding-right: 14px; }
+  .questions h2 { margin: 0 0 7px 8px; font-size: .82rem; }
+  .timeline { list-style: none; padding: 0; }
+  .turn {
+    display: grid;
+    gap: 3px;
+    width: 100%;
+    padding: 8px 9px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    text-align: left;
+    font-size: .86rem;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .turn .meta { font-size: .73rem; }
+  .turn[aria-current] { background: var(--selected); }
+  .turn[aria-current] .meta, .source { color: var(--accent); }
+  .gap { padding: 10px 9px; margin-top: 7px; border-top: 1px solid var(--line); }
+  .reading { min-width: 0; }
+  .reading h2 { margin: 5px 0 16px; }
+  .part + .part { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .part h3 { margin-bottom: 5px; color: var(--muted); }
+  .part .status { color: var(--warn); }
+  .part p, .part ol { font-size: .93rem; }
+  .part p { white-space: pre-wrap; }
+  .part ol { padding-left: 1.3em; }
+  .part li + li { margin-top: 3px; }
+  .empty { max-width: 510px; margin: 60px 0 22px; }
+  .empty p { margin: 8px 0 15px; color: var(--muted); }
+  .narrow-back { display: none; }
+  @media (max-width: 730px) {
+    .demo, .window { width: calc(100% - 24px); }
+    .demo { padding-top: 15px; }
+    .topbar { padding-inline: 13px; gap: 12px; }
+    .body { padding: 19px 15px 24px; }
+    .grid { display: block; }
+    .questions { border-right: 0; padding-right: 0; }
+    [data-step="questions"] .reading,
+    [data-step="answer"] .questions,
+    [data-step="answer"] .meeting-back { display: none; }
+    [data-step="answer"] .narrow-back { display: inline-block; }
+    [data-step="answer"] .heading h1 { font-size: 1.1rem; }
+    .reading h2 { font-size: 1.3rem; }
+    .meeting { grid-template-columns: minmax(0, 1fr); }
+    .meeting .status { grid-column: 1; grid-row: auto; }
+  }
+</style>
+<div class="demo">Макет на тестовых данных</div>
+<main class="window">
+  <header class="topbar">
+    <span class="wordmark">Реплика</span>
+    <nav class="tabs" aria-label="Разделы">
+      <a href="https://www.figma.com/design/oz4WhC2Si3KwwMYfZI0qR3?node-id=12-95">Фокус</a>
+      <a href="#meetings" aria-current="page" id="history-tab">История</a>
+    </nav>
+  </header>
+  <div class="body" id="screen"></div>
+</main>
+<script>
+  const meetings = [
+    {
+      id: 'backend', title: 'Backend-разработчик', meta: '24 ноября · 14:30 · 13 мин',
+      status: 'Часть звука не записана',
+      summary: [
+        'Обсудили измерение p95, поиск задержки по трассировкам и проверку гипотезы на той же нагрузке.',
+        'В ответах причиной роста задержки названо ожидание соединения с базой. Для наблюдения предложен алерт на время ожидания.'
+      ],
+      turns: [
+        {
+          id: 'metrics', meta: '08:32 · Собеседник', question: 'Что вы измеряли сначала?',
+          short: 'Начал с p50, p95 и частоты ошибок.',
+          full: 'Зафиксировал одинаковую нагрузку и отдельно посмотрел клиентские метрики и трассировки.'
+        },
+        {
+          id: 'latency', meta: '12:43 · Собеседник', question: 'Как вы нашли причину роста p95?',
+          short: 'По трассировкам стало видно: задержка росла не в запросах к базе, а в очереди за соединением.',
+          full: [
+            'Сравнил медленные и обычные запросы по этапам.',
+            'Сопоставил p95 и время ожидания соединения в пуле.',
+            'Повторил замер на той же нагрузке, чтобы исключить случайный всплеск.'
+          ]
+        },
+        {
+          id: 'alert', meta: '12:51 · Введён вручную', question: 'Как исключить повтор проблемы?',
+          short: 'Добавить алерт на рост времени ожидания соединения.',
+          full: 'Я бы отслеживал ожидание пула отдельно от общей задержки запроса.',
+          partial: true
+        }
+      ],
+      gap: '12:56 · Часть системного звука не записана', featured: 'latency'
+    },
+    {
+      id: 'analysis', title: 'Системный аналитик', meta: '21 ноября · 11:00 · 26 мин',
+      summary: ['Обсудили состав критериев приёмки: условия, действие, ожидаемый результат и проверяемые исключения.'],
+      turns: [{
+        id: 'criteria', meta: '06:14 · Собеседник', question: 'Что включить в критерии приёмки?',
+        short: 'Условия, действие, ожидаемый результат и проверяемые исключения.',
+        full: 'Сначала описал бы основной сценарий на одном примере, затем добавил случаи, меняющие результат.'
+      }]
+    },
+    {
+      id: 'legacy', title: 'Техническое интервью', meta: '18 ноября · 16:15',
+      summary: ['Обсудили, когда подходит кэширование, а также срок жизни данных и инвалидирование.'],
+      turns: [{
+        id: 'cache', question: 'Когда стоит использовать кэш?',
+        full: 'Когда чтение повторяется, а допустимая задержка обновления известна. Сначала определите срок жизни данных и стратегию инвалидирования.'
+      }]
+    },
+    {
+      id: 'intro', title: 'Знакомство с командой', meta: '15 ноября · 10:00 · 9 мин',
+      turns: []
+    }
+  ];
+  const screen = document.getElementById('screen');
+  const narrow = matchMedia('(max-width: 730px)');
+  const example = new URLSearchParams(location.search);
+  const initialMeeting = meetings.find(meeting => meeting.id === example.get('meeting'));
+  const state = { mode: example.get('state'), meeting: initialMeeting?.id ?? null, turn: null, showAnswer: false };
+  const summaries = new Map();
+
+  function node(tag, className, content) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (content) el.textContent = content;
+    return el;
+  }
+
+  function control(label, act, className = 'control') {
+    const button = node('button', className, label);
+    button.type = 'button';
+    button.addEventListener('click', act);
+    return button;
+  }
+
+  function go(targetMeeting = null, targetTurn = null, focusId = 'page-title', showAnswer = Boolean(targetTurn)) {
+    state.meeting = targetMeeting;
+    state.turn = targetTurn;
+    state.showAnswer = showAnswer;
+    render();
+    document.getElementById(focusId)?.focus();
+  }
+
+  function title(heading) {
+    const title = node('h1', '', heading);
+    title.id = 'page-title';
+    title.tabIndex = -1;
+    return title;
+  }
+
+  function updateMode() {
+    state.mode = null;
+    render();
+    document.getElementById('page-title')?.focus();
+  }
+
+  function addStatus() {
+    if (state.mode !== 'updating') return;
+    const bar = node('div', 'status-bar');
+    const message = node('span', '', 'История обновляется. Сохранённые ответы доступны.');
+    message.setAttribute('role', 'status');
+    bar.append(message, control('Обновить', updateMode));
+    screen.append(bar);
+  }
+
+  function showList() {
+    screen.append(title('Встречи'));
+    const list = node('ul', 'meeting-list');
+    for (const meeting of meetings) {
+      const button = control('', () => go(meeting.id), 'meeting');
+      button.id = 'meeting-' + meeting.id;
+      button.append(node('strong', '', meeting.title), node('span', 'meta', meeting.meta));
+      if (meeting.status) button.append(node('span', 'status', meeting.status));
+      const row = node('li');
+      row.append(button);
+      list.append(row);
+    }
+    screen.append(list);
+  }
+
+  function showUnavailable() {
+    const empty = node('section', 'empty');
+    if (state.mode === 'error') {
+      empty.append(title('Не удалось загрузить историю'),
+        node('p', '', 'Попробуйте загрузить список ещё раз.'),
+        control('Повторить', updateMode, 'control action'));
+    } else {
+      const focus = node('a', 'control action', 'Перейти в «Фокус»');
+      focus.href = document.querySelector('.tabs a').href;
+      empty.append(title('Встреч пока нет'),
+        node('p', '', 'Здесь появятся сохранённые вопросы и ответы после первой встречи.'), focus);
+    }
+    screen.append(empty);
+  }
+
+  function part(label, content, partial = false) {
+    const section = node('section', 'part');
+    section.append(node('h3', partial ? 'status' : '', label));
+    if (Array.isArray(content)) {
+      const list = node('ol');
+      for (const item of content) list.append(node('li', '', item));
+      section.append(list);
+    } else {
+      section.append(node('p', '', content));
+    }
+    return section;
+  }
+
+  function refreshSummary(meeting) {
+    const previous = document.getElementById('meeting-summary');
+    if (previous?.dataset.meeting !== meeting.id) return;
+    const focused = previous.contains(document.activeElement);
+    previous.replaceWith(summaryBlock(meeting));
+    if (focused) document.getElementById('summary-action').focus();
+  }
+
+  function requestSummary(meeting) {
+    const previous = summaries.get(meeting.id);
+    if (!meeting.summary || previous?.status === 'pending' || previous?.status === 'ready') return;
+    summaries.set(meeting.id, { status: 'pending' });
+    refreshSummary(meeting);
+    window.setTimeout(() => {
+      const failed = example.get('summary') === 'error' && !previous;
+      summaries.set(meeting.id, failed ? { status: 'error' } : { status: 'ready', open: true });
+      refreshSummary(meeting);
+    }, 550);
+  }
+
+  function summaryBlock(meeting) {
+    const section = node('section', 'summary');
+    section.id = 'meeting-summary';
+    section.dataset.meeting = meeting.id;
+    section.setAttribute('aria-label', 'Сводка встречи');
+    const entry = summaries.get(meeting.id);
+    let button;
+    if (entry?.status === 'ready') {
+      button = control(entry.open ? 'Скрыть сводку' : 'Открыть сводку', () => {
+        entry.open = !entry.open;
+        refreshSummary(meeting);
+      }, 'control action');
+      button.setAttribute('aria-expanded', String(entry.open));
+      button.setAttribute('aria-controls', 'summary-content');
+      const panel = node('div', 'summary-panel');
+      panel.id = 'summary-content';
+      panel.hidden = !entry.open;
+      const topics = node('ul');
+      for (const topic of meeting.summary) topics.append(node('li', '', topic));
+      panel.append(node('h2', '', 'Сводка встречи'), topics);
+      if (meeting.gap) panel.append(node('p', 'status', 'Сводка не охватывает часть разговора, которая не сохранилась.'));
+      section.append(button, panel);
+    } else {
+      const labels = { pending: 'Готовим сводку…', error: 'Повторить запрос' };
+      button = control(labels[entry?.status] ?? 'Запросить сводку', () => requestSummary(meeting), 'control action');
+      button.disabled = !meeting.summary;
+      if (entry?.status === 'pending') button.setAttribute('aria-disabled', 'true');
+      section.append(button);
+      if (entry?.status === 'error') {
+        const message = node('p', 'status', 'Не удалось подготовить сводку. Вопросы и ответы остаются доступны.');
+        message.setAttribute('role', 'status');
+        section.append(message);
+      }
+    }
+    button.id = 'summary-action';
+    return section;
+  }
+
+  function showMeeting(meeting) {
+    screen.dataset.step = state.showAnswer ? 'answer' : 'questions';
+    const back = control('← К встречам', () => go(null, null, 'meeting-' + meeting.id), 'control meeting-back');
+    const narrowBack = control('← К вопросам', () => go(meeting.id, state.turn, 'turn-' + state.turn, false), 'control narrow-back');
+    const heading = node('header', 'heading');
+    heading.append(title(meeting.title), node('p', 'meta', meeting.meta));
+    screen.append(back, narrowBack, heading, summaryBlock(meeting));
+    if (!meeting.turns.length) {
+      screen.append(node('p', 'meta', 'В этой встрече нет сохранённых вопросов и ответов.'));
+      return;
+    }
+    const chosen = meeting.turns.find(turn => turn.id === (state.turn ?? meeting.featured))
+      ?? meeting.turns[0];
+    const layout = node('div', 'grid');
+    const questions = node('nav', 'questions');
+    questions.setAttribute('aria-label', 'Вопросы встречи');
+    questions.append(node('h2', '', 'Вопросы встречи'));
+    const timeline = node('ul', 'timeline');
+    for (const turn of meeting.turns) {
+      const focusId = 'turn-' + turn.id;
+      const button = control('', () => go(meeting.id, turn.id, narrow.matches ? 'answer-title' : focusId), 'turn');
+      button.id = focusId;
+      if (turn.meta) button.append(node('span', 'meta', turn.meta));
+      button.append(node('span', '', turn.question));
+      if (chosen === turn) button.setAttribute('aria-current', 'true');
+      const row = node('li');
+      row.append(button);
+      timeline.append(row);
+    }
+    if (meeting.gap) timeline.append(node('li', 'gap status', meeting.gap));
+    questions.append(timeline);
+    const reading = node('article', 'reading');
+    const answerTitle = node('h2', '', chosen.question);
+    answerTitle.id = 'answer-title';
+    answerTitle.tabIndex = -1;
+    if (chosen.meta) reading.append(node('p', 'meta source', chosen.meta));
+    reading.append(answerTitle);
+    if (chosen.short) reading.append(part('Короткий ответ', chosen.short));
+    const label = chosen.partial ? 'Ответ не завершён' : chosen.short ? 'Полный ответ' : 'Ответ';
+    reading.append(part(label, chosen.full, chosen.partial));
+    layout.append(questions, reading);
+    screen.append(layout);
+  }
+
+  function render() {
+    screen.replaceChildren();
+    delete screen.dataset.step;
+    if (state.mode === 'error' || state.mode === 'empty') {
+      showUnavailable();
+      return;
+    }
+    addStatus();
+    const meeting = meetings.find(item => item.id === state.meeting);
+    if (meeting) showMeeting(meeting);
+    else showList();
+  }
+
+  document.getElementById('history-tab').addEventListener('click', event => {
+    event.preventDefault();
+    go();
+  });
+  render();
+</script>
+</html>

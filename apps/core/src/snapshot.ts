@@ -57,3 +57,18 @@ export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meeti
     settings: { dualAnswer: set.rows[0]?.dual_answer ?? false },
   };
 }
+
+/** Durable immutable input, including the document versions available at start. */
+export async function buildPinnedSnapshot(db: Pick<Db, 'query'>, userId: string, meetingId: string): Promise<Snapshot & {
+  documents: { id: string; name: string; format: string; digest: string; state: string; fragments: { ordinal: number; text: string }[] }[];
+}> {
+  const snapshot = await buildSnapshot(db, userId, meetingId);
+  const { rows } = await db.query(
+    `select d.id, d.name, d.format, d.digest, d.state,
+       coalesce(jsonb_agg(jsonb_build_object('ordinal', f.ordinal, 'text', f.text) order by f.ordinal)
+         filter (where f.ordinal is not null), '[]'::jsonb) as fragments
+     from documents d left join document_fragments f on f.document_id = d.id
+     where d.user_id = $1 group by d.id order by d.id`, [userId]);
+  return { ...snapshot, documents: rows.map((r) => ({ id: r.id, name: r.name, format: r.format,
+    digest: r.digest, state: r.state, fragments: r.fragments })) };
+}
