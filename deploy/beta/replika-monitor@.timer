@@ -1,0 +1,9 @@
+[Unit]
+Description=Monitor Replika beta (%i) every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target

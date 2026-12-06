@@ -1,5 +1,79 @@
 # Эксплуатация части 1
 
+## 10. Закрытая beta по домену и IP (ghosttalk.tech, 201.50.112.5)
+
+Эта процедура заменяет раздел 1 только для частной beta. Публичный доступ — TCP
+80/443 на Caddy; SSH остаётся по ключу. DNS для `ghosttalk.tech` и `www`
+разрешается в `201.50.112.5`. Caddy обслуживает оба имени с HTTPS-
+сертификатом Certbot, сохраняя IP-сертификат для прямого доступа. Certbot
+работает на хосте, так как контейнеры не имеют исходящего HTTPS-доступа. Core,
+Node, PostgreSQL и metrics не публикуются. На текущем VPS уже
+установлен Compose, настроен cloud-base firewall, а Compose публикует Caddy на
+0.0.0.0:80/443.
+
+Для IP TLS нужен Certbot 5.4+ и Let’s Encrypt shortlived. На сервере Certbot
+5.10; сертификат staging был выпущен перед production, а текущий production
+сертификат `201.50.112.5` действует шесть дней. Сертификатный таймер работает
+каждые шесть часов; deploy hook вызывает `caddy reload --force`, не перезапуская
+контейнер. Доменный production-сертификат `ghosttalk.tech` / `www.ghosttalk.tech`
+действует до 6 марта 2027 года и продлевается тем же таймером. Успешный выпуск
+требует доступности HTTP-01 на TCP 80.
+
+Секреты и параметры Compose хранятся в `/etc/replika/beta.env` (0600), не в git.
+Образы Node/Core собираются вне VPS, доставляются `docker save/load` и закрепляются
+по image ID. На VPS применяется только `--no-build`; `MAX_MEETINGS=5`.
+
+Проверки управления:
+
+```bash
+cd /opt/replika
+docker compose -p replika-beta -f deploy/compose.yml -f deploy/beta/compose.yml \
+  --env-file /etc/replika/beta.env ps
+docker compose -p replika-beta -f deploy/compose.yml -f deploy/beta/compose.yml \
+  --env-file /etc/replika/beta.env exec -T core \
+  node /app/apps/core/dist/src/cli.js catalog sync config/catalog.yaml
+```
+
+Выпуск сертификата вручную (требует root и Certbot 5.4+):
+
+```bash
+deploy/beta/certificate.sh staging --register-unsafely-without-email
+deploy/beta/certificate.sh production --register-unsafely-without-email
+deploy/beta/certificate.sh domain-staging --register-unsafely-without-email
+deploy/beta/certificate.sh domain-production --register-unsafely-without-email
+deploy/beta/certificate.sh renew
+```
+
+Регистрация ACME без email выбрана из-за отсутствия у владельца SMTP-адреса.
+Она не настраивает доставку кодов входа: beta login остаётся закрыт до добавления
+проверенного `SMTP_URL` и `MAIL_FROM` в `/etc/replika/beta.env`.
+
+Linux beta-пакет собран как unsigned `Replika_0.1.13_beta_amd64.deb` и находится
+в локальном build output. Собирать его повторно:
+
+```bash
+cd apps/desktop
+cargo tauri build --config tauri.beta.conf.json --bundles deb
+```
+
+Не распространять локальный пакет: он ссылается на beta IP. Windows-сборка и
+продуктовая приёмка Windows пока невозможны: текущий desktop runtime не реализует
+необходимый захват аудио/скриншотов на Windows.
+
+## 11. Offsite backups and alerts for beta
+
+`deploy/beta/backup-remote.sh` uses restic over HTTPS to S3 or rest-server. Restore
+is isolated and requires `BETA_RESTORE_DB_IMAGE` pinned by digest. Host and external
+monitoring are separate modes of `deploy/beta/monitor.sh`; optional alert delivery
+uses `BETA_ALERT_COMMAND`. Install the supplied systemd units only after configuring
+`/etc/replika/beta-backup.env` and monitor environment files with restic credentials,
+external disk paths/check configuration and an alert command.
+
+The owner confirmed no offsite repository credentials and no alert recipient exist.
+Therefore backup and monitor services are deliberately not enabled, and no real
+remote backup restore or alert has been verified. Do not invite testers until those
+gates are configured and the first remote restore succeeds.
+
 Команды выполняются администратором на Linux-сервере из корня репозитория
 (в примерах `/srv/ia`). Нужны Docker с Compose, Bash, OpenSSL, SSH, GNU tar/coreutils и flock (util-linux).
 Локальная проверка контейнеров описана в [deploy/README.md](../deploy/README.md).

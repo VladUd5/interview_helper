@@ -1,0 +1,55 @@
+# Override for deploy/compose.yml. Relative bind sources resolve from deploy/.
+# Docker Compose >= 2.24.4 is required for !override.
+services:
+  proxy:
+    image: caddy@sha256:${BETA_CADDY_SHA256:?BETA_CADDY_SHA256 is required}
+    environment: !reset {}
+    ports: !override
+      - "0.0.0.0:80:80/tcp"
+      - "0.0.0.0:443:443/tcp"
+    volumes:
+      - type: bind
+        source: ${BETA_CADDYFILE:-./beta/Caddyfile}
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BETA_ACME_DIR:-/var/lib/replika/acme}/webroot
+        target: /var/www/acme
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BETA_ACME_DIR:-/var/lib/replika/acme}/production/config/live
+        target: /etc/letsencrypt/live
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BETA_ACME_DIR:-/var/lib/replika/acme}/production/config/archive
+        target: /etc/letsencrypt/archive
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [edge, beta-desktop]
+  node:
+    build: !reset null
+    image: sha256:${BETA_NODE_SHA256:?BETA_NODE_SHA256 is required}
+    pull_policy: never
+    environment:
+      NODE_ENV: production
+      MAX_MEETINGS: "5"
+      DEBUG_TEXT: "0"
+  core:
+    build: !reset null
+    image: sha256:${BETA_CORE_SHA256:?BETA_CORE_SHA256 is required}
+    pull_policy: never
+    environment:
+      NODE_ENV: production
+      DEV_FIXED_CODE: ""
+    networks: [internal, beta-desktop]
+  db:
+    image: pgvector/pgvector@sha256:${BETA_POSTGRES_SHA256:?BETA_POSTGRES_SHA256 is required}
+networks:
+  beta-desktop:

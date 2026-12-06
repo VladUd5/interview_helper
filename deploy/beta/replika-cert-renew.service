@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew Replika beta IP and domain TLS certificates and reload Caddy
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/opt/replika/deploy/beta/certificate.sh renew

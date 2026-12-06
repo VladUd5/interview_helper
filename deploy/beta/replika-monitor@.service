@@ -1,0 +1,14 @@
+[Unit]
+Description=Check Replika beta (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/replika
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+EnvironmentFile=/etc/replika/beta-monitor-%i.env
+ExecStart=/opt/replika/deploy/beta/monitor.sh %i
+PrivateTmp=true
+UMask=0077
+TimeoutStartSec=3min

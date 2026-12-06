@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Offline acceptance: only Compose rendering and stubbed Certbot/Docker calls.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+digest=$(printf 'a%.0s' {1..64})
+export BETA_NODE_SHA256=$digest BETA_CORE_SHA256=$digest BETA_CADDY_SHA256=$digest BETA_POSTGRES_SHA256=$digest
+export BETA_ACME_DIR="$work/acme"
+cat > "$work/env" <<'ENV'
+DOMAIN=201.50.112.5
+POSTGRES_PASSWORD=fixture
+NODE_SECRET=fixture
+JWT_PRIVATE_KEY=fixture
+NODE_ENV=development
+DEBUG_TEXT=1
+DEV_FIXED_CODE=000000
+MAX_MEETINGS=40
+ENV
+compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-file "$work/env")
+"${compose[@]}" config --format json | node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFileSync } from "node:fs";
+  const { services } = JSON.parse(readFileSync(0, "utf8"));
+  for (const [name, service] of Object.entries(services)) {
+    if (name === "node" || name === "core") {
+      assert.match(service.image, /^sha256:[a-f0-9]{64}$/);
+      assert.equal(service.pull_policy, "never");
+    } else {
+      assert.match(service.image, /@sha256:[a-f0-9]{64}$/);
+    }
+    assert.equal(service.build, undefined);
+    assert.deepEqual((service.ports ?? []).map(port => [port.host_ip, port.published, port.target, port.protocol]),
+      name === "proxy" ? [["0.0.0.0", "80", 80, "tcp"], ["0.0.0.0", "443", 443, "tcp"]] : []);
+  }
+  assert.equal(services.node.environment.MAX_MEETINGS, "5");
+  assert.equal(services.node.environment.DEBUG_TEXT, "0");
+  assert.equal(services.core.environment.NODE_ENV, "production");
+  assert.ok(Object.hasOwn(services.core.networks, "beta-desktop"));
+  assert.ok(Object.hasOwn(services.proxy.networks, "beta-desktop"));
+  assert.ok(!Object.hasOwn(services.proxy.networks, "internal"));
+  assert.ok(services.proxy.volumes.some(volume => volume.source.endsWith("/beta/Caddyfile") && volume.read_only));
+'
+BETA_CADDYFILE=./beta/Caddyfile.bootstrap "${compose[@]}" config | rg -q 'source: .*/beta/Caddyfile.bootstrap$'
+if BETA_NODE_SHA256='' "${compose[@]}" config --quiet 2> "$work/config-error"; then
+  printf '%s\n' 'Missing image digest was accepted.' >&2
+  exit 1
+fi
+rg -q 'BETA_NODE_SHA256' "$work/config-error"
+
+# Certbot normally returns success even if a deploy hook cannot reload Caddy. Exercise that case.
+mkdir "$work/bin"
+cat > "$work/bin/certbot" <<'SH'
+#!/usr/bin/env bash
+set -eu
+printf 'certbot %s\n' "$*" >> "$TEST_LOG"
+[[ $1 != --version ]] || { echo "certbot ${TEST_CERTBOT_VERSION:-5.4.0}"; exit 0; }
+action=$1
+shift
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case ${args[i]} in
+    --config-dir) config_dir=${args[i+1]} ;;
+    --deploy-hook) hook=${args[i+1]} ;;
+    --cert-name) cert_name=${args[i+1]} ;;
+  esac
+done
+lineage="$config_dir/live/${cert_name:-201.50.112.5}"
+case $action in
+  certonly)
+    mkdir -p "$lineage"
+    printf 'first cert\n' > "$lineage/fullchain.pem"
+    ;;
+  renew)
+    if [[ ${TEST_ROTATE_CERT:-0} = 1 ]]; then
+      for renewed in "$config_dir/live/201.50.112.5" "$config_dir/live/ghosttalk.tech"; do
+        if [[ -s $renewed/fullchain.pem ]]; then
+          printf 'renewed cert\n' > "$renewed/fullchain.pem"
+          RENEWED_LINEAGE="$renewed" bash -c "$hook" || true
+        fi
+      done
+    fi
+    ;;
+esac
+SH
+cat > "$work/bin/docker" <<'SH'
+#!/usr/bin/env bash
+set -eu
+printf 'docker %s\n' "$*" >> "$TEST_LOG"
+[[ ${TEST_RELOAD_FAIL:-0} = 0 ]]
+SH
+chmod +x "$work/bin/"*
+export PATH="$work/bin:$PATH" TEST_LOG="$work/log"
+script=deploy/beta/certificate.sh
+if TEST_CERTBOT_VERSION=5.3.0 "$script" staging ops@example.invalid 2> "$work/error"; then
+  exit 1
+fi
+rg -q '5\.4' "$work/error"
+if "$script" production ops@example.invalid 2> "$work/error"; then
+  exit 1
+fi
+rg -q 'staging' "$work/error"
+if "$script" domain-production ops@example.invalid 2> "$work/error"; then
+  exit 1
+fi
+rg -q 'domain staging certificate' "$work/error"
+"$script" staging ops@example.invalid
+"$script" production --register-unsafely-without-email
+"$script" domain-staging ops@example.invalid
+"$script" domain-production --register-unsafely-without-email
+rg -q 'certonly .*--config-dir .*/staging/config .*--webroot .*--preferred-profile shortlived .*--ip-address 201\.50\.112\.5 .*acme-staging-v02\.' "$TEST_LOG"
+rg -q 'certonly .*--config-dir .*/production/config .*--webroot .*--preferred-profile shortlived .*--ip-address 201\.50\.112\.5 .*--register-unsafely-without-email .*acme-v02\.' "$TEST_LOG"
+rg -q 'certonly .*--config-dir .*/staging/config .*--cert-name ghosttalk\.tech .*--webroot .*--domains ghosttalk\.tech .*--domains www\.ghosttalk\.tech .*acme-staging-v02\.' "$TEST_LOG"
+rg -q 'certonly .*--config-dir .*/production/config .*--cert-name ghosttalk\.tech .*--webroot .*--domains ghosttalk\.tech .*--domains www\.ghosttalk\.tech .*--register-unsafely-without-email .*acme-v02\.' "$TEST_LOG"
+"$script" renew
+rg -q 'docker compose .* exec -T proxy caddy reload --force --config /etc/caddy/Caddyfile --adapter caddyfile' "$TEST_LOG"
+count=$(rg -c '^docker ' "$TEST_LOG")
+"$script" renew
+test "$(rg -c '^docker ' "$TEST_LOG")" = "$count"
+if TEST_ROTATE_CERT=1 TEST_RELOAD_FAIL=1 "$script" renew; then
+  printf '%s\n' 'Caddy reload failure was ignored.' >&2
+  exit 1
+fi
+"$script" renew
+count_after_retry=$(rg -c '^docker ' "$TEST_LOG")
+test "$count_after_retry" -gt "$count"
+"$script" renew
+test "$(rg -c '^docker ' "$TEST_LOG")" = "$count_after_retry"
+printf '%s\n' 'Beta edge offline acceptance passed'

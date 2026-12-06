@@ -1,0 +1,16 @@
+[Unit]
+Description=Store an encrypted offsite Replika beta backup
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/replika
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+EnvironmentFile=/etc/replika/beta-backup.env
+ExecStart=/opt/replika/deploy/beta/backup-remote.sh
+PrivateTmp=true
+UMask=0077
+TimeoutStartSec=2h
+KillMode=control-group
+TimeoutStopSec=45s

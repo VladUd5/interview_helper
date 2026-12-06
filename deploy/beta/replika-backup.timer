@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily encrypted offsite backup of the Replika beta
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

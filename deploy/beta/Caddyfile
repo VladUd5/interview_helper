@@ -1,0 +1,67 @@
+{
+	auto_https disable_redirects
+	# Clients connecting to an IP do not send SNI.
+	default_sni 201.50.112.5
+	servers {
+		protocols h1 h2
+	}
+}
+
+(app_routes) {
+	@grpc {
+		header Content-Type application/grpc*
+		path /interview.InterviewService/* /assistant.v1.MeetingService/*
+	}
+	handle @grpc {
+		reverse_proxy h2c://node:50051 {
+			flush_interval -1
+		}
+	}
+	handle /api/v1/* {
+		reverse_proxy node:8080
+	}
+	handle /desktop/v1/* {
+		reverse_proxy core:8090
+	}
+	handle {
+		respond 404
+	}
+}
+
+http://201.50.112.5 {
+	@acme {
+		method GET HEAD
+		path /.well-known/acme-challenge/*
+	}
+	handle @acme {
+		root * /var/www/acme
+		file_server
+	}
+	handle {
+		redir https://201.50.112.5{uri} 308
+	}
+}
+
+http://ghosttalk.tech, http://www.ghosttalk.tech {
+	@acme {
+		method GET HEAD
+		path /.well-known/acme-challenge/*
+	}
+	handle @acme {
+		root * /var/www/acme
+		file_server
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+https://201.50.112.5 {
+	tls /etc/letsencrypt/live/201.50.112.5/fullchain.pem /etc/letsencrypt/live/201.50.112.5/privkey.pem
+	import app_routes
+}
+
+ghosttalk.tech, www.ghosttalk.tech {
+	tls /etc/letsencrypt/live/ghosttalk.tech/fullchain.pem /etc/letsencrypt/live/ghosttalk.tech/privkey.pem
+	import app_routes
+}

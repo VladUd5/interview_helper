@@ -10,22 +10,28 @@ exec 9>"$backup_dir/.backup.lock"
 flock -n 9 || { echo 'Another backup is running' >&2; exit 1; }
 work=$(mktemp -d "$backup_dir/.working.XXXXXXXX")
 temp_db="ia_backup_$(date -u +%s)_${RANDOM}_${RANDOM}"
-db_created=false
+db_attempted=false
 cleanup() {
   local status=$?
   trap - EXIT
-  if $db_created; then ia_db dropdb --if-exists "$temp_db" >/dev/null || status=1; fi
+  if $db_attempted; then ia_db dropdb --if-exists "$temp_db" >/dev/null || status=1; fi
   rm -rf -- "$work"
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # The archive's row counts come from this dump, never from a newer live snapshot.
 "${compose[@]}" exec -T db sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-acl' > "$work/database.dump"
+db_attempted=true
 ia_db createdb -T template0 "$temp_db"
-db_created=true
 ia_db pg_restore --no-owner --no-acl --exit-on-error -d "$temp_db" < "$work/database.dump"
 ia_counts "$temp_db" > "$work/counts.tsv"
 "${compose[@]}" exec -T core sh -c 'exec tar -czf - -C "$FILES_DIR" .' > "$work/files.tar.gz"
+if [[ ${BETA_BACKUP_VALIDATE_FILES:-0} == 1 ]]; then
+  ia_db psql -X -A -t -F $'\t' -v ON_ERROR_STOP=1 -d "$temp_db" -c 'select key, size from files order by key' > "$work/files.tsv"
+  "$IA_ROOT/deploy/beta/backup-files.sh" "$work/files.tsv" "$work/files.tar.gz" --filter-extras
+fi
 (cd "$work" && sha256sum database.dump files.tar.gz counts.tsv > SHA256SUMS)
 name="ia-backup-$(date -u +%Y%m%dT%H%M%S.%NZ)-${work##*.}.tar.gz"
 tar -czf "$work/archive.partial" -C "$work" database.dump files.tar.gz counts.tsv SHA256SUMS

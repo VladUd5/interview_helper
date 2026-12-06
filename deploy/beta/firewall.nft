@@ -1,0 +1,27 @@
+# For the inventoried VPS 201.50.112.5, WAN interface eth0.
+# Replaces only cloud_base; never flush Docker-managed tables or the whole ruleset.
+# Validate with nft --check --file before replacing /etc/cloud-base/firewall.nft.
+table inet cloud_base
+flush table inet cloud_base
+table inet cloud_base {
+    chain input {
+        type filter hook input priority -10; policy drop;
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        udp sport 67 udp dport 68 accept
+        udp sport 547 udp dport 546 accept
+        tcp dport 22 accept
+        iifname "eth0" ip daddr 201.50.112.5 tcp dport { 80, 443 } accept
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        # Docker DNAT: permit only the two published Caddy TCP ports on this IP.
+        iifname "eth0" ct status dnat meta l4proto tcp ct original ip daddr 201.50.112.5 ct original proto-dst { 80, 443 } tcp dport { 80, 443 } accept
+        # Negated state checks need an explicit set, otherwise nft compares the
+        # combined state bitmask and drops valid established container replies.
+        iifname "eth0" ct state != { established, related } drop
+    }
+}

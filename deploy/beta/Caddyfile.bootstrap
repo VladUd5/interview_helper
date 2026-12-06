@@ -1,0 +1,17 @@
+{
+	auto_https off
+}
+
+http://201.50.112.5 {
+	@acme {
+		method GET HEAD
+		path /.well-known/acme-challenge/*
+	}
+	handle @acme {
+		root * /var/www/acme
+		file_server
+	}
+	handle {
+		redir https://201.50.112.5{uri} 308
+	}
+}

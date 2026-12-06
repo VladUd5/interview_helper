@@ -15,4 +15,4 @@ if [[ "$(uname -s)" == Linux ]]; then
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror platform/linux/screenshot.c \
     -o packaging/resources/replika-snapshot "${shot_flags[@]}"
 fi
-node runtime/build.mjs
+node runtime/build.mjs "$@"

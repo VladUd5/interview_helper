@@ -1,0 +1,5 @@
+{
+  "build": {
+    "beforeBuildCommand": "bash desktop/packaging/prepare.sh --beta"
+  }
+}

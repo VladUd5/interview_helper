@@ -4,6 +4,10 @@ import { linuxAvailableSources, linuxAudioLevel, streamLinuxAudio } from '../../
 import { AudioTrack } from '../../../tools/testclient/src/native-audio.js';
 import { AccountApi, PublicError, loopback } from './http.js';
 
+// Defined by the sidecar build; source-mode runs keep the normal local configuration.
+declare const __REPLIKA_BETA_HOST__: string | undefined;
+const betaHost = typeof __REPLIKA_BETA_HOST__ === 'string' ? __REPLIKA_BETA_HOST__ : undefined;
+
 type Args = Record<string, unknown>;
 type Request = { id: string; op: string; args?: Args };
 type Event = { id: string; event: 'chunk' | 'result' | 'error'; value: unknown };
@@ -92,6 +96,11 @@ export class DesktopRuntime {
   private readonly connection: NativeConnectionOptions;
 
   constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
+    if (betaHost) {
+      this.connection = { addr: `${betaHost}:443`, secure: true };
+      this.api = new AccountApi(`https://${betaHost}`);
+      return;
+    }
     const addr = env.IA_DESKTOP_NODE_ADDR ?? '127.0.0.1:50051';
     const rawHost = /^(\[[^\]]+\]|[^:]+):\d+$/.exec(addr)?.[1] ?? '';
     const tls = env.IA_DESKTOP_NODE_TLS;
@@ -413,6 +422,8 @@ function emit(event: Event): void {
   if (process.stdout.writableLength > 1024 * 1024) { stop(); return; }
   process.stdout.write(JSON.stringify(event) + '\n');
 }
+// An inherited Node development setting must not turn off HTTPS verification in the beta.
+if (betaHost) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 try { runtime = new DesktopRuntime(emit); }
 catch {
   // Do not include environment, paths, addresses, token or raw exception diagnostics.
