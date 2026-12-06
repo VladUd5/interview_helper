@@ -188,49 +188,75 @@
         <h2 id="focus-settings-heading">Настройки</h2>
         <button class="quiet" type="submit">Закрыть</button>
       </form>
-      <div class="settings-fields">
-        <label>Последний вопрос
-          <select id="last-binding"><option value="Shift">Ctrl+Shift+1</option><option value="Alt">Ctrl+Alt+1</option></select>
-        </label>
-        <label>Снимок области
-          <select id="shot-binding"><option value="Shift">Ctrl+Shift+2</option><option value="Alt">Ctrl+Alt+2</option></select>
-        </label>
-        <label>Вид окна
-          <select id="focus-layout"><option value="compact">Компактный</option><option value="expanded">Развёрнутый</option></select>
-        </label>
-        <label>Размер текста
-          <select id="focus-font"><option value="13">13</option><option value="15">15</option><option value="17">17</option><option value="19">19</option></select>
-        </label>
-        <label>Видимость фона
-          <input id="focus-background" type="range" min="0" max="100" step="1" value="96">
-        </label>
-        <label>Видимость ответа
-          <input id="focus-text-visibility" type="range" min="0" max="100" step="1" value="100">
-        </label>
-        <label class="settings-check"><input id="focus-recent" type="checkbox"> Показывать последнюю реплику</label>
-        <label class="settings-check"><input id="attach-screenshot" type="checkbox"> Не отправлять снимок сразу</label>
-      </div>
-      <h3>Модели для следующей встречи</h3>
-      <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
-      <div class="settings-fields">
-        <label>Текст
-          <select id="text-model" disabled aria-describedby="models-feedback"></select>
-        </label>
-        <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
-        <label>Снимок
-          <select id="vision-model" disabled aria-describedby="vision-model-latency models-feedback"></select>
-        </label>
-        <p id="vision-model-latency" class="muted" hidden></p>
-        <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
-      </div>
-      <p id="vision-model-note" class="muted" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>
-      <p id="models-feedback" role="status"></p>
-      <div class="row settings-actions">
-        <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
-        <button id="refresh-context" type="button">Обновить контекст с сайта</button>
-        <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
-      </div>
-      <p id="settings-feedback" role="status"></p>
+      <section class="settings-section" aria-labelledby="appearance-heading">
+        <h3 id="appearance-heading">Оформление</h3>
+        <div class="settings-fields">
+          <label>Цветовая тема
+            <select id="appearance-theme">
+              <option value="graphite">Графитовая</option>
+              <option value="light">Светлая</option>
+              <option value="high-contrast">Высокий контраст</option>
+            </select>
+          </label>
+          <label>Вид окна
+            <select id="focus-layout"><option value="compact">Компактный</option><option value="expanded">Развёрнутый</option></select>
+          </label>
+          <label>Размер текста
+            <select id="focus-font"><option value="13">13</option><option value="15">15</option><option value="17">17</option><option value="19">19</option></select>
+          </label>
+          <div class="visibility-setting">
+            <label for="focus-background">Видимость фона</label>
+            <input id="focus-background" type="range" min="0" max="100" step="1" value="96" aria-describedby="visibility-hint">
+            <output id="focus-background-value" for="focus-background" aria-live="off">96%</output>
+          </div>
+          <div class="visibility-setting">
+            <label for="focus-text-visibility">Видимость ответа</label>
+            <input id="focus-text-visibility" type="range" min="0" max="100" step="1" value="100" aria-describedby="visibility-hint">
+            <output id="focus-text-visibility-value" for="focus-text-visibility" aria-live="off">100%</output>
+          </div>
+          <p id="visibility-hint" class="muted">Снижение видимости может ухудшить читаемость. Кнопки и сообщения о состоянии остаются видимыми.</p>
+          <button id="reset-appearance" type="button">Сбросить оформление</button>
+          <label class="settings-check"><input id="focus-recent" type="checkbox"> Показывать последнюю реплику</label>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="meeting-settings-heading">
+        <h3 id="meeting-settings-heading">Управление встречей</h3>
+        <div class="settings-fields">
+          <label>Последний вопрос
+            <select id="last-binding"><option value="Shift">Ctrl+Shift+1</option><option value="Alt">Ctrl+Alt+1</option></select>
+          </label>
+          <label>Снимок области
+            <select id="shot-binding"><option value="Shift">Ctrl+Shift+2</option><option value="Alt">Ctrl+Alt+2</option></select>
+          </label>
+          <label class="settings-check"><input id="attach-screenshot" type="checkbox"> Не отправлять снимок сразу</label>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="models-heading">
+        <h3 id="models-heading">Модели для следующей встречи</h3>
+        <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
+        <div class="settings-fields">
+          <label>Текст
+            <select id="text-model" disabled aria-describedby="models-feedback"></select>
+          </label>
+          <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
+          <label>Снимок
+            <select id="vision-model" disabled aria-describedby="vision-model-latency models-feedback"></select>
+          </label>
+          <p id="vision-model-latency" class="muted" hidden></p>
+          <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
+        </div>
+        <p id="vision-model-note" class="muted" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>
+        <p id="models-feedback" role="status"></p>
+      </section>
+      <section class="settings-section" aria-labelledby="account-actions-heading">
+        <h3 id="account-actions-heading">Аккаунт и справка</h3>
+        <div class="row settings-actions">
+          <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
+          <button id="refresh-context" type="button">Обновить контекст с сайта</button>
+          <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
+        </div>
+        <p id="settings-feedback" role="status"></p>
+      </section>
     </dialog>
   </section>
 </template>

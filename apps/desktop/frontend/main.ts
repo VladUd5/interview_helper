@@ -1,3 +1,4 @@
+import { DEFAULT_APPEARANCE, normalizeAppearance, normalizeVisibility } from "./appearance.js";
 import { bindFocusGuide } from "./guide.js";
 import { mountHistoryReview, type HistoryReview, type ReviewSource } from "./history-review.js";
 
@@ -66,7 +67,6 @@ const nav = byId("navigation");
 const focusTopbar = byId("focus-topbar");
 const windowActions = byId<HTMLDetailsElement>("window-actions");
 const focusPreferenceKey = "replika.focus.v1";
-const focusFonts = ["13", "15", "17", "19"];
 const focusShortcuts = [
   { button: "ask-last", label: "last-key", setting: "last-binding", action: "ответить на последний вопрос", digit: "1" },
   { button: "snapshot", label: "capture-key", setting: "shot-binding", action: "сделать снимок области", digit: "2" },
@@ -160,9 +160,7 @@ function readFocusPreferences() {
     "last-binding": stored?.shortcuts?.["last-binding"] === "Alt" ? "Alt" : "Shift",
     "shot-binding": stored?.shortcuts?.["shot-binding"] === "Alt" ? "Alt" : "Shift",
   };
-  return { expanded: stored?.expanded === true, font: focusFonts.includes(stored?.font) ? stored.font : "15",
-    background: Number.isInteger(stored?.background) && stored.background >= 0 && stored.background <= 100 ? stored.background : 96,
-    textVisibility: Number.isInteger(stored?.textVisibility) && stored.textVisibility >= 0 && stored.textVisibility <= 100 ? stored.textVisibility : 100,
+  return { ...normalizeAppearance(stored), expanded: stored?.expanded === true,
     recent: stored?.recent !== false, attachScreenshot: stored?.attachScreenshot === true, shortcuts };
 }
 
@@ -173,6 +171,7 @@ function saveFocusPreferences(): void {
 
 function drawFocusPreferences(): void {
   const layout = focusPreferences.expanded ? "expanded" : "compact";
+  document.documentElement.dataset.theme = focusPreferences.theme;
   document.documentElement.dataset.focusLayout = layout;
   document.documentElement.dataset.focusFont = focusPreferences.font;
   document.documentElement.style.setProperty("--focus-background", `${focusPreferences.background}%`);
@@ -180,9 +179,12 @@ function drawFocusPreferences(): void {
   byId("size").textContent = focusPreferences.expanded ? "Свернуть" : "Развернуть";
   if (!document.getElementById("focus-settings")) return;
   byId<HTMLSelectElement>("focus-layout").value = layout;
+  byId<HTMLSelectElement>("appearance-theme").value = focusPreferences.theme;
   byId<HTMLSelectElement>("focus-font").value = focusPreferences.font;
   byId<HTMLInputElement>("focus-background").value = String(focusPreferences.background);
   byId<HTMLInputElement>("focus-text-visibility").value = String(focusPreferences.textVisibility);
+  byId<HTMLOutputElement>("focus-background-value").value = `${focusPreferences.background}%`;
+  byId<HTMLOutputElement>("focus-text-visibility-value").value = `${focusPreferences.textVisibility}%`;
   byId<HTMLInputElement>("focus-recent").checked = focusPreferences.recent;
   byId<HTMLInputElement>("attach-screenshot").checked = focusPreferences.attachScreenshot;
   byId("transcript-panel").hidden = !focusPreferences.expanded;
@@ -1026,17 +1028,20 @@ function bindFocusSettings(): void {
   drawModelProfiles();
   const layout = byId<HTMLSelectElement>("focus-layout");
   layout.onchange = () => void changeWindowMode(layout.value === "expanded");
-  const font = byId<HTMLSelectElement>("focus-font");
-  font.onchange = () => {
-    if (!focusFonts.includes(font.value)) return;
-    focusPreferences.font = font.value;
+  function applyAppearance(value: unknown): void {
+    Object.assign(focusPreferences, normalizeAppearance(value));
     saveFocusPreferences();
     drawFocusPreferences();
-  };
+  }
+  const theme = byId<HTMLSelectElement>("appearance-theme");
+  theme.onchange = () => applyAppearance({ ...focusPreferences, theme: theme.value });
+  const font = byId<HTMLSelectElement>("focus-font");
+  font.onchange = () => applyAppearance({ ...focusPreferences, font: font.value });
+  byId("reset-appearance").onclick = () => applyAppearance(DEFAULT_APPEARANCE);
   for (const [id, key] of [["focus-background", "background"], ["focus-text-visibility", "textVisibility"]] as const) {
     const input = byId<HTMLInputElement>(id);
     input.oninput = () => {
-      focusPreferences[key] = Number(input.value);
+      focusPreferences[key] = normalizeVisibility(input.valueAsNumber, DEFAULT_APPEARANCE[key]);
       saveFocusPreferences();
       drawFocusPreferences();
     };
@@ -2386,10 +2391,10 @@ byId("click-through").onclick = async () => {
   }
 };
 byId("quit").onclick = () => void core.invoke("quit");
+drawFocusPreferences();
 await event.listen<Privacy>("privacy-state", ({ payload }) => updatePrivacy(payload));
 await event.listen<InputState>("input-state", ({ payload }) => drawInputState(payload));
 await event.listen<WindowMode>("window-mode", ({ payload }) => setWindowPreference(payload));
-drawFocusPreferences();
 if (focusPreferences.expanded) await changeWindowMode(true);
 drawInputState(await core.invoke<InputState>("input_state"));
 const initial = await core.invoke<Privacy & { modeRevision?: number; fitTicket?: number }>("privacy_state");

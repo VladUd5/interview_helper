@@ -12,14 +12,14 @@
   padding: 0;
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: 11px;
+  border-radius: 8px;
   color: var(--ink);
-  background: #191f26;
+  background: var(--rail);
   font-size: 13px;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.focus-guide-dialog::backdrop { background: #0c131ac2; }
+.focus-guide-dialog::backdrop { background: var(--backdrop); }
 .focus-guide-heading {
   display: flex;
   align-items: center;
@@ -45,6 +45,6 @@
 .focus-guide-answer p { margin: 4px 0 10px; }
 .focus-guide-actions { padding: 10px 13px; border-top: 1px solid var(--line); }
 .focus-guide-dialog :focus-visible, .focus-guide-offer :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
