@@ -1,0 +1,51 @@
+# Beta VPS: requires GetAPI Trade credentials on Node. Keep alongside the
+# OpenRouter catalog so changing the beta provider does not alter other installs.
+defaults:
+  speech: deepgram-nova-3
+  text: getapi-claude-sonnet-55
+  vision: getapi-vision-claude-sonnet-55
+  fast: getapi-claude-sonnet-55
+models:
+  - {key: deepgram-nova-3, kind: speech, provider: deepgram, model: nova-3, title: Deepgram Nova 3}
+  - key: getapi-claude-sonnet-55
+    kind: text
+    provider: getapi
+    model: claude-sonnet-5-5
+    title: Claude Sonnet 5.5 · GetAPI
+    firstTokenDeadlineMs: 10000
+    fallbacks: [getapi-claude-opus-55, getapi-gpt-luna]
+  - key: getapi-claude-opus-55
+    kind: text
+    provider: getapi
+    model: claude-opus-5-5
+    title: Claude Opus 5.5 · GetAPI
+    firstTokenDeadlineMs: 12000
+    fallbacks: [getapi-claude-sonnet-55, getapi-gpt-luna]
+  - key: getapi-gpt-luna
+    kind: text
+    provider: getapi
+    model: gpt-6-luna
+    title: GPT-6 Luna · GetAPI
+    firstTokenDeadlineMs: 16000
+    fallbacks: [getapi-claude-sonnet-55, getapi-claude-opus-55]
+  - key: getapi-vision-claude-sonnet-55
+    kind: vision
+    provider: getapi
+    model: claude-sonnet-5-5
+    title: Claude Sonnet 5.5 · GetAPI
+    firstTokenDeadlineMs: 10000
+    fallbacks: [getapi-vision-claude-opus-55, getapi-vision-gpt-luna]
+  - key: getapi-vision-claude-opus-55
+    kind: vision
+    provider: getapi
+    model: claude-opus-5-5
+    title: Claude Opus 5.5 · GetAPI
+    firstTokenDeadlineMs: 12000
+    fallbacks: [getapi-vision-claude-sonnet-55, getapi-vision-gpt-luna]
+  - key: getapi-vision-gpt-luna
+    kind: vision
+    provider: getapi
+    model: gpt-6-luna
+    title: GPT-6 Luna · GetAPI
+    firstTokenDeadlineMs: 16000
+    fallbacks: [getapi-vision-claude-sonnet-55, getapi-vision-claude-opus-55]

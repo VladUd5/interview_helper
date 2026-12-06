@@ -70,6 +70,7 @@
           </div>
         </div>
         <div class="row focus-meeting-actions">
+          <button id="open-meeting-models" class="quiet" type="button" aria-haspopup="dialog" aria-controls="focus-settings" hidden>Модели</button>
           <button id="start-meeting" class="primary" type="button" hidden>Начать встречу</button>
           <button id="resume-meeting" class="primary" type="button" hidden>Продолжить встречу</button>
           <button id="replace-meeting" type="button" hidden>Начать новую встречу</button>
@@ -239,7 +240,7 @@
         </div>
       </section>
       <section class="settings-section" aria-labelledby="models-heading">
-        <h3 id="models-heading">Модели для следующей встречи</h3>
+        <h3 id="models-heading" tabindex="-1">Модели для следующей встречи</h3>
         <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
         <div class="settings-fields">
           <label>Распознавание речи

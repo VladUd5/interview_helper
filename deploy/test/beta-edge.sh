@@ -17,6 +17,7 @@ NODE_ENV=development
 DEBUG_TEXT=1
 DEV_FIXED_CODE=000000
 PROVIDER_OPENROUTER_KEY=fixture-openrouter
+PROVIDER_GETAPI_KEY=fixture-getapi
 REVIEW_WORKER_SECRET=fixture-review
 MAX_MEETINGS=40
 ENV
@@ -42,6 +43,11 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.equal(services.node.environment.PROVIDER_OPENROUTER_URL, "https://openrouter.ai/api/v1");
   assert.equal(services.node.environment.PROVIDER_OPENROUTER_KEY, "fixture-openrouter");
   assert.ok(!Object.hasOwn(services.core.environment, "PROVIDER_OPENROUTER_KEY"));
+  assert.equal(services.node.environment.PROVIDER_GETAPI_URL, "https://api.getapi.trade/v1");
+  assert.equal(services.node.environment.PROVIDER_GETAPI_KEY, "fixture-getapi");
+  for (const service of [services.core, services.db, services.proxy]) {
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "PROVIDER_GETAPI_KEY"));
+  }
   assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
   assert.ok(Object.hasOwn(services.core.networks, "beta-desktop"));

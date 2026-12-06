@@ -525,6 +525,7 @@ function drawFocus(): void {
   setStatus("meeting-state", !active ? "Проверяем текущую встречу…"
     : !meeting ? "Готово к текстовой встрече"
     : meeting.canContinue ? "Встреча идёт" : "Встреча активна, но безопасное продолжение недоступно");
+  byId("open-meeting-models").hidden = !active || Boolean(meeting);
   byId("start-meeting").hidden = Boolean(!context || !active || meeting);
   byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending || contextBusy || !contextReady;
   byId<HTMLButtonElement>("confirm-replace").disabled = modelSavePending || contextBusy || !contextReady || !context;
@@ -1059,12 +1060,19 @@ function bindToolbarTooltips(): void {
 
 function bindFocusSettings(): void {
   const dialog = byId<HTMLDialogElement>("focus-settings");
-  byId("open-settings").onclick = () => {
+  function openSettings(section?: HTMLElement): void {
     feedback("");
     byId("settings-feedback").textContent = "";
     dialog.showModal();
+    dialog.scrollTop = 0;
+    if (section) {
+      section.focus({ preventScroll: true });
+      section.scrollIntoView({ block: "start" });
+    }
     void loadModelProfiles();
-  };
+  }
+  byId("open-settings").onclick = () => openSettings();
+  byId("open-meeting-models").onclick = () => openSettings(byId("models-heading"));
   for (const kind of ["speech", "text", "vision"] as const) {
     byId<HTMLSelectElement>(`${kind}-model`).onchange = () => drawModelSave(kind);
     byId(`save-${kind}-model`).onclick = () => void saveModelProfile(kind);
