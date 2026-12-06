@@ -154,6 +154,8 @@ describe('К2: история и лента в PostgreSQL', () => {
     const settings = await get('/settings', a.cookie);
     expect(settings.headers['cache-control']).toBe('no-store');
     expect(settings.json()).toMatchObject({ context, choices });
+    expect(settings.json().defaults).toMatchObject({ speech: expect.any(String), text: expect.any(String), vision: expect.any(String), fast: expect.any(String) });
+    expect(settings.json().models.find((model: { key: string }) => model.key === 'fake-fast')).toMatchObject({ fallbacks: expect.any(Array) });
     expect(settings.json().models).not.toContainEqual(expect.objectContaining({ key: 'fake-vision-3' }));
     expect((await get('/settings', b.cookie)).json()).toMatchObject({
       context: { text: '', terms: [] }, choices: { speech: null, text: null, vision: null },
@@ -193,9 +195,9 @@ describe('К2: история и лента в PostgreSQL', () => {
     const list = (await get('/documents', a.cookie)).json().documents;
     expect(list).toEqual(expect.arrayContaining([expect.objectContaining({ id, state: 'ready' }), expect.objectContaining({ id: broken, state: 'failed' })]));
     expect(list).toHaveLength(3);
-    expect((await search(a.cookie, 'Quartz glossary')).json()).toEqual({ fragments: ['Quartz glossary'] });
-    expect((await search(a.cookie, 'Velvet archive')).json()).toEqual({ fragments: ['Velvet archive'] });
-    expect((await search(b.cookie, 'Velvet archive')).json()).toEqual({ fragments: ['Velvet cabinet'] });
+    expect((await search(a.cookie, 'Quartz glossary')).json()).toMatchObject({ fragments: ['Quartz glossary'] });
+    expect((await search(a.cookie, 'Velvet archive')).json()).toMatchObject({ fragments: ['Velvet archive'], results: [{ text: 'Velvet archive', documentId: id, name: 'my.pdf' }] });
+    expect((await search(b.cookie, 'Velvet archive')).json()).toMatchObject({ fragments: ['Velvet cabinet'], results: [{ text: 'Velvet cabinet', name: 'notes.md' }] });
     const meetingId = await meeting(b.userId, 'Документы');
     const service = (secret?: string) => core.app.inject({ method: 'POST', url: '/service/document-search',
       headers: secret ? { 'x-node-secret': secret } : {}, payload: { meetingId, query: 'Velvet archive' } });
@@ -203,7 +205,7 @@ describe('К2: история и лента в PostgreSQL', () => {
     expect((await service(SECRET)).json()).toEqual({ fragments: ['Velvet cabinet'] });
     expect((await deleteDoc(b.cookie, id)).statusCode).toBe(404);
     expect((await deleteDoc(a.cookie, id)).statusCode).toBe(200);
-    expect((await search(a.cookie, 'Velvet archive')).json()).toEqual({ fragments: [] });
+    expect((await search(a.cookie, 'Velvet archive')).json()).toMatchObject({ fragments: [], results: [] });
     expect(logs.join('\n')).not.toMatch(/Velvet archive|Quartz glossary/);
   });
 
@@ -225,6 +227,9 @@ describe('К2: история и лента в PostgreSQL', () => {
     expect(await reviewNextMeeting(core.db, fakeReview, signal, now)).toBe(true);
     expect(await reviewNextMeeting(core.db, async () => { throw Error('test failure'); }, signal, now)).toBe(true);
     expect(await reviewNextMeeting(core.db, fakeReview, signal, now)).toBe(false);
+    expect((await get('/meetings/' + successful + '/events', a.cookie)).json()).toMatchObject({
+      demoReview: { source: 'test', questions: [{ question: 'вопрос', answer: null }] },
+    });
     expect((await get('/meetings/' + successful, a.cookie)).json()).toMatchObject({
       meeting: { reviewStatus: 'ready' }, review: { source: 'test', questions: [{ question: 'вопрос', answer: null }] },
     });

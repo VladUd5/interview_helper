@@ -20,6 +20,8 @@ pub enum Operation {
     ConfirmCode,
     SignOut,
     Context,
+    Contexts,
+    ContextActivate,
     Models,
     ModelsSet,
     History,

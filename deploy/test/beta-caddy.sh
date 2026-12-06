@@ -12,10 +12,12 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work/webroot/.well-known/acme-challenge" "$work/live/$ip"
+mkdir -p "$work/webroot/.well-known/acme-challenge" "$work/live/$ip" "$work/live/ghosttalk.tech"
 printf 'example-token' > "$work/webroot/.well-known/acme-challenge/probe"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$ip" -addext "subjectAltName=IP:$ip" \
   -keyout "$work/live/$ip/privkey.pem" -out "$work/live/$ip/fullchain.pem" 2>/dev/null
+
+cp "$work/live/$ip/fullchain.pem" "$work/live/$ip/privkey.pem" "$work/live/ghosttalk.tech/"
 
 start_proxy() {
   container=$(docker run -d --pull=never --publish 127.0.0.1::80 --publish 127.0.0.1::443 \
@@ -44,12 +46,12 @@ container=
 
 start_proxy Caddyfile
 assert_http
-for path in /healthz /metrics /internal/catalog; do
+for path in /healthz /metrics /internal/catalog /internal/review-worker/claim /service/document-search /cabinet-other; do
   test "$("${https[@]}" -o /dev/null -w '%{http_code}' "https://$ip$path")" = 404
   test "$("${https[@]}" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/grpc' "https://$ip$path")" = 404
 done
 # A 502 is expected: these paths reach a proxy handler, but no backend is running.
-for path in /api/v1/audio/capabilities /desktop/v1/history; do
+for path in /api/v1/audio/capabilities /desktop/v1/history /cabinet /cabinet/ /cabinet/app.js /cabinet/style.css /cabinet/api/me; do
   test "$("${https[@]}" -o /dev/null -w '%{http_code}' "https://$ip$path")" = 502
 done
 for path in /interview.InterviewService/StreamAudio /assistant.v1.MeetingService/StreamAudio; do

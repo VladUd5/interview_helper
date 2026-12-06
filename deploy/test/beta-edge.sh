@@ -16,6 +16,8 @@ JWT_PRIVATE_KEY=fixture
 NODE_ENV=development
 DEBUG_TEXT=1
 DEV_FIXED_CODE=000000
+PROVIDER_OPENROUTER_KEY=fixture-openrouter
+REVIEW_WORKER_SECRET=fixture-review
 MAX_MEETINGS=40
 ENV
 compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-file "$work/env")
@@ -37,6 +39,11 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.equal(services.node.environment.MAX_MEETINGS, "5");
   assert.equal(services.node.environment.DEBUG_TEXT, "0");
   assert.equal(services.core.environment.NODE_ENV, "production");
+  assert.equal(services.node.environment.PROVIDER_OPENROUTER_URL, "https://openrouter.ai/api/v1");
+  assert.equal(services.node.environment.PROVIDER_OPENROUTER_KEY, "fixture-openrouter");
+  assert.ok(!Object.hasOwn(services.core.environment, "PROVIDER_OPENROUTER_KEY"));
+  assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
+  assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
   assert.ok(Object.hasOwn(services.core.networks, "beta-desktop"));
   assert.ok(Object.hasOwn(services.proxy.networks, "beta-desktop"));
   assert.ok(!Object.hasOwn(services.proxy.networks, "internal"));

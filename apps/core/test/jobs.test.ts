@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Db } from '../src/db.js';
 import { allowEmail, requestCode } from '../src/auth/codes.js';
 import { parseCatalog, syncCatalog } from '../src/catalog.js';
+import { listDocuments, uploadDocument } from '../src/documents.js';
 import { openMeeting } from '../src/meetings.js';
 import { runCleanup, runSilenceClose, startJobs } from '../src/jobs.js';
 import { insertContext, insertUser, testDb } from './helpers/db.js';
@@ -18,7 +19,7 @@ beforeAll(async () => {
 afterAll(async () => { await drop(); });
 beforeEach(async () => {
   await db.query('delete from login_codes'); await db.query('delete from meeting_events'); await db.query('delete from meetings');
-  await db.query('delete from contexts'); await db.query('delete from users');
+  await db.query('delete from documents'); await db.query('delete from contexts'); await db.query('delete from users');
   const label = `u${++n}`;
   userId = await insertUser(db, label); await insertContext(db, label);
   await allowEmail(db, `${label}@example.com`);
@@ -39,6 +40,18 @@ describe('jobs', () => {
     expect(await row(db, m.meetingId)).toMatchObject({ state: 'closed', close_reason: 'silence' });
   });
 
+  it('фоновая задача индексирует загруженный документ', async () => {
+    const doc = await uploadDocument(db, userId, { name: 'fixture.txt', format: 'txt', bytes: Buffer.from('fixture') });
+    expect(doc.state).toBe('pending');
+    const jobs = startJobs({ db, log: captureLog([]) });
+    try {
+      await vi.waitFor(async () => expect(await listDocuments(db, userId)).toMatchObject([{ id: doc.id, state: 'ready' }]),
+        { timeout: 3_000 });
+    } finally {
+      await jobs.stop();
+    }
+  });
+
   it('сбой одной задачи не останавливает планировщик', async () => {
     vi.useFakeTimers();
     const lines: string[] = [];
@@ -49,14 +62,14 @@ describe('jobs', () => {
     await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
     const errors = lines.map((l) => JSON.parse(l) as { level: number; job?: string }).filter((l) => l.level === 50);
     expect(errors.length).toBeGreaterThan(0);
-    expect(new Set(errors.map((e) => e.job))).toEqual(new Set(['cleanup', 'silence', 'medians']));
+    expect(new Set(errors.map((e) => e.job))).toEqual(new Set(['cleanup', 'silence', 'medians', 'documents']));
     expect(lines.join('')).not.toContain('secret-user-text');
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
     const count = (job: string): number =>
       lines.map((l) => JSON.parse(l) as { level: number; job?: string }).filter((l) => l.level === 50 && l.job === job).length;
     expect({ cleanup: count('cleanup'), silence: count('silence'), medians: count('medians') })
       .toEqual({ cleanup: 2, silence: 4, medians: 2 });
-    jobs.stop();
+    await jobs.stop();
   });
 
   it('прогон не накладывается на предыдущий, пока тот не закончен', async () => {
@@ -64,7 +77,7 @@ describe('jobs', () => {
     const query = vi.fn(() => new Promise<never>(() => undefined));
     const jobs = startJobs({ db: { query, connect: query } as unknown as Db, log: captureLog([]) });
     await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
-    expect(query.mock.calls.length).toBeLessThanOrEqual(3);
-    jobs.stop();
+    expect(query.mock.calls.length).toBeLessThanOrEqual(4);
+    void jobs.stop();
   });
 });

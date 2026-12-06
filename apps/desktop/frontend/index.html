@@ -62,11 +62,18 @@
           <h1 id="meeting-title">Фокус</h1>
           <p id="meeting-state" class="muted" role="status"></p>
           <p id="focus-context" class="muted"><span>Контекст · </span><strong id="context-title"></strong></p>
+          <div id="context-picker-row" class="context-picker-row">
+            <label for="context-picker">Для следующей встречи</label>
+            <select id="context-picker" aria-describedby="context-list-status" disabled><option value="">Загрузка…</option></select>
+            <button id="refresh-context-list" class="quiet" type="button">Обновить</button>
+            <p id="context-list-status" class="muted" role="status"></p>
+          </div>
         </div>
         <div class="row focus-meeting-actions">
           <button id="start-meeting" class="primary" type="button" hidden>Начать встречу</button>
           <button id="resume-meeting" class="primary" type="button" hidden>Продолжить встречу</button>
           <button id="replace-meeting" type="button" hidden>Начать новую встречу</button>
+          <button id="open-ended-history" type="button" hidden>История и разбор последней встречи</button>
         </div>
       </div>
       <div class="focus-toolbar">
@@ -235,14 +242,22 @@
         <h3 id="models-heading">Модели для следующей встречи</h3>
         <p class="muted">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Открытая встреча не изменится.</p>
         <div class="settings-fields">
-          <label>Текст
-            <select id="text-model" disabled aria-describedby="models-feedback"></select>
+          <label>Распознавание речи
+            <select id="speech-model" disabled aria-describedby="speech-model-status models-feedback"></select>
           </label>
+          <p id="speech-model-status" class="muted" hidden></p>
+          <button id="save-speech-model" type="button" disabled>Сохранить модель речи</button>
+          <label>Текст
+            <select id="text-model" disabled aria-describedby="text-model-status models-feedback"></select>
+          </label>
+          <p id="text-model-latency" class="muted"></p>
+          <p id="text-model-status" class="muted" hidden></p>
           <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
           <label>Снимок
-            <select id="vision-model" disabled aria-describedby="vision-model-latency models-feedback"></select>
+            <select id="vision-model" disabled aria-describedby="vision-model-status vision-model-latency models-feedback"></select>
           </label>
-          <p id="vision-model-latency" class="muted" hidden></p>
+          <p id="vision-model-latency" class="muted"></p>
+          <p id="vision-model-status" class="muted" hidden></p>
           <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
         </div>
         <p id="vision-model-note" class="muted" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>
@@ -252,6 +267,9 @@
         <h3 id="account-actions-heading">Аккаунт и справка</h3>
         <div class="row settings-actions">
           <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
+          <button id="open-cabinet" type="button">Открыть кабинет</button>
+          <button id="open-cabinet-documents" type="button">Документы кабинета</button>
+          <button id="open-cabinet-history" type="button">История и разбор в кабинете</button>
           <button id="refresh-context" type="button">Обновить контекст с сайта</button>
           <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
         </div>

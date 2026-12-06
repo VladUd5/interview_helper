@@ -8,9 +8,10 @@ import { createGrpcServer } from '../../node/src/compat/server.js';
 
 type Reply = { id: string; event: 'result' | 'error'; value: unknown };
 const profiles = {
-  choices: { text: 'codex-medium', vision: null },
-  defaults: { text: 'codex-medium', vision: 'fake-vision' },
+  choices: { speech: 'speech-default', text: 'codex-medium', vision: null },
+  defaults: { speech: 'speech-default', text: 'codex-medium', vision: 'fake-vision' },
   models: [
+    { key: 'speech-default', kind: 'speech', title: 'Speech', provider: 'speech-provider', reasoning: 'off' },
     { key: 'codex-medium', kind: 'text', title: 'Codex', provider: 'codex-local', reasoning: 'medium' },
     { key: 'codex-high', kind: 'text', title: 'Codex', provider: 'codex-local', reasoning: 'high' },
     { key: 'fake-vision', kind: 'vision', title: 'Local image', provider: 'fake', reasoning: 'off' },
@@ -75,8 +76,10 @@ it('runtime authenticates model reads and saves only the requested profile throu
     request.on('end', () => {
       received.push({ method: request.method!, path: request.url!, authorization: request.headers.authorization!, body });
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify(request.method === 'PUT' ? { ...profiles, choices: { text: 'codex-high', vision: null } } : profiles));
+      const saved = request.method === 'PUT' ? JSON.parse(body) as { kind: keyof typeof profiles.choices; key: string } : undefined;
+      response.end(JSON.stringify(saved ? { ...profiles, choices: { ...profiles.choices, [saved.kind]: saved.key } } : profiles));
     });
+
   });
   try {
     expect(await runtime.request('models')).toMatchObject({ event: 'error', value: { code: 'unauthorized' } });
@@ -84,15 +87,41 @@ it('runtime authenticates model reads and saves only the requested profile throu
     expect(await runtime.login()).toMatchObject({ event: 'result' });
     expect(await runtime.request('models')).toMatchObject({ event: 'result', value: profiles });
     expect(await runtime.request('models-set', { kind: 'text', key: 'codex-high' })).toMatchObject({
-      event: 'result', value: { choices: { text: 'codex-high', vision: null } },
+      event: 'result', value: { choices: { speech: 'speech-default', text: 'codex-high', vision: null } },
+    });
+    expect(await runtime.request('models-set', { kind: 'speech', key: 'speech-default' })).toMatchObject({
+      event: 'result', value: { choices: { speech: 'speech-default', text: 'codex-medium', vision: null } },
     });
     expect(received).toEqual([
       { method: 'GET', path: '/desktop/v1/models', authorization: 'Bearer local-private-token', body: '' },
       { method: 'PUT', path: '/desktop/v1/models', authorization: 'Bearer local-private-token', body: '{"kind":"text","key":"codex-high"}' },
+      { method: 'PUT', path: '/desktop/v1/models', authorization: 'Bearer local-private-token', body: '{"kind":"speech","key":"speech-default"}' },
     ]);
     expect(JSON.stringify(runtime.replies)).not.toContain('local-private-token');
     expect(await runtime.request('models-set', { kind: 'audio', key: 'codex-high' })).toMatchObject({ event: 'error', value: { code: 'invalid' } });
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
+  } finally { await runtime.close(); }
+}, 15_000);
+
+it('runtime lists and activates only the authenticated desktop context routes', async () => {
+  const received: { method: string; path: string; authorization: string }[] = [];
+  const runtime = await setup((request, response) => {
+    received.push({ method: request.method!, path: request.url!, authorization: request.headers.authorization! });
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify(request.method === 'POST'
+      ? { context: { title: 'Selected', revision: 'revision-2' } }
+      : { contexts: [{ id: '123e4567-e89b-42d3-a456-426614174000', title: 'Selected', active: true }] }));
+  });
+  try {
+    await runtime.login();
+    expect(await runtime.request('contexts')).toMatchObject({ event: 'result', value: { contexts: [{ active: true }] } });
+    expect(await runtime.request('context-activate', { id: '123e4567-e89b-42d3-a456-426614174000' }))
+      .toMatchObject({ event: 'result', value: { context: { revision: 'revision-2' } } });
+    expect(received).toEqual([
+      { method: 'GET', path: '/desktop/v1/contexts', authorization: 'Bearer local-private-token' },
+      { method: 'POST', path: '/desktop/v1/contexts/123e4567-e89b-42d3-a456-426614174000/activate', authorization: 'Bearer local-private-token' },
+    ]);
+    expect(await runtime.request('context-activate', { id: '../bad' })).toMatchObject({ event: 'error', value: { code: 'invalid' } });
   } finally { await runtime.close(); }
 }, 15_000);
 

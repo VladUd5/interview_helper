@@ -41,6 +41,7 @@ services:
       NODE_ENV: production
       MAX_MEETINGS: "5"
       DEBUG_TEXT: "0"
+      PROVIDER_OPENROUTER_URL: ${PROVIDER_OPENROUTER_URL:-https://openrouter.ai/api/v1}
   core:
     build: !reset null
     image: sha256:${BETA_CORE_SHA256:?BETA_CORE_SHA256 is required}

@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Помощник автооткликов</title>
+  <title>Подготовка откликов на HH</title>
   <link rel="stylesheet" href="panel.css">
   <script type="module" src="panel.js"></script>
 </head>
 <body>
   <main>
-    <h1>Помощник автооткликов</h1>
+    <h1>Подготовка откликов на HH</h1>
     <p>Войдите на hh.ru в этом профиле Chrome. Возьмите подборку по резюме или импортируйте свои фильтры из кабинета.</p>
     <div class="actions">
       <button id="read-profile" type="button">Найти мои резюме</button>
@@ -30,10 +30,14 @@
     </fieldset>
     <p id="selection" hidden></p>
     <div class="actions">
-      <button id="start" type="button" disabled>Отправить один отклик</button>
+      <button id="start" type="button" disabled>Открыть вакансию на HH</button>
       <button id="stop" type="button" disabled>Остановить</button>
     </div>
-    <p id="status" role="status">Отклики не запущены.</p>
+    <p id="status" role="status">Отклики отправляются только вами на hh.ru.</p>
+    <section id="manual-history-section" hidden>
+      <h2>Локальная история проверки</h2>
+      <ul id="manual-history"></ul>
+    </section>
     <a id="history" href="https://hh.ru/applicant/negotiations" target="_blank" rel="noopener noreferrer" hidden>Проверить отклики на HH</a>
   </main>
 </body>

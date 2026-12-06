@@ -6,14 +6,16 @@ import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
 import { confirmCode, normalizeEmail, requestCode } from './auth/codes.js';
 import { isUuid } from './ids.js';
-import { listCabinetMeetings, readCabinetMeeting } from './cabinet-meetings.js';
-import { getContext, setActiveContext } from './contexts.js';
+import { listCabinetMeetings, readCabinetMeeting, readCabinetMeetingRecord } from './cabinet-meetings.js';
+import { activateContext, createContext, deleteContext, getContext, listContexts, setActiveContext, updateContext } from './contexts.js';
 import { getModelChoices, setModel } from './settings.js';
 import { listCatalog } from './catalog.js';
 import { stripNul } from './nul.js';
-import { deleteDocument, documentBytes, findDocumentFragments, listDocuments, MAX_DOCUMENT_BASE64, uploadDocument } from './documents.js';
+import { deleteDocument, documentBytes, findDocumentSearchResults, listDocuments, MAX_DOCUMENT_BASE64, uploadDocument } from './documents.js';
 
 import { applicationRoutes } from './applications/routes.js';
+import { deleteDesktopHistory, readDesktopHistory, readDesktopHistoryEvent } from './desktop-account.js';
+import { readEvidenceReview, requestEvidenceReview } from './evidence-review-jobs.js';
 
 export const CABINET_PREFIX = '/cabinet/api';
 const COOKIE_NAME = 'cabinet_session';
@@ -26,6 +28,7 @@ interface CabinetOptions {
   signer: { sign(user: UserDto): Promise<string>; jwks(): { keys: object[] } };
   mailer: Mailer;
   config: CoreConfig;
+  evidenceReviewEnabled: boolean;
 }
 
 // The cookie contains the existing signed token, never returned in JSON or read by JS.
@@ -42,7 +45,7 @@ function sessionToken(header: string | undefined): string | undefined {
   return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) ? value : undefined;
 }
 
-export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { db, signer, mailer, config }) => {
+export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { db, signer, mailer, config, evidenceReviewEnabled }) => {
   app.addHook('onRequest', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     // No CORS: a cross-origin browser cannot send this non-safelisted header.
@@ -110,13 +113,60 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     return result;
   });
 
+  app.get<{ Params: { id: string } }>('/meetings/:id/events', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    const page = await readDesktopHistory(db, user.id, req.params.id, req.query);
+    if (page.meeting.state === 'active' || (req.query as { cursor?: string })?.cursor) return page;
+    const record = await readCabinetMeetingRecord(db, user.id, req.params.id);
+    return record?.review?.source === 'test' ? { ...page, demoReview: record.review } : page;
+  });
+
+  app.get<{ Params: { id: string } }>('/meetings/:id/events/:eventId', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    const params = z.object({ id: z.string().refine(isUuid), eventId: z.string().refine(isUuid) }).parse(req.params);
+    return readDesktopHistoryEvent(db, user.id, params.id, params.eventId);
+  });
+
+  app.get<{ Params: { id: string } }>('/meetings/:id/review', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    return readEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled);
+  });
+
+  app.post<{ Params: { id: string } }>('/meetings/:id/review', { bodyLimit: 1024 }, async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    return requestEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled);
+  });
+
+  app.delete<{ Params: { id: string } }>('/meetings/:id', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    return deleteDesktopHistory(db, user.id, req.params.id);
+  });
+
   app.get('/settings', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
-    const [context, choices, models] = await Promise.all([
+    const [context, choices, models, defaults] = await Promise.all([
       getContext(db, user.id), getModelChoices(db, user.id), listCatalog(db, { enabledOnly: true }),
+      db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults'),
     ]);
-    return { context, choices, models: models.map(({ key, kind, title }) => ({ key, kind, title })) };
+    return { context, choices,
+      defaults: Object.fromEntries(defaults.rows.map(({ name, model_key }) => [name, model_key])),
+      models: models.map(({ key, kind, title, provider, reasoning, fallbacks, medianFirstTokenMs }) => ({
+      key, kind, title, provider, reasoning,
+      fallbacks,
+      ...(provider !== 'fake' && (kind === 'text' || kind === 'vision') && medianFirstTokenMs !== null
+        && Number.isFinite(medianFirstTokenMs) && medianFirstTokenMs >= 0
+        ? { medianFirstTokenMs } : {}),
+    })) };
   });
 
   app.put('/settings/context', async (req, reply) => {
@@ -125,6 +175,38 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     const term = z.string().transform(stripNul).pipe(z.string().trim().min(1));
     const context = z.object({ text: z.string(), terms: z.array(term) }).strict().parse(req.body);
     await setActiveContext(db, user.id, context);
+    return { ok: true };
+  });
+
+  const contextInput = z.object({ title: z.string(), text: z.string(), terms: z.array(z.string()) }).strict();
+  app.get('/settings/contexts', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    return { contexts: await listContexts(db, user.id) };
+  });
+  app.post('/settings/contexts', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    return reply.code(201).send({ context: await createContext(db, user.id, contextInput.parse(req.body)) });
+  });
+  app.put<{ Params: { id: string } }>('/settings/contexts/:id', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    return { context: await updateContext(db, user.id, req.params.id, contextInput.parse(req.body)) };
+  });
+  app.post<{ Params: { id: string } }>('/settings/contexts/:id/activate', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    await activateContext(db, user.id, req.params.id);
+    return { contexts: await listContexts(db, user.id) };
+  });
+  app.delete<{ Params: { id: string } }>('/settings/contexts/:id', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    await deleteContext(db, user.id, req.params.id);
     return { ok: true };
   });
 
@@ -164,7 +246,8 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
     const { query } = z.object({ query: z.string().trim().min(1).max(2_000) }).strict().parse(req.body);
-    return { fragments: await findDocumentFragments(db, user.id, query) };
+    const results = await findDocumentSearchResults(db, user.id, query);
+    return { fragments: results.map(({ text }) => text), results };
   });
 
   app.post('/auth/logout', async (_req, reply) => {

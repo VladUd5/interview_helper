@@ -62,11 +62,17 @@ export async function listCabinetMeetings(db: Db, ownerId: string, query: unknow
   };
 }
 
-export async function readCabinetMeeting(db: Db, ownerId: string, meetingId: string) {
+export async function readCabinetMeetingRecord(db: Db, ownerId: string, meetingId: string) {
   const { rows: [row] } = await db.query<MeetingRow & { review: MeetingReview | null }>(
     `select ${meetingFields}, r.result as review from meetings m ${reviewJoin} where m.id = $1 and m.user_id = $2`,
     [meetingId, ownerId],
   );
   if (!row) return;
-  return { meeting: summary(row), events: await meetingFeed(db, row.id), review: row.review };
+  return { meeting: summary(row), review: row.review };
+}
+
+export async function readCabinetMeeting(db: Db, ownerId: string, meetingId: string) {
+  const record = await readCabinetMeetingRecord(db, ownerId, meetingId);
+  if (!record) return;
+  return { ...record, events: await meetingFeed(db, record.meeting.id) };
 }

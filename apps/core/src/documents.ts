@@ -142,26 +142,31 @@ export async function indexNextDocument(db: Db, signal: AbortSignal): Promise<bo
   }
 }
 
-export async function findDocumentFragments(db: Db, userId: string, query: string): Promise<string[]> {
+export async function findDocumentSearchResults(db: Db, userId: string, query: string): Promise<{ text: string; documentId: string; name: string }[]> {
   const embedding = vector(query);
   if (!embedding) return [];
   const client = await db.connect();
   try {
     await client.query('begin');
     await client.query("set local statement_timeout = '100ms'");
-    const { rows } = await client.query<{ text: string }>(
-      `select f.text
+    const { rows } = await client.query<{ text: string; documentId: string; name: string }>(
+      `select f.text, d.id as "documentId", left(d.name, 200) as name
        from documents d join document_fragments f on f.document_id = d.id
        where d.user_id = $1 and d.state = 'ready' and f.embedding operator(public.<=>) $2::public.vector < 0.8
        order by f.embedding operator(public.<=>) $2::public.vector, d.id, f.ordinal limit $3`,
       [userId, embedding, SEARCH_LIMIT],
     );
     await client.query('commit');
-    return rows.map(({ text }) => text);
+    return rows;
   } catch (error) {
     await client.query('rollback').catch(() => undefined);
     throw error;
   } finally {
     client.release();
   }
+}
+
+/** Legacy retrieval callers keep their string-only response; cabinet UI can attribute actual matches. */
+export async function findDocumentFragments(db: Db, userId: string, query: string): Promise<string[]> {
+  return (await findDocumentSearchResults(db, userId, query)).map(({ text }) => text);
 }

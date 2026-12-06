@@ -248,7 +248,7 @@ export class DesktopRuntime {
     if (op === 'models') return await this.api.get('/desktop/v1/models', client.getAccessToken(), pending.stop.signal);
     if (op === 'models-set') {
       if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
-      if (args.kind !== 'text' && args.kind !== 'vision') throw new PublicError('invalid', 'Выберите тип ответа.');
+      if (args.kind !== 'speech' && args.kind !== 'text' && args.kind !== 'vision') throw new PublicError('invalid', 'Выберите тип модели.');
       const key = args.key;
       if (typeof key !== 'string' || !key.length || key.includes('\0')) throw new PublicError('invalid', 'Выберите профиль.');
       this.modelWrite = true;
@@ -256,6 +256,15 @@ export class DesktopRuntime {
       finally { this.modelWrite = false; }
     }
     if (op === 'context') return await this.api.get('/desktop/v1/context', client.getAccessToken(), pending.stop.signal);
+    if (op === 'contexts') return await this.api.get('/desktop/v1/contexts', client.getAccessToken(), pending.stop.signal);
+    if (op === 'context-activate') {
+      if (this.starting || this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      const id = text(args.id, 64);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+        throw new PublicError('invalid', 'Выберите контекст.');
+      }
+      return await this.api.post('/desktop/v1/contexts/' + encodeURIComponent(id) + '/activate', client.getAccessToken(), pending.stop.signal);
+    }
     if (op === 'history') return await this.api.get('/desktop/v1/history' + page(args, 100), client.getAccessToken(), pending.stop.signal);
     if (op === 'history-detail') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + page(args, 100), client.getAccessToken(), pending.stop.signal);
     if (op === 'history-summary') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + '/summary', client.getAccessToken(), pending.stop.signal);

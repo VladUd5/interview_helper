@@ -74,7 +74,7 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
   });
   void app.register(cabinetPlugin, {
-    prefix: CABINET_PREFIX, db, signer, mailer, config,
+    prefix: CABINET_PREFIX, db, signer, mailer, config, evidenceReviewEnabled: reviewSecret !== null,
     // Do not log query strings, headers or bodies on browser-facing routes.
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
   });

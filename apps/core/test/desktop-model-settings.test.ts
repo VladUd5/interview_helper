@@ -38,7 +38,7 @@ class ModelDb {
     if (sql === 'select kind, enabled from catalog_models where key = $1') {
       return result(this.models.filter((m) => m.key === params[0]));
     }
-    const column = /insert into user_settings \(user_id, (text_model|vision_model)\)/.exec(sql)?.[1];
+    const column = /insert into user_settings \(user_id, (speech_model|text_model|vision_model)\)/.exec(sql)?.[1];
     if (column) {
       const id = String(params[0]);
       const row = this.settings.get(id) ?? { speech_model: null, text_model: null, vision_model: null };
@@ -74,64 +74,71 @@ describe('desktop model settings: authenticated owner and safe catalog projectio
   const put = (payload: object, token = alice) => app.inject({ method: 'PUT', url: path,
     headers: { authorization: `Bearer ${token}` }, payload });
 
-  it('lists only enabled text/vision public fields and leaves absent choices null', async () => {
+  it('lists enabled speech/text/vision public fields and leaves absent choices null', async () => {
     const response = await get();
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
-    expect(response.json()).toEqual({ choices: { text: null, vision: null }, defaults: { text: 'text-a', vision: 'vision-a' },
+    expect(response.json()).toEqual({ choices: { speech: null, text: null, vision: null }, defaults: { speech: 'speech', text: 'text-a', vision: 'vision-a' },
       models: [
+        { key: 'speech', kind: 'speech', title: 'speech', provider: 'fake', reasoning: 'off' },
         { key: 'text-a', kind: 'text', title: 'text-a', provider: 'fake', reasoning: 'off' },
         { key: 'text-b', kind: 'text', title: 'text-b', provider: 'fake', reasoning: 'off' },
         { key: 'vision-a', kind: 'vision', title: 'vision-a', provider: 'fake', reasoning: 'off' },
       ] });
   });
 
-  it('persists selections only for the bearer owner and returns the current shape', async () => {
+  it('persists speech selections only for the bearer owner and returns the current shape', async () => {
+    const speechResponse = await put({ kind: 'speech', key: 'speech' });
+    expect(speechResponse.statusCode).toBe(200);
+    expect(speechResponse.json().choices).toEqual({ speech: 'speech', text: null, vision: null });
+    expect((await get(bob)).json().choices).toEqual({ speech: null, text: null, vision: null });
     const response = await put({ kind: 'text', key: 'text-b' });
     expect(response.statusCode).toBe(200);
-    expect(response.json().choices).toEqual({ text: 'text-b', vision: null });
+    expect(response.json().choices).toEqual({ speech: 'speech', text: 'text-b', vision: null });
     expect((await get()).json()).toEqual(response.json());
-    expect((await get(bob)).json().choices).toEqual({ text: null, vision: null });
-    expect((await put({ kind: 'vision', key: 'vision-a' }, bob)).json().choices).toEqual({ text: null, vision: 'vision-a' });
-    expect((await get()).json().choices).toEqual({ text: 'text-b', vision: null });
+    expect((await get(bob)).json().choices).toEqual({ speech: null, text: null, vision: null });
+    expect((await put({ kind: 'vision', key: 'vision-a' }, bob)).json().choices).toEqual({ speech: null, text: null, vision: 'vision-a' });
+    expect((await get()).json().choices).toEqual({ speech: 'speech', text: 'text-b', vision: null });
   });
 
   it('exposes a measured median only for enabled vision profiles that are not fixtures', async () => {
     database.models.push(makeModel('vision-measured', 'vision', true, 'codex-local', 850),
       makeModel('vision-fake-measured', 'vision', true, 'fake', 5),
-      makeModel('text-measured', 'text', true, 'codex-local', 450));
+      makeModel('text-measured', 'text', true, 'codex-local', 450),
+      makeModel('vision-negative', 'vision', true, 'codex-local', -10));
     const response = await get();
     expect(response.statusCode).toBe(200);
     const models = response.json<{ models: { key: string; medianFirstTokenMs?: number }[] }>().models;
     expect(models.filter(model => model.medianFirstTokenMs !== undefined)).toMatchObject([
-      { key: 'vision-measured', medianFirstTokenMs: 850 },
+      { key: 'text-measured', medianFirstTokenMs: 450 }, { key: 'vision-measured', medianFirstTokenMs: 850 },
     ]);
   });
 
   it('treats removed, disabled or wrong-kind saved keys and defaults as absent', async () => {
     database.settings.set(aliceId, { speech_model: null, text_model: 'disabled', vision_model: 'missing' });
     database.defaults.set('text', 'disabled'); database.defaults.set('vision', 'text-a');
+    expect((await get()).json().unavailable).toEqual(['text', 'vision']);
     const response = await get();
     expect(response.statusCode).toBe(200);
-    expect(response.json().choices).toEqual({ text: null, vision: null });
-    expect(response.json().defaults).toEqual({ text: null, vision: null });
+    expect(response.json().choices).toEqual({ speech: null, text: null, vision: null });
+    expect(response.json().defaults).toEqual({ speech: 'speech', text: null, vision: null });
     database.settings.set(aliceId, { speech_model: null, text_model: 'vision-a', vision_model: 'disabled' });
     database.defaults.set('text', 'missing');
-    expect((await get()).json().choices).toEqual({ text: null, vision: null });
-    expect((await get()).json().defaults).toEqual({ text: null, vision: null });
+    expect((await get()).json().choices).toEqual({ speech: null, text: null, vision: null });
+    expect((await get()).json().defaults).toEqual({ speech: 'speech', text: null, vision: null });
   });
 
   it('rejects wrong-kind, disabled and missing models and strict-body violations without changing choices', async () => {
     expect((await put({ kind: 'text', key: 'text-b' })).statusCode).toBe(200);
     for (const payload of [{ kind: 'text', key: 'vision-a' }, { kind: 'vision', key: 'text-a' },
-      { kind: 'text', key: 'disabled' }, { kind: 'text', key: 'missing' }, { kind: 'speech', key: 'speech' },
+      { kind: 'text', key: 'disabled' }, { kind: 'text', key: 'missing' },
       { kind: 'text', key: '' }, { kind: 'text' }, { kind: 'text', key: 'text-a', userId: bobId }]) {
       const response = await put(payload);
       expect(response.statusCode).toBe(400);
       expect(response.json().error).toBe('invalid');
     }
-    expect((await get()).json().choices).toEqual({ text: 'text-b', vision: null });
-    expect((await get(bob)).json().choices).toEqual({ text: null, vision: null });
+    expect((await get()).json().choices).toEqual({ speech: null, text: 'text-b', vision: null });
+    expect((await get(bob)).json().choices).toEqual({ speech: null, text: null, vision: null });
   });
 
   it('requires a valid existing allowed bearer owner for reads and writes', async () => {

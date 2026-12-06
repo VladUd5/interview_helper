@@ -7,7 +7,18 @@ const eventsList = byId('events');
 const date = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
 let email = '';
 let cursor = null;
+let eventCursor = null;
+let currentMeetingId = null;
 let pending = false;
+let contextRows = [];
+let editingContextId = null;
+let contextBaseline = '';
+let reviewPollTimer = 0;
+let reviewPollCount = 0;
+let documentRows = [];
+let documentPollCount = 0;
+let viewVersion = 0;
+let sessionVersion = 0;
 
 function notice(message = '', retry = null) {
   byId('notice').textContent = message;
@@ -16,22 +27,44 @@ function notice(message = '', retry = null) {
 }
 
 function view(name) {
+  viewVersion++;
+  if (name !== 'documents' && documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
+  if (name !== 'detail' && reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
   for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications']) byId(id).hidden = id !== name;
 }
 
 function signedOut(message) {
+  sessionVersion++;
+  if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
+  if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
   byId('logout').hidden = true;
   byId('identity').textContent = '';
   historyList.replaceChildren();
   eventsList.replaceChildren();
   byId('meeting-title').textContent = '';
   byId('meeting-date').textContent = '';
+  byId('meeting-state').textContent = '';
+  byId('review-coverage').textContent = '';
+  clearReviewSource();
+  renderDemoReview();
+  byId('delete-meeting').hidden = true;
+  byId('no-events').hidden = true;
   byId('code').value = '';
+  byId('email').value = '';
+  email = '';
   byId('context-form').reset();
+  byId('context-form').hidden = true;
+  byId('context-name').value = '';
+  byId('context-list').replaceChildren();
+  byId('context-empty').hidden = true;
+  byId('context-create').hidden = false;
+  contextRows = []; editingContextId = null; contextBaseline = '';
+  documentRows = [];
   byId('model-forms').replaceChildren();
   byId('upload-form').reset();
   byId('search-form').reset();
   for (const id of ['document-list', 'search-results', 'review-status', 'review-questions']) byId(id).replaceChildren();
+  byId('documents-empty').hidden = true;
   cursor = null;
   resetApplications();
   view('login');
@@ -39,11 +72,13 @@ function signedOut(message) {
 }
 
 async function api(path, method = 'GET', body, extraHeaders = {}) {
+  const requestSession = sessionVersion;
   const headers = method === 'GET' ? {} : { 'X-Cabinet-Request': '1', ...extraHeaders };
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch('/cabinet/api' + path, {
     method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
   });
+  if (requestSession !== sessionVersion) { const stale = new Error('Устаревший запрос'); stale.stale = true; throw stale; }
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     const error = new Error(result.message || 'Не удалось выполнить запрос');
@@ -62,7 +97,8 @@ async function run(action, button) {
   try {
     await action();
   } catch (error) {
-    if (error.status === 401) signedOut('Сессия закончилась. Войдите снова.');
+    if (error.stale) return;
+    else if (error.status === 401) signedOut('Сессия закончилась. Войдите снова.');
     else if (error.status === 404) notice('Запись не найдена или недоступна.');
     else if ([400, 403, 409].includes(error.status)) notice(error.message);
     else notice('Не удалось загрузить данные. Попробуйте снова.', action);
@@ -81,12 +117,16 @@ async function loadHistory(reset) {
     byId('empty').hidden = true;
     view('history');
   }
+  const renderVersion = viewVersion;
   const page = await api('/meetings' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''));
+  if (renderVersion !== viewVersion || byId('history').hidden) return;
+  const existing = new Set(Array.from(historyList.querySelectorAll('[data-meeting]'), (item) => item.dataset.meeting));
   for (const meeting of page.meetings) {
+    if (existing.has(meeting.id)) continue;
     const row = document.createElement('li');
+    row.dataset.meeting = meeting.id;
     const button = document.createElement('button');
-    const status = reviewLabels[meeting.reviewStatus];
-    button.textContent = (meeting.title || 'Встреча без названия') + ' · ' + date.format(new Date(meeting.startedAt)) + (status ? ' · ' + status : '');
+    button.textContent = (meeting.title || 'Встреча без названия') + ' · ' + date.format(new Date(meeting.startedAt));
     button.onclick = () => run(() => loadDetail(meeting.id), button);
     row.append(button);
     historyList.append(row);
@@ -97,37 +137,124 @@ async function loadHistory(reset) {
 }
 
 const eventLabels = { utterance: 'Реплика', request: 'Запрос', answer: 'Ответ', service: 'Событие встречи' };
-const reviewLabels = { pending: 'Разбор готовится', ready: 'Тестовый разбор готов', failed: 'Разбор не удался' };
+function renderEventRow(event) {
+  const row = document.createElement('li'); row.dataset.event = event.id;
+  const label = document.createElement('strong');
+  const speaker = event.lane === 'them' ? 'Собеседник' : event.lane === 'me' ? 'Вы' : typeof event.speaker === 'string' ? event.speaker : typeof event.source === 'string' ? event.source : '';
+  const partial = event.type === 'answer' && event.outcome !== 'done' ? ' · Ответ неполный: ' + event.outcome : '';
+  label.textContent = (eventLabels[event.type] || 'Событие') + (speaker ? ' · ' + speaker : '') + partial + ' · ' + date.format(new Date(event.at));
+  row.append(label);
+  if (typeof event.text === 'string' && event.text) {
+    const text = document.createElement('p'); text.className = 'event-text'; text.textContent = event.text; row.append(text);
+  }
+  return row;
+}
+const reviewLabels = { pending: 'Разбор готовится', ready: 'Разбор готов', failed: 'Разбор не удался — можно повторить', unavailable: 'Разбор недоступен', missing: 'Разбор ещё не запрошен', outdated: 'Данные изменились — нужен повторный разбор', empty: 'Нет событий для разбора', not_applicable: 'Разбор доступен после завершения встречи' };
+function renderReview(result) {
+  byId('review-status').textContent = reviewLabels[result.state] || 'Статус разбора неизвестен';
+  const items = result.state === 'ready' ? result.items : [];
+  byId('review-questions').replaceChildren(...items.map((item) => {
+    const li = document.createElement('li');
+    const title = document.createElement('strong'); title.textContent = item.kind; li.append(title);
+    const summary = document.createElement('p'); summary.textContent = item.text; li.append(summary);
+    for (const evidence of item.evidence ?? []) {
+      const quote = document.createElement('blockquote'); quote.textContent = '«' + evidence.quote + '»'; li.append(quote);
+      const link = document.createElement('button'); link.type = 'button'; link.className = 'secondary';
+      link.textContent = 'К источнику';
+      link.onclick = () => run(() => loadSource(evidence.eventId), link);
+      li.append(link);
+    }
+    return li;
+  }));
+  const coverage = result.state === 'ready' && result.coverage;
+  byId('review-coverage').textContent = coverage
+    ? 'Охват: включено ' + coverage.includedEvents + ' из как минимум ' + coverage.storedEventsAtLeast + ' событий' + (coverage.truncated ? ' (часть истории не вошла)' : '') + '. Это анализ сохранённых данных, не доказательство произнесённого ответа.'
+    : '';
+}
+async function loadReview(poll = false) {
+  const meetingId = currentMeetingId;
+  const renderVersion = viewVersion;
+  const result = await api('/meetings/' + encodeURIComponent(meetingId) + '/review');
+  if (meetingId !== currentMeetingId || renderVersion !== viewVersion || byId('detail').hidden) return result;
+  renderReview(result);
+  if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
+  if (result.state === 'pending' && reviewPollCount < 5) {
+    reviewPollCount++;
+    reviewPollTimer = window.setTimeout(() => run(() => loadReview(true)), 2500);
+  } else if (!poll) reviewPollCount = 0;
+  return result;
+}
+function clearReviewSource() {
+  byId('review-source-event').replaceChildren();
+  byId('review-source').hidden = true;
+}
+
+async function loadSource(eventId) {
+  const meetingId = currentMeetingId;
+  const renderVersion = viewVersion;
+  const { event } = await api('/meetings/' + encodeURIComponent(meetingId) + '/events/' + encodeURIComponent(eventId));
+  if (meetingId !== currentMeetingId || renderVersion !== viewVersion || byId('detail').hidden) return;
+  clearReviewSource();
+  let row = eventsList.querySelector('[data-event="' + eventId + '"]');
+  if (!row) {
+    row = renderEventRow(event);
+    byId('review-source-event').append(row);
+    byId('review-source').hidden = false;
+  }
+  row.tabIndex = -1;
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'center' });
+}
+function renderDemoReview(review) {
+  const details = byId('demo-review');
+  details.hidden = !review;
+  details.open = false;
+  byId('demo-review-summary').textContent = review?.summary ?? '';
+  byId('demo-review-questions').replaceChildren(...(review?.questions ?? []).map(({ question, answer }) => {
+    const item = document.createElement('li');
+    item.className = 'event-text';
+    item.textContent = question + '\n' + (answer ?? 'Нет завершённого ответа');
+    return item;
+  }));
+}
+
 async function loadDetail(id) {
-  const { meeting, events, review } = await api('/meetings/' + encodeURIComponent(id));
+  if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
+  currentMeetingId = id;
+  view('detail');
+  const renderVersion = viewVersion;
+  reviewPollCount = 0;
+  eventCursor = null;
+  eventsList.replaceChildren();
+  clearReviewSource();
+  renderDemoReview();
+  byId('meeting-title').textContent = 'Загружаем встречу…';
+  byId('meeting-date').textContent = '';
+  byId('meeting-state').textContent = '';
+  byId('review-coverage').textContent = '';
+  byId('review-questions').replaceChildren();
+  byId('review-status').textContent = '';
+  byId('request-review').disabled = true;
+  byId('delete-meeting').hidden = true;
+  byId('no-events').hidden = true;
+  byId('events-more').hidden = true;
+  const first = await api('/meetings/' + encodeURIComponent(id) + '/events?limit=50');
+  if (currentMeetingId !== id || renderVersion !== viewVersion) return;
+  const { meeting, events, nextCursor, demoReview } = first;
+  renderDemoReview(demoReview);
   byId('meeting-title').textContent = meeting.title || 'Встреча без названия';
   byId('meeting-date').textContent = date.format(new Date(meeting.startedAt)) +
     (meeting.state === 'closed' ? ' · Завершена' : ' · Идёт');
-  const status = reviewLabels[meeting.reviewStatus];
-  byId('review').hidden = !status;
-  byId('review-status').textContent = review ? 'Тестовый разбор. ' + review.summary : status || '';
-  byId('review-questions').replaceChildren(...(review?.questions || []).map(({ question, answer }) => {
-    const item = document.createElement('li');
-    item.textContent = question + '\n' + (answer ?? 'Нет завершённого ответа');
-    item.className = 'event-text';
-    return item;
-  }));
-  const rows = events.map((event) => {
-    const row = document.createElement('li');
-    const label = document.createElement('strong');
-    label.textContent = (eventLabels[event.type] || 'Событие') + ' · ' + date.format(new Date(event.at));
-    row.append(label);
-    if (typeof event.text === 'string' && event.text) {
-      const text = document.createElement('p');
-      text.className = 'event-text';
-      text.textContent = event.text;
-      row.append(text);
-    }
-    return row;
-  });
+  eventCursor = nextCursor;
+  byId('events-more').hidden = !eventCursor;
+  byId('delete-meeting').hidden = meeting.state !== 'closed';
+  byId('request-review').disabled = meeting.state !== 'closed';
+  byId('meeting-state').textContent = meeting.state === 'closed' ? 'Завершена' : 'Активна';
+  await loadReview();
+  if (currentMeetingId !== id || renderVersion !== viewVersion) return;
+  const rows = events.map(renderEventRow);
   eventsList.replaceChildren(...rows);
   byId('no-events').hidden = rows.length > 0;
-  view('detail');
   byId('back').focus();
 }
 
@@ -163,7 +290,7 @@ byId('code-form').onsubmit = (event) => {
   run(async () => {
     const { user } = await api('/auth/confirm', 'POST', { email, code });
     showProfile(user);
-    await runHistory();
+    await openInitialSection();
   }, event.submitter);
 };
 
@@ -178,13 +305,52 @@ async function runHistory() {
 byId('change-email').onclick = () => { emailStep(); notice(); byId('email').focus(); };
 byId('more').onclick = () => run(() => loadHistory(false), byId('more'));
 byId('back').onclick = () => { view('history'); notice(); };
-byId('settings-back').onclick = () => { view('history'); notice(); };
+byId('request-review').onclick = () => run(async () => {
+  const meetingId = currentMeetingId;
+  const renderVersion = viewVersion;
+  const result = await api('/meetings/' + encodeURIComponent(meetingId) + '/review', 'POST', {});
+  if (renderVersion !== viewVersion || meetingId !== currentMeetingId) return;
+  renderReview(result);
+  reviewPollCount = 0;
+  await loadReview();
+}, byId('request-review'));
+byId('refresh-review').onclick = () => run(() => loadReview(), byId('refresh-review'));
+byId('events-more').onclick = () => run(async () => {
+  if (!eventCursor) return;
+  const meetingId = currentMeetingId;
+  const renderVersion = viewVersion;
+  const page = await api('/meetings/' + encodeURIComponent(meetingId) + '/events?limit=50&cursor=' + encodeURIComponent(eventCursor));
+  if (renderVersion !== viewVersion || meetingId !== currentMeetingId) return;
+  eventCursor = page.nextCursor;
+  byId('events-more').hidden = !eventCursor;
+  const ids = new Set(Array.from(eventsList.children, (item) => item.dataset.event));
+  eventsList.append(...page.events.filter((event) => !ids.has(event.id)).map(renderEventRow));
+  const openSource = byId('review-source-event').firstElementChild?.dataset.event;
+  if (page.events.some((event) => event.id === openSource)) clearReviewSource();
+}, byId('events-more'));
+byId('delete-meeting').onclick = () => run(async () => {
+  if (!confirm('Удалить историю этой встречи без возможности восстановления?')) return;
+  await api('/meetings/' + encodeURIComponent(currentMeetingId), 'DELETE');
+  currentMeetingId = null; await loadHistory(true);
+}, byId('delete-meeting'));
+byId('settings-back').onclick = () => {
+  if (!confirmContextDiscard()) return;
+  byId('context-form').reset();
+  byId('context-form').hidden = true;
+  byId('context-create').hidden = false;
+  editingContextId = null;
+  contextBaseline = '';
+  run(runHistory, byId('settings-back'));
+};
 
 const modelLabels = { speech: 'Распознавание речи', text: 'Текстовые ответы', vision: 'Ответы по скриншотам' };
 async function loadSettings() {
-  const { context, choices, models } = await api('/settings');
-  byId('context-text').value = context.text;
-  byId('context-terms').value = context.terms.join('\n');
+  view('settings');
+  const renderVersion = viewVersion;
+  const [{ choices, defaults = {}, models }, { contexts }] = await Promise.all([api('/settings'), api('/settings/contexts')]);
+  if (renderVersion !== viewVersion || byId('settings').hidden) return;
+  contextRows = contexts;
+  renderContextList();
   const forms = Object.entries(modelLabels).map(([kind, title]) => {
     const form = document.createElement('form');
     const label = document.createElement('label');
@@ -195,63 +361,169 @@ async function loadSettings() {
     label.textContent = title;
     const options = models.filter((model) => model.kind === kind);
     const available = options.some((model) => model.key === choices[kind]);
-    select.add(new Option(choices[kind] && !available ? 'Выбранная модель недоступна, используется модель по умолчанию' : 'Используется модель по умолчанию', ''));
+    const defaultModel = options.find((model) => model.key === defaults[kind]);
+    const effective = available ? choices[kind] : defaultModel?.key ?? '';
+    const status = document.createElement('p');
+    const showSelection = (key, explicit) => {
+      const model = options.find((option) => option.key === key);
+      const fallbacks = (model?.fallbacks ?? []).map((fallback) => options.find((option) => option.key === fallback)?.title).filter(Boolean);
+      const prefix = choices[kind] && !available && !explicit ? 'Прежний выбор недоступен. ' : '';
+      status.textContent = prefix + (model
+        ? (explicit ? 'Выбрана: ' : 'По умолчанию: ') + model.title : 'Модель по умолчанию недоступна')
+        + (fallbacks.length ? '. Резерв в каталоге: ' + fallbacks.join(', ') : '');
+    };
+    select.add(new Option('Выберите модель', ''));
     select.options[0].disabled = true;
-    for (const model of options) select.add(new Option(model.title, model.key));
-    select.value = available ? choices[kind] : '';
+    for (const model of options) {
+      const measured = model.medianFirstTokenMs;
+      const suffix = Number.isFinite(measured) ? ' · медиана первого токена: ' + measured + ' мс' : ' · нет замеров';
+      const profile = model.reasoning ? ' · ' + model.reasoning : '';
+      const provider = model.provider ? ' · ' + model.provider : '';
+      select.add(new Option(model.title + provider + profile + suffix, model.key));
+    }
+    select.value = effective;
+    showSelection(effective, available);
     select.required = true;
     button.textContent = 'Сохранить выбор';
     button.disabled = options.length === 0;
     form.onsubmit = (event) => {
       event.preventDefault();
       const key = select.value;
+      const renderVersion = viewVersion;
       run(async () => {
         await api('/settings/model', 'PUT', { kind, key });
+        if (renderVersion !== viewVersion || byId('settings').hidden) return;
+        showSelection(key, true);
         notice('Модель сохранена для следующих встреч.');
       }, button);
     };
-    form.append(label, select, button);
+    form.append(label, select, button, status);
     return form;
   });
   byId('model-forms').replaceChildren(...forms);
-  view('settings');
-  byId('context-text').focus();
+  byId('context-create').focus();
 }
 
 byId('open-settings').onclick = () => run(loadSettings, byId('open-settings'));
 byId('context-form').onsubmit = (event) => {
   event.preventDefault();
+  const title = byId('context-name').value.trim();
   const text = byId('context-text').value;
   const terms = byId('context-terms').value.split('\n').map((term) => term.trim()).filter(Boolean);
+  const renderVersion = viewVersion;
   run(async () => {
-    await api('/settings/context', 'PUT', { text, terms });
-    notice('Контекст сохранён для следующих встреч.');
+    const body = { title, text, terms };
+    const result = editingContextId
+      ? await api('/settings/contexts/' + encodeURIComponent(editingContextId), 'PUT', body)
+      : await api('/settings/contexts', 'POST', body);
+    if (renderVersion !== viewVersion || byId('settings').hidden) return;
+    contextRows = contextRows.filter((item) => item.id !== result.context.id).concat(result.context);
+    contextBaseline = JSON.stringify({ title: result.context.title, text: result.context.text, terms: result.context.terms });
+    editingContextId = result.context.id;
+    renderContextList();
+    showContextEditor(result.context);
+    notice('Контекст сохранён для следующих встреч. Активный контекст не менялся.');
   }, event.submitter);
 };
 
+function contextEditorValue() {
+  return JSON.stringify({ title: byId('context-name').value.trim(), text: byId('context-text').value,
+    terms: byId('context-terms').value.split('\n').map((term) => term.trim()).filter(Boolean) });
+}
+function contextDirty() { return !byId('context-form').hidden && contextEditorValue() !== contextBaseline; }
+function confirmContextDiscard() { return !contextDirty() || window.confirm('Отбросить несохранённые изменения контекста?'); }
+function showContextEditor(context = null) {
+  editingContextId = context?.id ?? null;
+  byId('context-editor-title').textContent = context ? 'Редактировать контекст' : 'Новый контекст';
+  byId('context-name').value = context?.title ?? '';
+  byId('context-text').value = context?.text ?? '';
+  byId('context-terms').value = context?.terms?.join('\n') ?? '';
+  contextBaseline = context ? JSON.stringify({ title: context.title, text: context.text, terms: context.terms }) : JSON.stringify({ title: '', text: '', terms: [] });
+  byId('context-form').hidden = false;
+  byId('context-create').hidden = true;
+  byId('context-name').focus();
+}
+function renderContextList() {
+  const rows = contextRows.map((context) => {
+    const item = document.createElement('li');
+    const title = document.createElement('strong'); title.textContent = context.title + (context.active ? ' · Активный' : ''); item.append(title);
+    const actions = document.createElement('div'); actions.className = 'actions';
+    const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'secondary'; edit.textContent = 'Изменить';
+    edit.onclick = () => { if (confirmContextDiscard()) showContextEditor(context); };
+    actions.append(edit);
+    if (!context.active) {
+      const activate = document.createElement('button'); activate.type = 'button'; activate.className = 'secondary'; activate.textContent = 'Сделать активным';
+      activate.onclick = () => run(async () => {
+        if (!confirmContextDiscard()) return;
+        const renderVersion = viewVersion;
+        const result = await api('/settings/contexts/' + encodeURIComponent(context.id) + '/activate', 'POST', {});
+        if (renderVersion !== viewVersion || byId('settings').hidden) return;
+        contextRows = result.contexts; byId('context-form').hidden = true; byId('context-create').hidden = false; renderContextList();
+        notice('Активный контекст изменён для следующих встреч.');
+      }, activate);
+      actions.append(activate);
+    }
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'secondary'; remove.textContent = 'Удалить';
+    remove.onclick = () => run(async () => {
+      if (!window.confirm('Удалить контекст «' + context.title + '»? Это действие нельзя отменить.')) return;
+      const renderVersion = viewVersion;
+      await api('/settings/contexts/' + encodeURIComponent(context.id), 'DELETE');
+      if (renderVersion !== viewVersion || byId('settings').hidden) return;
+      contextRows = contextRows.filter((item) => item.id !== context.id);
+      if (editingContextId === context.id) { byId('context-form').hidden = true; byId('context-create').hidden = false; }
+      renderContextList(); notice('Контекст удалён.');
+    }, remove);
+    actions.append(remove); item.append(actions); return item;
+  });
+  byId('context-list').replaceChildren(...rows);
+  byId('context-empty').hidden = contextRows.length > 0;
+}
+byId('context-create').onclick = () => { if (confirmContextDiscard()) showContextEditor(); };
+byId('context-cancel').onclick = () => {
+  if (!confirmContextDiscard()) return;
+  byId('context-form').reset(); byId('context-form').hidden = true; byId('context-create').hidden = false;
+  editingContextId = null; contextBaseline = ''; byId('context-create').focus();
+};
+
 const documentLabels = { pending: 'Индексируется', ready: 'Готов к поиску', failed: 'Не удалось извлечь текст' };
-async function loadDocuments() {
+let documentPollTimer = 0;
+async function loadDocuments(poll = false) {
+  if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
+  if (!poll) documentPollCount = 0;
+  view('documents');
+  const renderVersion = viewVersion;
   const { documents } = await api('/documents');
+  if (renderVersion !== viewVersion || byId('documents').hidden) return;
+  documentRows = documents;
   const rows = documents.map((doc) => {
     const item = document.createElement('li');
     const remove = document.createElement('button');
     remove.textContent = 'Удалить «' + doc.name + '»';
     remove.onclick = () => run(async () => {
       if (!window.confirm('Удалить документ «' + doc.name + '»?')) return;
+      const renderVersion = viewVersion;
       await api('/documents/' + encodeURIComponent(doc.id), 'DELETE');
+      if (renderVersion !== viewVersion || byId('documents').hidden) return;
       byId('search-results').replaceChildren();
       await loadDocuments();
     }, remove);
-    item.append(document.createTextNode(doc.name + ' · ' + documentLabels[doc.state]), remove);
+    const state = document.createElement('span');
+    state.textContent = doc.name + ' · ' + (documentLabels[doc.state] || 'Статус неизвестен') + (doc.state === 'failed' ? ' — удалите и загрузите файл ещё раз' : '');
+    item.append(state, remove);
     return item;
   });
   byId('document-list').replaceChildren(...rows);
-  view('documents');
+  const indexing = documents.some((doc) => doc.state === 'pending');
+  byId('documents-empty').hidden = documents.some((doc) => doc.state === 'ready');
+  if (indexing && documentPollCount < 5) {
+    documentPollCount++;
+    documentPollTimer = window.setTimeout(() => run(() => loadDocuments(true)), 2500);
+  }
 }
 
 byId('open-documents').onclick = () => run(loadDocuments, byId('open-documents'));
 byId('refresh-documents').onclick = () => run(loadDocuments, byId('refresh-documents'));
-byId('documents-back').onclick = () => { view('history'); notice(); };
+byId('documents-back').onclick = () => run(runHistory, byId('documents-back'));
 byId('upload-form').onsubmit = (event) => {
   event.preventDefault();
   const file = byId('document-file').files[0];
@@ -263,6 +535,8 @@ byId('upload-form').onsubmit = (event) => {
     return;
   }
   run(async () => {
+    notice('Загружаем файл и отправляем на индексацию…');
+    const renderVersion = viewVersion;
     const content = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -270,6 +544,7 @@ byId('upload-form').onsubmit = (event) => {
       reader.readAsDataURL(file);
     });
     await api('/documents', 'POST', { name: file.name, format, content });
+    if (renderVersion !== viewVersion || byId('documents').hidden) return;
     byId('upload-form').reset();
     await loadDocuments();
   }, event.submitter);
@@ -280,12 +555,19 @@ byId('search-form').onsubmit = (event) => {
   const query = byId('document-query').value.trim();
   if (!query || pending) return;
   byId('search-results').replaceChildren();
+  const renderVersion = viewVersion;
   run(async () => {
-    const { fragments } = await api('/documents/search', 'POST', { query });
-    const rows = (fragments.length ? fragments : ['Совпадений нет.']).map((fragment) => {
+    const { fragments, results } = await api('/documents/search', 'POST', { query });
+    if (renderVersion !== viewVersion || byId('documents').hidden) return;
+    const ready = documentRows.some((doc) => doc.state === 'ready');
+    const matches = Array.isArray(results) ? results : fragments.map((text) => ({ text }));
+    const rows = (matches.length ? matches : [ready ? { text: 'Совпадений нет.' } : { text: 'Нет документов, готовых к поиску. Загрузите документ и дождитесь индексации.' }]).map((fragment) => {
       const row = document.createElement('li');
       row.className = 'event-text';
-      row.textContent = fragment;
+      if (fragment.name) {
+        const source = document.createElement('strong'); source.textContent = fragment.name; row.append(source);
+      }
+      const text = document.createElement('p'); text.textContent = fragment.text; row.append(text);
       return row;
     });
     byId('search-results').replaceChildren(...rows);
@@ -328,6 +610,9 @@ function resetApplications() {
     'application-preview-vacancy', 'application-preview-resume', 'application-version', 'application-preview-letter',
     'application-events', 'application-receipt', 'hh-campaign-status',
   ]) byId(id).replaceChildren();
+  byId('application-demo').hidden = true;
+  byId('open-application-demo').setAttribute('aria-expanded', 'false');
+  resetCampaignPreview();
   byId('application-detail').hidden = true;
 }
 
@@ -387,10 +672,16 @@ async function loadApplicationList(reset) {
   byId('application-empty').hidden = list.childElementCount > 0;
 }
 
-async function openApplications() {
+function openApplications() {
   byId('application-hub').hidden = false;
   byId('application-detail').hidden = true;
   view('applications');
+}
+
+async function openApplicationDemo() {
+  openApplications();
+  byId('application-demo').hidden = false;
+  byId('open-application-demo').setAttribute('aria-expanded', 'true');
   const { accounts } = await api(applicationsPath + '/accounts');
   setApplicationOptions('application-account', accounts, (account) => account.title, 'Нет аккаунта');
   // These functions render on success. Do not leave one rendering after the
@@ -473,18 +764,26 @@ function campaignLines(id, label) {
   return lines;
 }
 
+let hhCampaign;
+
+function resetCampaignPreview() {
+  hhCampaign = null;
+  const preview = byId('hh-campaign-preview');
+  preview.replaceChildren();
+  preview.hidden = true;
+  byId('hh-export').disabled = true;
+  byId('hh-campaign-status').textContent = '';
+}
+
+byId('hh-campaign-form').oninput = resetCampaignPreview;
 byId('hh-campaign-form').onsubmit = (event) => {
   event.preventDefault();
-  const status = byId('hh-campaign-status');
-  status.textContent = '';
-  let validationComplete = false;
-  let objectUrl;
-  let link;
+  resetCampaignPreview();
   try {
     const companies = campaignLines('hh-companies', 'Компании');
     const vacancyTerms = campaignLines('hh-vacancy-terms', 'Ключевые фразы');
     const resumeUrl = byId('hh-resume-url').value;
-    if (!/^https:\/\/hh\.ru\/resume\/[A-Za-z0-9]{1,128}$/.test(resumeUrl)) {
+    if (!/^https:\/\/hh\.ru\/resume\/[A-Za-z0-9]{1,128}(?![\s\S])/.test(resumeUrl)) {
       throw new Error('Укажите ссылку вида https://hh.ru/resume/ и идентификатор из латинских букв и цифр, без параметров.');
     }
     const letter = byId('hh-letter').value;
@@ -492,19 +791,43 @@ byId('hh-campaign-form').onsubmit = (event) => {
     const limitText = byId('hh-limit').value;
     const limit = Number(limitText);
     if (!/^[0-9]+$/.test(limitText) || !Number.isInteger(limit) || limit < 1 || limit > HH_CAMPAIGN_MAX_LIMIT) {
-      throw new Error('Число откликов за запуск — целое число от 1 до 20.');
+      throw new Error('Число кандидатов — целое число от 1 до 20.');
     }
-    const campaign = { version: 1, companies, vacancyTerms, resumeUrl, letter, limit };
-    validationComplete = true;
-    objectUrl = URL.createObjectURL(new Blob([JSON.stringify(campaign, null, 2)], { type: 'application/json' }));
+    hhCampaign = { version: 1, companies, vacancyTerms, resumeUrl, letter, limit };
+    const preview = byId('hh-campaign-preview');
+    for (const [label, value] of [
+      ['Компании', companies.join(', ')], ['Вакансии', vacancyTerms.join(', ')],
+      ['Резюме', resumeUrl], ['Письмо', letter || 'Без письма'], ['Кандидатов', String(limit)],
+    ]) {
+      const title = document.createElement('dt');
+      const content = document.createElement('dd');
+      title.textContent = label;
+      content.textContent = value;
+      content.className = 'event-text';
+      preview.append(title, content);
+    }
+    preview.hidden = false;
+    byId('hh-export').disabled = false;
+  } catch (error) {
+    byId('hh-campaign-status').textContent = error.message;
+  }
+};
+
+byId('hh-export').onclick = () => {
+  if (!hhCampaign) return;
+  const status = byId('hh-campaign-status');
+  let objectUrl;
+  let link;
+  try {
+    objectUrl = URL.createObjectURL(new Blob([JSON.stringify(hhCampaign, null, 2)], { type: 'application/json' }));
     link = document.createElement('a');
     link.href = objectUrl;
     link.download = HH_CAMPAIGN_FILENAME;
     document.body.append(link);
     link.click();
-    status.textContent = 'Файл ' + HH_CAMPAIGN_FILENAME + ' подготовлен. Импортируйте его в «Помощник автооткликов» в Chrome.';
-  } catch (error) {
-    status.textContent = validationComplete ? 'Не удалось скачать настройки. Попробуйте снова.' : error.message;
+    status.textContent = 'Скачан ' + HH_CAMPAIGN_FILENAME + '. Импортируйте его в «Помощник откликов на HH» в Chrome.';
+  } catch {
+    status.textContent = 'Не удалось скачать настройки. Попробуйте снова.';
   } finally {
     link?.remove();
     if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -513,7 +836,14 @@ byId('hh-campaign-form').onsubmit = (event) => {
 
 byId('open-applications').onclick = () => run(openApplications, byId('open-applications'));
 byId('applications-back').onclick = () => { view('history'); notice(); };
-byId('application-detail-back').onclick = () => run(openApplications, byId('application-detail-back'));
+byId('application-detail-back').onclick = () => run(openApplicationDemo, byId('application-detail-back'));
+byId('open-application-demo').onclick = () => {
+  if (byId('application-demo').hidden) run(openApplicationDemo, byId('open-application-demo'));
+  else {
+    byId('application-demo').hidden = true;
+    byId('open-application-demo').setAttribute('aria-expanded', 'false');
+  }
+};
 byId('application-more').onclick = () => run(() => loadApplicationList(false), byId('application-more'));
 byId('application-account').onchange = () => run(loadApplicationCatalog);
 byId('application-search-form').onsubmit = (event) => {
@@ -597,11 +927,18 @@ byId('application-refresh').onclick = () => run(
   () => loadApplicationDetail(activeApplication.id, false), byId('application-refresh'),
 );
 
+async function openInitialSection() {
+  const section = window.location.hash.slice(1);
+  if (section === 'settings') await loadSettings();
+  else if (section === 'documents') await loadDocuments();
+  else await runHistory();
+}
+
 run(async () => {
   try {
     const { user } = await api('/me');
     showProfile(user);
-    await runHistory();
+    await openInitialSection();
   } catch (error) {
     if (error.status !== 401) throw error;
     signedOut();

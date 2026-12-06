@@ -7,12 +7,15 @@ type InputState = { clickThrough: boolean; clickThroughAvailable: boolean; modeS
   clickThroughShortcutRegistered: boolean; hotkeyPrivacy: "unsupported"; reason: string; clickThroughReason: string | null };
 type WindowMode = { expanded: boolean; revision: number };
 type Context = { title: string | null; revision: string };
-type ModelKind = "text" | "vision";
+type ContextChoice = { id: string; title: string; active: boolean };
+type ContextPicker = { context: Context; contexts: ContextChoice[] };
+type ModelKind = "speech" | "text" | "vision";
 type ModelProfiles = {
   choices: Record<ModelKind, string | null>;
   defaults: Record<ModelKind, string | null>;
+  unavailable?: ModelKind[];
   models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high";
-    medianFirstTokenMs?: number }[];
+    medianFirstTokenMs?: number; fallbacks?: string[] }[];
 };
 type Meeting = {
   meetingId: string; title: string; startedAtUnixMs: number; state: string;
@@ -45,7 +48,7 @@ type DesktopEvent = Materials & {
 type Preview = { id: number; dataUrl: string | null };
 type Operation = "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
-  "history-review" | "history-review-request" | "history-event" |
+  "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
   "ask-last" | "ask-image" | "set-auto" | "watch-start" | "watch-stop";
 
@@ -80,7 +83,13 @@ let changingInput = false;
 let authenticated = false;
 let selectedTab: "focus" | "history" = "focus";
 let context: Context | undefined;
+let contextChoices: ContextChoice[] = [];
+let contextsRequest = 0;
+let contextBusy = false;
+let contextReady = false;
+let contextNotice = "";
 let contextEpoch = 0;
+let lastEndedMeetingId: string | undefined;
 let sessionEpoch = 0;
 let modelProfiles: ModelProfiles | undefined;
 let modelsBusy = false;
@@ -323,7 +332,13 @@ function clearSession(): void {
   stopFocusFit();
   authenticated = false;
   context = undefined;
+  contextChoices = [];
+  contextsRequest++;
+  contextBusy = false;
+  contextReady = false;
+  contextNotice = "";
   contextEpoch++;
+  lastEndedMeetingId = undefined;
   sessionEpoch++;
   modelsRequest++;
   modelsBusy = false;
@@ -497,18 +512,26 @@ function select(tab: "focus" | "history"): void {
 
 function drawFocus(): void {
   const restorePosition = preserveReadingPosition();
-  byId("context-title").textContent = context?.title ?? "Контекст не выбран на сайте";
   const meeting = active?.meeting;
+  byId("context-title").textContent = meeting?.title ?? context?.title ?? "Контекст не выбран на сайте";
+  const picker = byId<HTMLSelectElement>("context-picker");
+  picker.replaceChildren(new Option(contextChoices.length ? "Выберите контекст" : "Контекстов пока нет", ""));
+  for (const choice of contextChoices) picker.add(new Option(choice.title, choice.id));
+  picker.value = contextChoices.find(choice => choice.active)?.id ?? "";
+  picker.disabled = contextBusy || Boolean(active?.meeting) || !contextChoices.length;
+  byId<HTMLButtonElement>("refresh-context-list").disabled = contextBusy;
+  byId("context-list-status").textContent = contextBusy ? "Обновляем контекст…" : contextNotice || (contextChoices.length ? "Выбор применяется к следующим встречам." : "Создайте контекст в кабинете, затем обновите список.");
   byId("meeting-title").textContent = meeting?.title || "Фокус";
   setStatus("meeting-state", !active ? "Проверяем текущую встречу…"
     : !meeting ? "Готово к текстовой встрече"
     : meeting.canContinue ? "Встреча идёт" : "Встреча активна, но безопасное продолжение недоступно");
   byId("start-meeting").hidden = Boolean(!context || !active || meeting);
-  byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending;
-  byId<HTMLButtonElement>("confirm-replace").disabled = modelSavePending || !context;
+  byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending || contextBusy || !contextReady;
+  byId<HTMLButtonElement>("confirm-replace").disabled = modelSavePending || contextBusy || !contextReady || !context;
   byId("focus-guide-slot").hidden = !active || Boolean(meeting);
   byId("resume-meeting").hidden = !meeting?.canResume || meeting.canContinue;
   byId("replace-meeting").hidden = !meeting || meeting.canContinue || !context;
+  byId("open-ended-history").hidden = !lastEndedMeetingId || Boolean(meeting);
   byId("end-meeting").hidden = !meeting;
   byId("focus-context").hidden = Boolean(meeting?.canContinue);
   byId("ask-form").hidden = !meeting?.canContinue;
@@ -842,6 +865,21 @@ function showFocus(): void {
   };
   startFocusFit();
   byId("refresh-context").onclick = () => void run(refreshFocus);
+  byId("refresh-context-list").onclick = () => void run(loadContextChoices);
+  byId("open-cabinet").onclick = () => void run(async () => {
+    try { await core.invoke("open_cabinet", { section: "settings" }); }
+    catch { feedback("Не удалось открыть кабинет. Проверьте адрес ядра и доступность браузера."); }
+  });
+  byId("open-cabinet-documents").onclick = () => void run(() => openCabinet("documents"));
+  byId("open-cabinet-history").onclick = () => void run(() => openCabinet("history"));
+  byId<HTMLSelectElement>("context-picker").onchange = event => {
+    const id = (event.currentTarget as HTMLSelectElement).value;
+    if (id) void run(() => activateContext(id));
+  };
+  byId("open-ended-history").onclick = () => {
+    const meetingId = lastEndedMeetingId;
+    if (meetingId) void showHistory(meetingId);
+  };
   byId("sign-out").onclick = () => void run(async () => {
     await call("sign-out");
     clearSession();
@@ -875,7 +913,7 @@ function showFocus(): void {
   byId("confirm-replace").onclick = () => void run(() => startMeeting(active?.meeting?.meetingId));
 
   async function startMeeting(replaceExpectedId?: string): Promise<void> {
-    if (modelSavePending || !context) return;
+    if (modelSavePending || contextBusy || !contextReady || !context) return;
     const started = await submitLifecycle("start", async () => {
       if (!active || !context) return;
       const revision = context.revision;
@@ -957,6 +995,7 @@ function showFocus(): void {
       return { meetingId, expectedEpoch: meeting.epoch, commandLease: current.commandLease, opId: crypto.randomUUID() };
     });
     if (!ended) return;
+    lastEndedMeetingId = meetingId;
     active = undefined;
     draft = liveAnswer = liveQuestion = "";
     liveSections.clear();
@@ -968,6 +1007,11 @@ function showFocus(): void {
     await showHistory(meetingId);
   }
 
+}
+
+async function openCabinet(section: "history" | "documents" | "settings"): Promise<void> {
+  try { await core.invoke("open_cabinet", { section }); }
+  catch { feedback("Не удалось открыть раздел кабинета. Проверьте адрес ядра и доступность браузера."); }
 }
 
 function bindToolbarTooltips(): void {
@@ -1021,7 +1065,7 @@ function bindFocusSettings(): void {
     dialog.showModal();
     void loadModelProfiles();
   };
-  for (const kind of ["text", "vision"] as const) {
+  for (const kind of ["speech", "text", "vision"] as const) {
     byId<HTMLSelectElement>(`${kind}-model`).onchange = () => drawModelSave(kind);
     byId(`save-${kind}-model`).onclick = () => void saveModelProfile(kind);
   }
@@ -1080,20 +1124,28 @@ function drawModelSave(kind: ModelKind): void {
   if (!select) return;
   const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
   const selected = modelProfiles?.models.find(model => model.kind === kind && model.key === select.value);
+  const fallbacks = (selected?.fallbacks ?? []).map(key => modelProfiles?.models.find(model => model.key === key)?.title).filter(Boolean);
+  const details = byId(`${kind}-model-status`);
+  const choiceStatus = modelProfiles?.unavailable?.includes(kind) ? "Прежний выбор недоступен. " : "";
+  details.textContent = modelProfiles ? choiceStatus + (modelProfiles.choices[kind] ? "Настроено в аккаунте." :
+    modelProfiles.defaults[kind] ? "По умолчанию." : "Модель по умолчанию недоступна.")
+    + (selected ? ` Провайдер: ${selected.provider}.` : "")
+    + (fallbacks.length ? ` Резерв в каталоге: ${fallbacks.join(", ")}.` : "") : "";
+  details.hidden = !details.textContent;
   byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || select.value === effective;
-  if (kind === "vision") {
-    byId("vision-model-note").hidden = selected?.provider !== "fake";
-    const estimate = byId("vision-model-latency");
+  if (kind === "vision") byId("vision-model-note").hidden = selected?.provider !== "fake";
+  if (kind !== "speech") {
+    const estimate = byId(`${kind}-model-latency`);
     const ms = selected?.medianFirstTokenMs;
-    estimate.hidden = ms === undefined || !Number.isFinite(ms) || ms < 0;
-    estimate.textContent = !estimate.hidden && ms !== undefined
-      ? `До первого текста: ≈ ${ms.toLocaleString("ru-RU")} мс (медиана замеров)` : "";
+    estimate.hidden = false;
+    estimate.textContent = ms !== undefined && Number.isFinite(ms) && ms >= 0
+      ? `До первого текста: ≈ ${ms.toLocaleString("ru-RU")} мс (медиана реальных замеров)` : "Нет замеров";
   }
 }
 
 function drawModelProfiles(): void {
   if (!document.getElementById("text-model")) return;
-  for (const kind of ["text", "vision"] as const) {
+  for (const kind of ["speech", "text", "vision"] as const) {
     const select = byId<HTMLSelectElement>(`${kind}-model`);
     const available = modelProfiles?.models.filter(model => model.kind === kind) ?? [];
     const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
@@ -1143,7 +1195,7 @@ async function loadModelProfiles(): Promise<void> {
 }
 
 async function saveModelProfile(kind: ModelKind): Promise<void> {
-  if (modelsBusy || busy || !authenticated || privacy.status !== "verified") return;
+  if (modelsBusy || busy || contextBusy || !authenticated || privacy.status !== "verified") return;
   if (lifecycleOps.has("start")) {
     modelsNotice = "Сначала уточните результат начала встречи повтором команды.";
     drawModelProfiles();
@@ -1173,9 +1225,11 @@ async function saveModelProfile(kind: ModelKind): Promise<void> {
     }
     saved = true;
     contextEpoch++;
-    const refreshed = await call<{ context: Context }>("context");
+    const refreshed = await call<ContextPicker>("contexts");
     if (!isCurrent()) return;
     context = refreshed.context;
+    contextChoices = refreshed.contexts;
+    contextReady = true;
     modelsNotice = "Выбор сохранён в аккаунте для следующей встречи.";
   } catch (error) {
     if (!isCurrent()) return;
@@ -1199,23 +1253,99 @@ function focusShortcutLabel(shortcut: FocusShortcut, control = "Ctrl"): string {
 }
 
 async function refreshFocus(expectedView?: number): Promise<void> {
+  if (contextBusy || modelSavePending) return;
   const generation = privacy.generation;
-  const revisionEpoch = contextEpoch;
+  const accountEpoch = contextEpoch;
+  const request = ++contextsRequest;
   const epoch = sessionEpoch;
-  const isCurrent = () => authenticated && epoch === sessionEpoch && generation === privacy.generation &&
-    (expectedView === undefined || expectedView === view);
-  const contextRead = call<{ context: Context }>("context").catch((error: unknown) => ({ error }));
-  const current = await readActive();
-  if (!isCurrent()) return;
-  applyActive(current);
-  if (selectedTab === "focus" && authenticated) drawFocus();
-  if (current.meeting?.canContinue) await ensureWatch(current.meeting);
-  const result = await contextRead;
-  if (!isCurrent()) return;
-  if ("error" in result) { onError(result.error); return; }
-  if (revisionEpoch !== contextEpoch || modelSavePending) return;
-  context = result.context;
+  const sameSession = () => authenticated && epoch === sessionEpoch && generation === privacy.generation;
+  const isCurrent = () => sameSession() && (expectedView === undefined || expectedView === view);
+  contextBusy = true;
+  contextReady = false;
+  contextNotice = "";
   if (selectedTab === "focus") drawFocus();
+  try {
+    const current = await readActive();
+    if (!isCurrent() || request !== contextsRequest) return;
+    applyActive(current);
+    if (selectedTab === "focus" && authenticated) drawFocus();
+    if (current.meeting?.canContinue) await ensureWatch(current.meeting);
+    const result = await call<ContextPicker>("contexts");
+    if (!isCurrent() || request !== contextsRequest || accountEpoch !== contextEpoch || modelSavePending) return;
+    context = result.context;
+    contextChoices = result.contexts;
+    contextReady = true;
+  } catch (error) {
+    if (!isCurrent() || request !== contextsRequest) return;
+    contextNotice = "Не удалось обновить контекст. Повторите обновление перед началом встречи.";
+    onError(error);
+  } finally {
+    if (sameSession() && request === contextsRequest) {
+      contextBusy = false;
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
+}
+
+async function loadContextChoices(): Promise<void> {
+  if (contextBusy || modelSavePending) return;
+  const request = ++contextsRequest;
+  const epoch = sessionEpoch;
+  const accountEpoch = contextEpoch;
+  contextBusy = true;
+  contextReady = false;
+  contextNotice = "";
+  if (selectedTab === "focus") drawFocus();
+  try {
+    const result = await call<ContextPicker>("contexts");
+    if (request !== contextsRequest || epoch !== sessionEpoch || accountEpoch !== contextEpoch || !authenticated) return;
+    contextChoices = result.contexts;
+    context = result.context;
+    contextReady = true;
+  } catch (error) {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      contextNotice = "Не удалось обновить контекст. Повторите попытку перед началом встречи.";
+      onError(error);
+    }
+  } finally {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      contextBusy = false;
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
+}
+
+async function activateContext(id: string): Promise<void> {
+  if (active?.meeting || contextBusy || modelSavePending || !contextChoices.some(choice => choice.id === id)) return;
+  const request = ++contextsRequest;
+  const epoch = sessionEpoch;
+  contextEpoch++;
+  contextBusy = true;
+  contextReady = false;
+  contextNotice = "";
+  drawFocus();
+  try {
+    const result = await call<ContextPicker>("context-activate", { id });
+    if (request !== contextsRequest || epoch !== sessionEpoch || !authenticated || active?.meeting) return;
+    context = result.context;
+    contextChoices = result.contexts;
+    contextReady = true;
+    contextNotice = "";
+    feedback(contextChoices.some(choice => choice.id === id && choice.active)
+      ? "Контекст выбран для следующей встречи." : "Активный контекст изменился на другом устройстве. Проверьте выбор.");
+  } catch (error) {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      context = undefined;
+      contextReady = false;
+      contextNotice = "Сервер не подтвердил переключение. Обновите контекст перед началом встречи.";
+      onError(error);
+    }
+  } finally {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      contextBusy = false;
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
 }
 
 function meetingKey(meeting?: Meeting | null): string {

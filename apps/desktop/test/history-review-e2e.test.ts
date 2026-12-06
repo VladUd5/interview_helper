@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { DesktopContextResponse, DesktopHistoryDetailResponse } from '@ia/shared';
 import pino from 'pino';
 import { expect, it, vi } from 'vitest';
+import { createContext, updateContext } from '../../core/src/contexts.js';
 import { FIXED_CODE, SECRET, startCoreApp } from '../../core/test/helpers/app.js';
 import { HttpCore } from '../../node/src/core/http-core.js';
 import { buildNode } from '../../node/src/node.js';
@@ -175,11 +176,28 @@ async function runReviewScenario(realModel?: ReturnType<typeof readRealModelConf
     await core.allow(email);
     await runtime.result('request-code', { email });
     expect(await runtime.result('confirm-code', { email, code: FIXED_CODE })).toEqual({ signedIn: true });
+    const { rows: [owner] } = await core.db.query<{ id: string }>('select id from users where email=$1', [email]);
+    const userId = owner!.id;
+    const defaultContext = { title: 'Original setup', text: 'First fixture context', terms: ['old'] };
+    const chosenContext = { title: 'Practice setup', text: 'Pinned fixture context', terms: ['selection'] };
+    const a = await createContext(core.db, userId, defaultContext);
+    const b = await createContext(core.db, userId, chosenContext);
+    const { context: stale } = await runtime.result<DesktopContextResponse>('context-activate', { id: a.id });
+    const { context, contexts } = await runtime.result<DesktopContextResponse & { contexts: { id: string; active: boolean }[] }>(
+      'context-activate', { id: b.id });
+    expect(context).toMatchObject({ title: chosenContext.title });
+    expect(context.revision).not.toBe(stale.revision);
+    expect(contexts.filter(item => item.active).map(item => item.id)).toEqual([b.id]);
     const { startCommandLease } = await runtime.result<NativeActiveMeeting>('active');
-    const { context } = await runtime.result<DesktopContextResponse>('context');
+    expect(await runtime.request('start', {
+      opId: randomUUID(), commandLease: startCommandLease, contextRevision: stale.revision,
+    })).toMatchObject({ event: 'error', value: { code: 'conflict' } });
     const meeting = await runtime.result<NativeMeetingRef>('start', {
       opId: randomUUID(), commandLease: startCommandLease, contextRevision: context.revision,
     });
+    await updateContext(core.db, userId, b.id, { title: 'Changed while running', text: 'Future only', terms: ['different'] });
+    const { rows: [pinned] } = await core.db.query('select session_snapshot from meetings where id=$1', [meeting.meetingId]);
+    expect(pinned?.session_snapshot.context).toEqual({ text: chosenContext.text, terms: chosenContext.terms });
     const { meetingId, epoch, commandLease } = meeting;
     const args = { meetingId };
     const scope = { ...args, expectedEpoch: epoch, commandLease };
@@ -243,6 +261,8 @@ async function runReviewScenario(realModel?: ReturnType<typeof readRealModelConf
         event: 'error', value: { code: 'not_found' },
       });
     }
+    await runtime.result('sign-out');
+    expect(await runtime.request('contexts')).toMatchObject({ event: 'error', value: { code: 'unauthorized' } });
   } finally {
     try {
       await reviewService?.stop();

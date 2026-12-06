@@ -10,6 +10,7 @@ import { readEvidenceReview, requestEvidenceReview } from './evidence-review-job
 import { readDesktopAnswerFragment } from './desktop-documents.js';
 import { listCatalog } from './catalog.js';
 import { getModelChoices, setModel } from './settings.js';
+import { activateContext, listContextChoices } from './contexts.js';
 
 export const DESKTOP_ACCOUNT_PREFIX = '/desktop/v1';
 const DEFAULT_LIMIT = 50;
@@ -28,16 +29,21 @@ async function readDesktopModels(db: Db, userId: string) {
   const choices = await getModelChoices(db, userId);
   const { rows } = await db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults');
   const defaults = new Map(rows.map((row) => [row.name, row.model_key]));
-  const models = catalog.flatMap((model) => model.kind === 'speech' ? [] : [{
+  const models = catalog.map((model) => ({
     key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
-    ...(model.kind === 'vision' && model.provider !== 'fake' && model.medianFirstTokenMs !== null
+    ...(model.fallbacks.length ? { fallbacks: model.fallbacks } : {}),
+    ...(model.kind !== 'speech' && model.provider !== 'fake' && model.medianFirstTokenMs !== null &&
+      Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0
       ? { medianFirstTokenMs: model.medianFirstTokenMs } : {}),
-  }]);
-  const applicable = (kind: 'text' | 'vision', key: string | null | undefined): string | null =>
+  }));
+  const applicable = (kind: 'speech' | 'text' | 'vision', key: string | null | undefined): string | null =>
     models.find((model) => model.key === key && model.kind === kind)?.key ?? null;
+  const saved = { speech: applicable('speech', choices.speech), text: applicable('text', choices.text), vision: applicable('vision', choices.vision) };
+  const unavailable = (['speech', 'text', 'vision'] as const).filter((kind) => choices[kind] && !saved[kind]);
   return {
-    choices: { text: applicable('text', choices.text), vision: applicable('vision', choices.vision) },
-    defaults: { text: applicable('text', defaults.get('text')), vision: applicable('vision', defaults.get('vision')) },
+    choices: saved,
+    ...(unavailable.length ? { unavailable } : {}),
+    defaults: { speech: applicable('speech', defaults.get('speech')), text: applicable('text', defaults.get('text')), vision: applicable('vision', defaults.get('vision')) },
     models,
   };
 }
@@ -60,6 +66,23 @@ export async function readDesktopContext(db: QueryDb, userId: string): Promise<D
      from users u left join contexts c on c.user_id = u.id and c.active where u.id = $1`, [userId]);
   if (!row) throw new CoreError('not_found');
   return { title: row.title, revision: createHash('sha256').update(row.revision_input).digest('base64url') };
+}
+
+async function readContextPicker(db: Db, userId: string) {
+  const client = await db.connect();
+  try {
+    // A revision from another selection must never be paired with a stale list.
+    await client.query('begin isolation level repeatable read read only');
+    const context = await readDesktopContext(client, userId);
+    const contexts = await listContextChoices(client, userId);
+    await client.query('commit');
+    return { context, contexts };
+  } catch (error) {
+    await client.query('rollback').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function summary(row: MeetingRow): DesktopMeetingSummary {
@@ -149,6 +172,20 @@ async function readDesktopHistoryTurn(db: QueryDb, ownerId: string, meetingId: s
   return row;
 }
 
+/** Shared owner/meeting/event-scoped projection used by desktop and cabinet history. */
+export async function readDesktopHistoryEvent(db: QueryDb, ownerId: string, meetingId: string,
+  eventId: string): Promise<{ event: MeetingEvent }> {
+  const { rows: [event] } = await db.query<{
+    id: string; meeting_id: string; type: MeetingEvent['type']; payload: object; at: string;
+  }>(
+    `select e.id, e.meeting_id, e.type, e.payload, round(extract(epoch from e.at) * 1000) as at
+     from meeting_events e join meetings m on m.id = e.meeting_id
+     where m.user_id = $1 and e.meeting_id = $2 and e.id = $3`, [ownerId, meetingId, eventId]);
+  if (!event) throw new CoreError('not_found');
+  return { event: { ...event.payload, id: event.id, meetingId: event.meeting_id,
+    type: event.type, at: Number(event.at) } as MeetingEvent };
+}
+
 export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEnabled: boolean; signer: { jwks(): { keys: object[] } } }> =
   async (app, { db, signer, evidenceReviewEnabled }) => {
     app.decorateRequest('desktopOwnerId', '');
@@ -167,11 +204,17 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
     const owner = (req: unknown): string => (req as { desktopOwnerId: string }).desktopOwnerId;
     app.get('/models', async (req) => readDesktopModels(db, owner(req)));
     app.put('/models', async (req) => {
-      const { kind, key } = z.object({ kind: z.enum(['text', 'vision']), key: z.string().min(1) }).strict().parse(req.body);
+      const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1) }).strict().parse(req.body);
       await setModel(db, owner(req), kind, key);
       return readDesktopModels(db, owner(req));
     });
     app.get('/context', async (req) => ({ context: await readDesktopContext(db, owner(req)) }));
+    app.get('/contexts', async (req) => readContextPicker(db, owner(req)));
+    app.post('/contexts/:id/activate', async (req) => {
+      const { id } = z.object({ id: uuid }).strict().parse(req.params);
+      await activateContext(db, owner(req), id);
+      return readContextPicker(db, owner(req));
+    });
     app.get('/history', async (req) => listDesktopHistory(db, owner(req), req.query));
     app.get('/history/:meetingId', async (req) => {
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
@@ -191,14 +234,7 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
     });
     app.get('/history/:meetingId/events/:eventId', async (req) => {
       const { meetingId, eventId } = z.object({ meetingId: uuid, eventId: uuid }).parse(req.params);
-      const { rows: [event] } = await db.query<{
-        id: string; meeting_id: string; type: MeetingEvent['type']; payload: object; at: string;
-      }>(
-        `select e.id, e.meeting_id, e.type, e.payload, round(extract(epoch from e.at) * 1000) as at
-         from meeting_events e join meetings m on m.id = e.meeting_id
-         where m.user_id = $1 and e.meeting_id = $2 and e.id = $3`, [owner(req), meetingId, eventId]);
-      if (!event) throw new CoreError('not_found');
-      return { event: { ...event.payload, id: event.id, meetingId: event.meeting_id, type: event.type, at: Number(event.at) } as MeetingEvent };
+      return readDesktopHistoryEvent(db, owner(req), meetingId, eventId);
     });
     app.get('/history/:meetingId/turns/:turnId', async (req) => {
       const { meetingId, turnId } = z.object({ meetingId: uuid, turnId: uuid }).parse(req.params);

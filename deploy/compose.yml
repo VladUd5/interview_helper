@@ -79,6 +79,7 @@ services:
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required}
       SMTP_URL: ${SMTP_URL:-}
       MAIL_FROM: ${MAIL_FROM:-}
+      REVIEW_WORKER_SECRET: ${REVIEW_WORKER_SECRET:-}
       FILES_DIR: /app/data/files
       DEV_FIXED_CODE: ${DEV_FIXED_CODE:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}

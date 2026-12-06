@@ -32,10 +32,11 @@ let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
-  jobs.stop();
+  const stoppedJobs = jobs.stop();
   try {
     await app.close();
   } finally {
+    await stoppedJobs;
     await db.end().catch(() => undefined);
     process.exit(0);
   }

@@ -80,16 +80,22 @@ try {
       };
       await wait(() => el('read-profile') && document.readyState === 'complete');
       let href = 'https://hh.ru/';
-      let preparedLetter;
-      const submitted = [];
+      let permitted = false;
+      const opened = [];
+      const storage = {};
       const operations = [];
       const vacancies = ['12', '13'].map((id) => ({
         id, title: 'Инженер', company: 'Пример', url: 'https://hh.ru/vacancy/' + id,
       }));
       Object.assign(chrome, {
-        permissions: { request: async () => true },
+        permissions: { request: async () => permitted },
+        storage: { local: {
+          get: async (key) => key === null ? {...storage}
+            : Object.hasOwn(storage, key) ? {[key]: storage[key]} : {},
+          set: async (entries) => Object.assign(storage, entries),
+        } },
         tabs: {
-          create: async () => ({id: 1}),
+          create: async ({url, active}) => { if (active) opened.push(url); return {id: 1}; },
           update: async (_, options) => { if (options.url) href = options.url; },
           remove: async () => {},
           get: async () => ({url: href, status: 'complete'}),
@@ -97,75 +103,56 @@ try {
         scripting: {
           executeScript: async ({args: [{ kind, resumeId, letter, vacancy }]}) => {
             operations.push({kind, resumeId, id: vacancy?.id});
-            if (kind === 'prepare' && href === 'https://hh.ru/applicant/vacancy_response?vacancyId=12') {
-              preparedLetter = letter;
+            if (kind === 'prepare' || kind === 'submit' || kind === 'open-letter') {
+              throw new Error('Manual flow must not interact with an application form');
             }
-            if (kind === 'submit') submitted.push({id: vacancy.id, resumeId, href});
             return [{result: kind === 'resumes' ? {
               status: 'ready',
               value: ['A', 'B'].map((id) => ({id, title: 'Резюме ' + id, resumeUrl: 'https://hh.ru/resume/' + id})),
             } : kind === 'search' || (kind === 'recommendations' && resumeId === 'B') ? {
               status: 'ready', value: vacancies,
-            } : kind === 'prepare' && vacancy.id === '12' && letter ? {status: 'review', letterFilled: true}
-              : kind === 'prepare' || kind === 'submit' || (kind === 'receipt' && vacancy.id === '12')
-                ? {status: 'ready'} : {status: 'blocked'}}];
+            } : kind === 'receipt' ? {status: 'ready'} : {status: 'blocked'}}];
           },
         },
       });
       el('read-profile').click();
-      await wait(() => !el('resume-chooser').hidden && !el('read-profile').disabled);
-      el('profile-resume').value = 'B';
-      el('recommendations').click();
-      await wait(() => el('results').querySelectorAll('li').length === 2 && !el('read-profile').disabled);
-      if (!el('start').disabled) throw new Error('Submission is enabled without a selected vacancy');
-      if (!el('summary').textContent.includes('Резюме B')) throw new Error('Active resume is not visible');
-      const choose = (id) => el('results').querySelector('input[value="' + id + '"]');
-      choose('12').click();
-      el('cover-letter').value = 'Письмо из панели';
-      el('start').click();
-      await wait(() => !el('read-profile').disabled);
-      if (preparedLetter !== 'Письмо из панели' || !el('status').textContent.includes('Письмо заполнено')) {
-        throw new Error('Panel did not pass the letter or show the review status');
-      }
-      el('read-profile').click();
-      await wait(() => !el('resume-chooser').hidden && !el('read-profile').disabled);
-      if (el('profile-resume').value !== 'A' || !el('start').disabled || !el('summary').hidden) {
-        throw new Error('Previous campaign is still armed after profile refresh');
-      }
-      const file = new File([JSON.stringify({
-        version: 1, companies: ['Пример'], vacancyTerms: ['Инженер'],
-        resumeUrl: 'https://hh.ru/resume/B', letter: '', limit: 5,
-      })], 'hh-campaign.json');
+      await wait(() => el('status').textContent.includes('не предоставил'));
+      if (opened.length) throw new Error('Permission denial opened a vacancy');
+      permitted = true;
       const upload = new DataTransfer();
-      upload.items.add(file);
+      upload.items.add(new File([JSON.stringify({
+        version: 1, companies: ['Пример'], vacancyTerms: ['Инженер'],
+        resumeUrl: 'https://hh.ru/resume/B', letter: 'Письмо из кабинета', limit: 1,
+      })], 'hh-campaign.json'));
       el('campaign-file').files = upload.files;
       el('campaign-file').dispatchEvent(new Event('change'));
       await wait(() => !el('preview').disabled);
-      if (!el('start').disabled) throw new Error('Imported filters are armed before preview');
+      if (!el('start').disabled) throw new Error('Handoff enabled before selection');
+      const choose = (id) => el('results').querySelector('input[value="' + id + '"]');
       el('preview').click();
-      await wait(() => choose('13') && !el('preview').disabled);
-      if (!el('summary').textContent.includes('Резюме B') || !el('start').disabled) {
-        throw new Error('Preview did not show the imported resume or armed submission too early');
-      }
-      choose('13').click();
-      const sentFrom = operations.length;
-      el('start').click();
-      await wait(() => el('status').textContent.includes('Ответ не подтверждён') && !el('preview').disabled);
-      if (JSON.stringify(submitted) !== JSON.stringify([{
-        id: '13', resumeId: 'B', href: 'https://hh.ru/applicant/vacancy_response?vacancyId=13',
-      }]) || operations.slice(sentFrom).some(({kind}) => kind === 'search')) {
-        throw new Error('Did not submit exactly the selected ID and resume without another search');
-      }
-      if (!el('start').disabled || el('history').hidden) throw new Error('An uncertain outcome must offer reconciliation, not resubmission');
+      el('stop').click();
+      await wait(() => !el('preview').disabled);
+      if (opened.length || Object.keys(storage).length) throw new Error('Cancel created a handoff');
       el('preview').click();
-      await wait(() => !el('preview').disabled && el('results').textContent.includes('запись о предыдущей попытке'));
-      if (choose('13') || submitted.length !== 1) throw new Error('Reserved vacancy is selectable after refreshing preview');
+      await wait(() => choose('12') && !el('preview').disabled);
+      if (choose('13')) throw new Error('Campaign candidate limit was not applied');
       choose('12').click();
-      el('start').click();
-      await wait(() => el('status').textContent.includes('HH подтвердил отклик.'));
-      if (submitted.length !== 2 || submitted[1].id !== '12' || !el('history').hidden || !el('start').disabled) {
-        throw new Error('Successful single submission did not update the outcome and disarm the button');
+      if (!el('summary').textContent.includes('Резюме B') || el('cover-letter').value !== 'Письмо из кабинета') {
+        throw new Error('Resume and letter are not available for manual review');
       }
+      el('start').click();
+      await wait(() => el('manual-history').querySelector('li'));
+      if (JSON.stringify(opened) !== JSON.stringify(['https://hh.ru/vacancy/12'])) throw new Error('Wrong vacancy handoff');
+      const row = el('manual-history').querySelector('li');
+      if (!row.textContent.includes('не подтверждён')) throw new Error('Tab opening was claimed as success');
+      row.querySelector('button').click();
+      await wait(() => row !== el('manual-history').querySelector('li') && el('manual-history').textContent.includes('Отмечено вами'));
+      el('manual-history').querySelectorAll('button')[1].click();
+      await wait(() => el('manual-history').textContent.includes('HH подтвердил'));
+      if (!Object.values(storage).some((record) => record.manual && record.confirmed)) throw new Error('Outcomes were not persisted separately');
+      if (operations.some(({kind}) => ['prepare', 'open-letter', 'submit'].includes(kind))) throw new Error('Unexpected application action');
+      el('read-profile').click();
+      await wait(() => !el('resume-chooser').hidden && !el('read-profile').disabled);
       const nextUpload = new DataTransfer();
       nextUpload.items.add(new File([JSON.stringify({
         version: 1, companies: ['Пример'], vacancyTerms: ['Инженер'],
@@ -184,7 +171,7 @@ try {
   }, sessionId);
   assert.equal(result.exceptionDetails?.exception?.description, undefined);
   assert.equal(result.result.value, 'PASS');
-  console.log('PASS exact vacancy selection, confirmed and unknown outcomes, and campaign isolation');
+  console.log('PASS manual vacancy handoff, separate outcomes, and campaign isolation');
 } finally {
   if (chrome.pid && chrome.exitCode === null) {
     chrome.kill();

@@ -1,28 +1,18 @@
-import { MAX_LETTER_LENGTH, parseCampaign, runCampaign } from './campaign.js';
+import { MAX_LETTER_LENGTH, matchesCampaign, parseCampaign, runCampaign } from './campaign.js';
 import { campaignFromRecommendations, createBrowserAdapter, createLedger } from './browser.js';
 
 const HH_PERMISSION = { origins: ['https://hh.ru/*'] };
 const MAX_CONFIG_FILE_BYTES = 80_000;
 const labels = {
   match: 'Подходит',
-  reserved: 'Не отправлено повторно: есть запись о предыдущей попытке',
-  'form-unrecognized': 'Не отправлено: помощник не распознал форму отклика HH',
-  'questions-required': 'Не отправлено: работодатель требует ответы на вопросы',
-  blocked: 'Остановлено',
-  review: 'Требуется проверка формы на hh.ru — не отправлено',
-  'review-letter': 'Письмо заполнено, требуется проверить резюме на hh.ru — не отправлено',
-  submitted: 'Площадка подтвердила отклик',
-  unknown: 'Исход неизвестен — повтора не будет',
+  reserved: 'Есть запись о прежней попытке; проверьте отклики на HH',
+  blocked: 'Не удалось проверить вакансию',
 };
 const endings = {
-  finished: 'Подборка обработана.',
-  limit: 'HH подтвердил отклик.',
-  blocked: 'Остановлено: проверьте вход или вкладку hh.ru.',
-  review: 'Форма оставлена открытой: проверьте резюме и письмо и отправьте отклик вручную.',
-  'review-letter': 'Письмо заполнено в открытой форме. Проверьте резюме и отправьте отклик вручную.',
-  unknown: 'Ответ не подтверждён. Проверьте отклики на hh.ru; помощник повторно не отправит.',
+  blocked: 'Остановлено: проверьте вход на hh.ru и повторите поиск.',
   cancelled: 'Запуск остановлен.',
 };
+const OUTCOME_PREFIX = 'manual-review:';
 
 const fileInput = document.getElementById('campaign-file');
 const letterInput = document.getElementById('cover-letter');
@@ -41,23 +31,29 @@ const vacanciesField = document.getElementById('vacancies');
 const selection = document.getElementById('selection');
 const historyLink = document.getElementById('history');
 const rows = new Map();
+const manualHistory = document.getElementById('manual-history');
+const manualHistorySection = document.getElementById('manual-history-section');
 let profiles = [];
 let campaign;
 let suggestedVacancies;
 let selectedVacancy;
 let running;
+let openingVacancy = false;
+let historyLoad = 0;
 
 function updateControls() {
-  fileInput.disabled = Boolean(running);
-  letterInput.disabled = Boolean(running);
-  readProfile.disabled = resumeSelect.disabled = recommendations.disabled = Boolean(running);
-  vacanciesField.disabled = Boolean(running);
-  preview.disabled = !campaign || Boolean(running);
-  start.disabled = !selectedVacancy || Boolean(running);
+  const busy = Boolean(running) || openingVacancy;
+  fileInput.disabled = busy;
+  letterInput.disabled = busy;
+  readProfile.disabled = resumeSelect.disabled = recommendations.disabled = busy;
+  vacanciesField.disabled = busy;
+  preview.disabled = !campaign || busy;
+  start.disabled = !selectedVacancy || busy;
   selection.hidden = !selectedVacancy;
   selection.textContent = selectedVacancy ? 'Выбрана вакансия: ' + selectedVacancy.title
     + ' · ' + selectedVacancy.company + ' (№ ' + selectedVacancy.id + ')' : '';
   stop.disabled = !running || running.signal.aborted;
+  for (const button of manualHistory.querySelectorAll('button')) button.disabled = busy;
 }
 
 function clearResults() {
@@ -67,14 +63,14 @@ function clearResults() {
   vacanciesField.hidden = true;
 }
 
-function showSummary(resume) {
+function showSummary(resume = 'Из файла настроек') {
   summary.hidden = !campaign;
   if (!campaign) {
     summary.textContent = '';
     return;
   }
-  summary.textContent = 'Резюме: ' + resume + '. Компании: ' + campaign.companies.join(', ') + '. Вакансии: '
-    + campaign.vacancyTerms.join(', ') + '.';
+  summary.textContent = 'Резюме: ' + resume + ' (' + campaign.resumeUrl + '). Компании: ' + campaign.companies.join(', ') + '. Вакансии: '
+    + campaign.vacancyTerms.join(', ') + '. До ' + campaign.limit + ' кандидатов.';
 }
 
 function useCampaign(settings, candidates, resume = 'Из файла настроек') {
@@ -135,7 +131,7 @@ function report({ id, title, company, status: state }, selectable = false) {
 }
 
 async function inBrowser(task, opening = 'Открываю подборку в Chrome.') {
-  if (running) return;
+  if (running || openingVacancy) return;
   const controller = new AbortController();
   running = controller;
   status.textContent = opening;
@@ -153,11 +149,10 @@ async function inBrowser(task, opening = 'Открываю подборку в C
       controller.signal.throwIfAborted();
       const tab = await chrome.tabs.create({ url: 'https://hh.ru/', active: false });
       if (!Number.isInteger(tab.id)) throw new Error('Could not open tab');
-      let keepTab = false;
       try {
-        keepTab = await task(createBrowserAdapter(tab.id), controller.signal) === true;
+        await task(createBrowserAdapter(tab.id), controller.signal);
       } finally {
-        if (!keepTab) await chrome.tabs.remove(tab.id).catch(() => {});
+        await chrome.tabs.remove(tab.id).catch(() => {});
       }
     });
   } catch {
@@ -168,42 +163,98 @@ async function inBrowser(task, opening = 'Открываю подборку в C
   }
 }
 
-function run({ settings, candidates, adapter, signal, mode }) {
-  return runCampaign({
-    campaign: settings,
-    adapter: candidates ? { ...adapter, search: async () => candidates } : adapter,
+async function displayPreview(adapter, signal) {
+  const result = await runCampaign({
+    campaign,
+    adapter: suggestedVacancies ? { search: async () => suggestedVacancies } : adapter,
     ledger: createLedger(chrome.storage.local),
     signal,
-    onProgress: (result) => report(result, mode === 'preview'),
-    mode,
+    onProgress: (item) => report(item, true),
+    mode: 'manual-preview',
+  });
+  status.textContent = endings[result.reason] ?? (results.querySelector('input[type="radio"]')
+    ? 'Выберите вакансию для ручной проверки.'
+    : 'Новых подходящих вакансий нет. Попробуйте изменить фильтры.');
+}
+
+async function recordOutcome(vacancy, changes = {}) {
+  const key = OUTCOME_PREFIX + vacancy.id;
+  await navigator.locks.request(key, async () => {
+    const stored = (await chrome.storage.local.get(key))[key];
+    await chrome.storage.local.set({
+      [key]: { vacancy, manual: stored?.manual === true, confirmed: stored?.confirmed === true,
+        ...changes, updatedAt: Date.now() },
+    });
   });
 }
 
-async function displayPreview(adapter, signal) {
-  const result = await run({ settings: campaign, candidates: suggestedVacancies, adapter, signal, mode: 'preview' });
-  status.textContent = endings[result.reason];
-  if (result.reason === 'finished') {
-    status.textContent = results.querySelector('input[type="radio"]')
-      ? 'Выберите одну вакансию.'
-      : 'Нет вакансий, доступных для отправки.';
+async function showManualHistory() {
+  const load = ++historyLoad;
+  const stored = await chrome.storage.local.get(null);
+  if (load !== historyLoad) return;
+  const outcomes = Object.entries(stored)
+    .filter(([key, entry]) => entry?.vacancy && /^[0-9]{1,30}$/.test(entry.vacancy.id)
+      && key === OUTCOME_PREFIX + entry.vacancy.id)
+    .map(([, entry]) => entry)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  manualHistory.replaceChildren();
+  manualHistorySection.hidden = !outcomes.length;
+  for (const { vacancy, manual, confirmed } of outcomes.slice(0, 50)) {
+    const row = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = 'https://hh.ru/vacancy/' + vacancy.id;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = vacancy.title;
+    const mark = document.createElement('button');
+    mark.textContent = manual ? 'Снять мою отметку' : 'Я откликнулся вручную';
+    mark.onclick = async () => {
+      mark.disabled = true;
+      try {
+        await recordOutcome(vacancy, { manual: !manual });
+        await showManualHistory();
+      } catch {
+        status.textContent = 'Не удалось сохранить отметку. Повторите попытку.';
+        updateControls();
+      }
+    };
+    const verify = document.createElement('button');
+    verify.textContent = 'Проверить на HH';
+    verify.onclick = () => void inBrowser(async (adapter, signal) => {
+      const found = await adapter.verifyReceipt({ ...vacancy, url: link.href }, signal);
+      signal.throwIfAborted();
+      if (found) await recordOutcome(vacancy, { confirmed: true });
+      await showManualHistory();
+      status.textContent = found ? 'HH подтвердил отклик на эту вакансию.'
+        : 'Подтверждение не найдено. Проверьте историю откликов на HH.';
+      if (!found) historyLink.hidden = false;
+    }, 'Проверяю отметку площадки. Ничего не отправляю.');
+    row.append(link, ' · ' + vacancy.company + ' · № ' + vacancy.id + ' — '
+      + (manual ? 'Отмечено вами · ' : '')
+      + (confirmed ? 'HH подтвердил отклик' : 'Отклик не подтверждён площадкой'), ' ', mark, ' ', verify);
+    manualHistory.append(row);
   }
-  return result.reason === 'blocked';
+  updateControls();
 }
 
-function submitSelected() {
-  if (!campaign || !selectedVacancy || running) return;
+async function openSelected() {
   const vacancy = selectedVacancy;
-  const letter = letterInput.value;
-  const settings = { ...campaign, letter: letter.trim() ? letter : '', limit: 1 };
-  return inBrowser(async (adapter, signal) => {
+  if (!campaign || !vacancy || running || openingVacancy || !matchesCampaign(campaign, vacancy)) return;
+  openingVacancy = true;
+  updateControls();
+  try {
+    await chrome.tabs.create({ url: vacancy.url, active: true });
     selectedVacancy = undefined;
-    historyLink.hidden = true;
-    const result = await run({ settings, candidates: [vacancy], adapter, signal, mode: 'submit' });
-    status.textContent = result.reason === 'finished'
-      ? 'Отклик не отправлен. Причина указана напротив вакансии.' : endings[result.reason];
-    if (result.reason === 'unknown') historyLink.hidden = false;
-    return ['unknown', 'blocked', 'review', 'review-letter'].includes(result.reason);
-  }, 'Открываю форму выбранной вакансии.');
+    status.textContent = 'Вакансия открыта. Проверьте резюме и письмо и отправьте отклик сами на HH.';
+    await recordOutcome(vacancy);
+    await showManualHistory();
+  } catch {
+    status.textContent = selectedVacancy ? 'Не удалось открыть вакансию. Повторите попытку.'
+      : 'Вакансия открыта, но локальная запись не сохранена.';
+  } finally {
+    openingVacancy = false;
+    updateControls();
+  }
 }
 
 readProfile.addEventListener('click', () => {
@@ -265,7 +316,10 @@ preview.addEventListener('click', () => {
     return displayPreview(adapter, signal);
   });
 });
-start.addEventListener('click', () => { void submitSelected(); });
+start.addEventListener('click', () => { void openSelected(); });
+void showManualHistory().catch(() => {
+  status.textContent = 'Не удалось загрузить локальную историю.';
+});
 stop.addEventListener('click', () => {
   running?.abort();
   updateControls();

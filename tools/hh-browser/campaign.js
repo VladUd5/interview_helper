@@ -68,7 +68,7 @@ export function matchesCampaign(campaign, vacancy) {
  */
 export async function runCampaign({ campaign: input, adapter, ledger, signal, onProgress, mode }) {
   const campaign = parseCampaign(input);
-  if (mode !== 'preview' && mode !== 'submit') throw new TypeError('Invalid campaign mode');
+  if (!['preview', 'manual-preview', 'submit'].includes(mode)) throw new TypeError('Invalid campaign mode');
   if (!adapter || typeof adapter.search !== 'function'
     || (mode === 'submit' && (typeof adapter.prepare !== 'function' || typeof adapter.submit !== 'function'))
     || !ledger || typeof ledger.has !== 'function'
@@ -77,6 +77,7 @@ export async function runCampaign({ campaign: input, adapter, ledger, signal, on
 
   let matched = 0;
   let submitted = 0;
+  let selectable = 0;
   const seen = new Set();
   const result = (reason) => ({ matched, submitted, reason });
   const cancelled = () => signal?.aborted === true;
@@ -126,7 +127,8 @@ export async function runCampaign({ campaign: input, adapter, ledger, signal, on
       }
       await report(vacancy, 'match');
       if (cancelled()) return result('cancelled');
-      if (mode === 'preview') continue;
+      if (mode === 'manual-preview' && ++selectable >= campaign.limit) return result('preview-limit');
+      if (mode !== 'submit') continue;
 
       let prepared;
       try {

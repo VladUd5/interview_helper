@@ -238,3 +238,17 @@ test('unexpected storage responses and non-array searches fail closed', async ()
     assert.equal(h.calls.some((call) => call.startsWith('submit')), false);
   }
 });
+
+test('manual preview limits selectable unique vacancies without preparing or submitting', async () => {
+  const h = harness({
+    search: async () => [vacancy('1'), vacancy('2'), vacancy('2'),
+      vacancy('3', { url: 'https://outside.invalid/vacancy/3' }), vacancy('4'), vacancy('5')],
+    prepare: async () => assert.fail('manual preview must not open an application form'),
+    submit: async () => assert.fail('manual preview must not submit'),
+  });
+  h.reservations.add('1');
+  const result = await runCampaign({ ...h.args, mode: 'manual-preview' });
+  assert.deepEqual(result, { matched: 3, submitted: 0, reason: 'preview-limit' });
+  assert.deepEqual(h.progress.map(({ id, status }) => [id, status]), [['1', 'reserved'], ['2', 'match'], ['4', 'match']]);
+  assert.deepEqual([...h.reservations], ['1']);
+});

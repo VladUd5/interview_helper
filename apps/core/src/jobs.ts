@@ -3,9 +3,11 @@ import type { Db } from './db.js';
 import { loadCoreConfig } from './config.js';
 import { closeSilent } from './meetings.js';
 import { recomputeMedians } from './latency.js';
+import { indexNextDocument } from './documents.js';
 import { purgeDeletedHistoryFiles } from './files.js';
 
 const cfg = loadCoreConfig({});
+const DOCUMENT_INDEX_INTERVAL_MS = 1_000;
 
 /** Deletes expired login codes; returns how many. */
 export async function runCleanup(db: Db, now: Date): Promise<number> {
@@ -23,25 +25,35 @@ export function runMedians(db: Db, now: Date): Promise<void> {
 }
 
 /** Starts the periodic jobs; a failure is logged (no payload text) and never stops the others or later runs. */
-export function startJobs(a: { db: Db; log: Logger; filesDir?: string }): { stop(): void } {
+export function startJobs(a: { db: Db; log: Logger; filesDir?: string }): { stop(): Promise<void> } {
+  const stop = new AbortController();
+  const active = new Map<string, Promise<void>>();
   const jobs: [string, number, (db: Db, now: Date) => Promise<unknown>][] = [
     ['cleanup', 10 * 60_000, runCleanup],
     ['silence', 5 * 60_000, runSilenceClose],
     ['medians', 10 * 60_000, runMedians],
+    ['documents', DOCUMENT_INDEX_INTERVAL_MS, (db) => indexNextDocument(db, stop.signal)],
   ];
   const filesDir = a.filesDir;
   if (filesDir !== undefined) jobs.push(['history-file-cleanup', 5_000, (db) => purgeDeletedHistoryFiles(db, filesDir)]);
   const timers = jobs.map(([job, every, run]) => {
-    let running = false;
     const timer = setInterval(() => {
-      if (running) return;
-      running = true;
-      run(a.db, new Date())
-        .catch((e: unknown) => a.log.error({ job, err: e instanceof Error ? e.name : 'error' }, 'background job failed'))
-        .finally(() => { running = false; });
+      if (stop.signal.aborted || active.has(job)) return;
+      const task = run(a.db, new Date())
+        .catch((e: unknown) => {
+          if (!stop.signal.aborted) a.log.error({ job, err: e instanceof Error ? e.name : 'error' }, 'background job failed');
+        })
+        .then(() => { active.delete(job); });
+      active.set(job, task);
     }, every);
     timer.unref();
     return timer;
   });
-  return { stop: () => timers.forEach(clearInterval) };
+  return {
+    async stop() {
+      stop.abort();
+      timers.forEach(clearInterval);
+      await Promise.allSettled(active.values());
+    },
+  };
 }

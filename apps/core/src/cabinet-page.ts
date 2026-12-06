@@ -34,7 +34,7 @@ const page = `<!doctype html>
     <div class="section-head"><h1>Мои встречи</h1><span id="identity"></span></div>
     <div class="actions"><button id="open-settings" type="button" class="secondary">Настройки</button>
     <button id="open-documents" type="button" class="secondary">Документы</button>
-    <button id="open-applications" type="button" class="secondary">Автоотклики</button></div>
+    <button id="open-applications" type="button" class="secondary">Подготовка откликов</button></div>
     <p id="empty" hidden>У вас пока нет встреч.</p>
     <ul id="meetings"></ul>
     <button id="more" type="button" class="secondary" hidden>Загрузить ещё</button>
@@ -42,18 +42,27 @@ const page = `<!doctype html>
   <section id="settings" hidden>
     <button id="settings-back" type="button" class="secondary">К списку встреч</button>
     <h1>Настройки</h1>
-    <form id="context-form">
+    <p>Активный контекст применяется к следующим встречам. Изменения не меняют уже начатую встречу.</p>
+    <p id="context-empty" hidden>Контекстов пока нет. Создайте контекст для подготовки встречи.</p>
+    <ul id="context-list"></ul>
+    <form id="context-form" hidden>
+      <h2 id="context-editor-title">Новый контекст</h2>
+      <label for="context-name">Название</label>
+      <input id="context-name" maxlength="200" required>
       <label for="context-text">Контекст встречи</label>
       <textarea id="context-text" maxlength="20000" rows="6"></textarea>
       <label for="context-terms">Термины — по одному на строку</label>
       <textarea id="context-terms" rows="3"></textarea>
-      <button>Сохранить контекст</button>
+      <div class="actions"><button id="context-save">Сохранить контекст</button><button id="context-cancel" type="button" class="secondary">Отмена</button></div>
     </form>
+    <button id="context-create" type="button" class="secondary">Создать контекст</button>
     <div id="model-forms"></div>
   </section>
   <section id="documents" hidden>
     <button id="documents-back" type="button" class="secondary">К списку встреч</button>
     <h1>Документы</h1>
+    <p>Готовые документы доступны для поиска и подготовки следующих встреч; встреча, которая уже идёт, не меняется.</p>
+    <p id="documents-empty" hidden>Нет документов, готовых к поиску. Загрузите TXT, Markdown или PDF, затем дождитесь индексации.</p>
     <form id="upload-form">
       <label for="document-file">Файл TXT, Markdown или PDF — до 2 МБ</label>
       <input id="document-file" type="file" accept=".txt,.md,.markdown,.pdf" required>
@@ -70,11 +79,11 @@ const page = `<!doctype html>
   </section>
   <section id="applications" hidden>
     <button id="applications-back" type="button" class="secondary">К списку встреч</button>
-    <h1>Автоотклики</h1>
+    <h1>Подготовка откликов</h1>
     <div id="application-hub">
       <div class="hh-setup">
         <h2>Помощник откликов на hh.ru</h2>
-        <p>Откройте Chrome-расширение «Помощник автооткликов» (папка tools/hh-browser), чтобы получить подборку по резюме hh.ru. Чтобы задать конкретные компании, вакансии и письмо, скачайте настройки ниже и импортируйте их в помощник.</p>
+        <p>В Chrome откройте chrome://extensions, включите режим разработчика и выберите «Загрузить распакованное расширение» → папку tools/hh-browser. Откройте «Помощник откликов на HH» на панели Chrome и импортируйте скачанный файл.</p>
         <p><a id="application-hh-setup" href="https://hh.ru/" target="_blank" rel="noopener noreferrer">Войти на hh.ru в новой вкладке</a>. Входите только на самой площадке. Кабинет не принимает cookies, пароли или ключи сессии.</p>
         <p>Используйте уже созданное на hh.ru резюме. Письмо можно написать или вставить из материалов нашего сайта; помощник не публикует резюме.</p>
         <form id="hh-campaign-form" novalidate>
@@ -87,13 +96,17 @@ const page = `<!doctype html>
           <input id="hh-resume-url" type="url" maxlength="149" pattern="https://hh[.]ru/resume/[A-Za-z0-9]{1,128}" placeholder="https://hh.ru/resume/ABC123" required>
           <label for="hh-letter">Сопроводительное письмо — необязательно, до 4000 символов</label>
           <textarea id="hh-letter" rows="4" maxlength="4000"></textarea>
-          <label for="hh-limit">Число откликов за запуск — от 1 до 20</label>
+          <label for="hh-limit">Число кандидатов в подборке — от 1 до 20</label>
           <input id="hh-limit" type="number" min="1" max="20" step="1" value="5" required>
-          <button id="hh-export">Скачать настройки помощника</button>
+          <button id="hh-preview">Проверить настройки</button>
+          <dl id="hh-campaign-preview" class="application-preview" hidden></dl>
+          <button id="hh-export" type="button" disabled>Скачать настройки помощника</button>
           <p id="hh-campaign-status" role="status"></p>
         </form>
-        <p>Настройки сохраняются только в скачанный файл на вашем устройстве, не на сервере. Его импорт сам по себе не отправляет отклики.</p>
+        <p>Настройки сохраняются только в скачанный файл на вашем устройстве, не на сервере. Помощник откроет выбранную вакансию. Проверьте резюме и письмо и отправьте отклик сами на hh.ru.</p>
       </div>
+      <button id="open-application-demo" type="button" class="secondary" aria-controls="application-demo" aria-expanded="false">Открыть демо</button>
+      <div id="application-demo" hidden>
       <p class="demo-notice">Тестовая площадка — работодателю ничего не отправляется.</p>
       <h2>Новый черновик</h2>
       <form id="application-search-form">
@@ -113,13 +126,14 @@ const page = `<!doctype html>
         <textarea id="application-letter" maxlength="10000" rows="5"></textarea>
         <button id="application-save">Сохранить черновик</button>
       </form>
-      <h2>Мои отклики</h2>
+      <h2>Демонстрационные отклики</h2>
       <p id="application-empty" hidden>У вас пока нет откликов.</p>
       <ul id="application-list"></ul>
       <button id="application-more" type="button" class="secondary" hidden>Загрузить ещё</button>
+      </div>
     </div>
     <div id="application-detail" hidden>
-      <button id="application-detail-back" type="button" class="secondary">К моим откликам</button>
+      <button id="application-detail-back" type="button" class="secondary">К демонстрационным откликам</button>
       <h2 id="application-title"></h2>
       <p id="application-status" role="status"></p>
       <p id="application-uncertain" hidden>Сверяем квитанцию тестовой площадки. Повторной подачи не будет, даже если квитанцию не удастся найти.</p>
@@ -154,10 +168,14 @@ const page = `<!doctype html>
   <section id="detail" hidden>
     <button id="back" type="button" class="secondary">К списку встреч</button>
     <h1 id="meeting-title"></h1>
-    <p id="meeting-date"></p>
-    <div id="review" hidden><h2>Разбор встречи</h2><p id="review-status"></p><ul id="review-questions"></ul></div>
+    <p id="meeting-date"></p><p id="meeting-state"></p>
+    <div id="review"><h2>Разбор встречи</h2><p id="review-status">Разбор ещё не запрошен.</p><div class="actions"><button id="request-review" type="button" class="secondary">Запросить / повторить разбор</button><button id="refresh-review" type="button" class="secondary">Обновить статус</button></div><p id="review-coverage"></p><ul id="review-questions"></ul></div>
+    <details id="demo-review" hidden><summary>Прежний тестовый разбор</summary><p id="demo-review-summary"></p><ul id="demo-review-questions"></ul></details>
+    <button id="delete-meeting" type="button" class="secondary" hidden>Удалить историю встречи</button>
+    <section id="review-source" hidden><h2>Источник вне текущей страницы</h2><ul id="review-source-event"></ul></section>
     <p id="no-events" hidden>В этой встрече пока нет событий.</p>
     <ol id="events"></ol>
+    <button id="events-more" type="button" class="secondary" hidden>Загрузить ещё события</button>
   </section>
 </main>
 </body>

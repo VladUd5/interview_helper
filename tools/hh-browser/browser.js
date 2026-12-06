@@ -71,6 +71,11 @@ export function createBrowserAdapter(tabId, extension = chrome) {
       if (result.status !== 'ready' || !Array.isArray(result.value)) throw new Error('Search unavailable');
       return result.value;
     },
+    async verifyReceipt(vacancy, signal) {
+      if (vacancy.url !== ORIGIN + '/vacancy/' + vacancy.id || !/^[0-9]{1,30}$/.test(vacancy.id)) return false;
+      await go(vacancy.url, signal);
+      return (await read({ kind: 'receipt', vacancy }, signal)).status === 'ready';
+    },
     async prepare(vacancy, campaign, signal) {
       prepared = undefined;
       // The campaign already matched the search card. Open HH's standalone

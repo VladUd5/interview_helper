@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Помощник автооткликов",
+  "name": "Помощник откликов на HH",
   "version": "0.1.1",
-  "description": "Локальная кампания откликов в браузере пользователя.",
+  "description": "Подбор вакансий для ручных откликов на hh.ru.",
   "permissions": ["scripting", "storage"],
   "optional_host_permissions": ["https://hh.ru/*"],
   "action": { "default_title": "Открыть помощника автооткликов" },

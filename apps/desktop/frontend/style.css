@@ -197,6 +197,10 @@ article { border-top: 1px solid var(--line); margin-top: 12px; }
 .focus-heading h1 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
 .focus-heading p { margin: 3px 0 0; font-size: 12px; overflow-wrap: anywhere; }
 .focus-heading strong { font-weight: 500; color: var(--ink); }
+.context-picker-row { display: grid; grid-template-columns: auto minmax(120px, 1fr) auto; align-items: center; gap: 4px 8px; margin-top: 8px; max-width: 520px; }
+.context-picker-row label { font-size: 12px; }
+.context-picker-row select { min-width: 0; }
+.context-picker-row p { grid-column: 1 / -1; }
 .focus-toolbar { position: relative; gap: 4px; cursor: default; }
 .focus-toolbar button { border-color: var(--control-border); }
 .toolbar-tooltip { position: absolute; z-index: 3; top: 100%; left: 0; width: max-content; max-width: min(310px, 100%); padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--rail); color: var(--ink); box-shadow: 0 8px 25px var(--shadow); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }

@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 use sidecar::{Failure, Operation, Sidecar};
 use std::{
+    fs,
+    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -255,6 +257,41 @@ async fn retry_privacy(window: WebviewWindow, host: tauri::State<'_, Host>) -> R
 #[tauri::command]
 fn input_state(input: tauri::State<'_, input::Host>) -> input::State {
     input.state()
+}
+
+#[tauri::command]
+fn open_cabinet(app: tauri::AppHandle, section: String) -> Result<(), String> {
+    let fragment = match section.as_str() {
+        "history" => "history",
+        "documents" => "documents",
+        "settings" => "settings",
+        _ => return Err("Раздел кабинета не поддерживается".into()),
+    };
+    let packaged_origin = app.path().resolve("runtime/core-origin", BaseDirectory::Resource).ok()
+        .and_then(|path| fs::read_to_string(path).ok());
+    let (mode, packaged_url) = packaged_origin.as_deref().and_then(|source| {
+        let mut lines = source.lines();
+        Some((lines.next()?, lines.next()?))
+    }).unwrap_or(("development", "http://127.0.0.1:8090"));
+    let configured = if mode == "beta" { packaged_url.to_owned() }
+        else { std::env::var("IA_DESKTOP_CORE_URL").unwrap_or_else(|_| packaged_url.to_owned()) };
+    let (scheme, remainder) = configured.trim().split_once("://").ok_or("Адрес кабинета не настроен")?;
+    if scheme != "http" && scheme != "https" { return Err("Адрес кабинета не поддерживается".into()); }
+    let authority = remainder.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
+        return Err("Адрес кабинета не поддерживается".into());
+    }
+    let url = format!("{scheme}://{authority}/cabinet/#{fragment}");
+    #[cfg(target_os = "linux")]
+    let result = Command::new("xdg-open").arg(&url).spawn();
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg(&url).spawn();
+    #[cfg(target_os = "windows")]
+    let result = Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn();
+    let mut child = result.map_err(|_| "Не удалось открыть кабинет".to_string())?;
+    // The browser launcher is not part of our lifecycle, but its child still needs reaping.
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
 }
 
 #[tauri::command]
@@ -637,6 +674,7 @@ fn main() {
             privacy_state,
             retry_privacy,
             input_state,
+            open_cabinet,
             set_click_through,
             operate,
             capture_preview,

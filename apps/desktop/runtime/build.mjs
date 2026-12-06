@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { mkdir, copyFile, chmod, realpath } from 'node:fs/promises';
+import { mkdir, copyFile, chmod, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,13 +11,18 @@ const runtime = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(runtime, '../../..');
 const bundle = path.join(runtime, 'bundle');
 await mkdir(path.join(bundle, 'proto/assistant/v1'), { recursive: true });
+const betaHost = '201.50.112.5';
+const coreOrigin = path.join(bundle, 'core-origin');
+await writeFile(coreOrigin, `${beta ? 'beta' : 'development'}\n${beta ? `https://${betaHost}` : 'http://127.0.0.1:8090'}\n`);
+// Installed resources are owned by the package manager; regular users must read the origin.
+await chmod(coreOrigin, 0o644);
 await build({
   entryPoints: [path.join(runtime, 'worker.ts')], outfile: path.join(bundle, 'worker.cjs'),
   bundle: true, platform: 'node', target: 'node24', format: 'cjs',
   // Existing native.ts locates proto files relative to import.meta.url. CJS needs a runtime URL.
   define: {
     'import.meta.url': '__runtimeImportMetaUrl',
-    __REPLIKA_BETA_HOST__: beta ? JSON.stringify('201.50.112.5') : 'undefined',
+    __REPLIKA_BETA_HOST__: beta ? JSON.stringify(betaHost) : 'undefined',
   },
   banner: { js: 'const __runtimeImportMetaUrl = require("node:url").pathToFileURL(__filename).href;' },
   logLevel: 'warning',

@@ -19,6 +19,10 @@ COPY --from=build /app/apps/core/package.json apps/core/package.json
 COPY --from=build /app/apps/core/dist apps/core/dist
 COPY --from=build /app/config config
 COPY --from=build /app/apps/core/src/migrations apps/core/dist/src/migrations
-RUN mkdir -p /app/data/files && chown node:node /app/data/files
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends poppler-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/data/files \
+    && chown node:node /app/data/files
 USER node
 CMD ["node", "apps/core/dist/src/main.js"]
