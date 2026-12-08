@@ -14,11 +14,14 @@ const COMMAND_RECORDS = 512;
 export interface SessionScope { userId: string; meetingId: string; expectedEpoch: number; commandLease: string }
 export interface SessionCommand extends SessionScope { opId: string }
 export interface DesktopEvent {
-  kind: 'utterance' | 'questionState' | 'turnStarted' | 'answerDelta' | 'sectionEnded' | 'turnEnded' | 'turnMaterials' | 'autoChanged' | 'gap';
+  kind: 'utterance' | 'questionState' | 'turnStarted' | 'answerDelta' | 'sectionEnded' | 'turnEnded' | 'turnMaterials' | 'answerRoute' | 'speechStatus' | 'speechRecognition' | 'autoChanged' | 'gap';
   turnId?: string; sourceQuestionId?: string; textDelta?: string; outcome?: string;
   questionId?: string; questionText?: string; enabled?: boolean; lane?: string; verdict?: string;
   materials?: DesktopMaterialRef[]; materialsStatus?: DesktopMaterialsStatus;
   requestKind?: RequestKind;
+  model?: string; fallbackIndex?: number; ttftMs?: number; charactersPerSecond?: number;
+  speechStatus?: string; apiRttMs?: number; lostAudioBytes?: number;
+  recognitionMetric?: string; recognitionMs?: number; fallbackReason?: string;
   section?: 'short' | 'detail'; partIndex?: number;
 }
 export interface SessionEvent extends DesktopEvent { epoch: number; seq: number }

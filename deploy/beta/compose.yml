@@ -1,8 +1,21 @@
 # Override for deploy/compose.yml. Relative bind sources resolve from deploy/.
 # Docker Compose >= 2.24.4 is required for !override.
+x-beta-logging: &beta-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   proxy:
     image: caddy@sha256:${BETA_CADDY_SHA256:?BETA_CADDY_SHA256 is required}
+    mem_limit: 256m
+    logging: *beta-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
     environment: !reset {}
     ports: !override
       - "0.0.0.0:80:80/tcp"
@@ -37,22 +50,34 @@ services:
     build: !reset null
     image: sha256:${BETA_NODE_SHA256:?BETA_NODE_SHA256 is required}
     pull_policy: never
+    mem_limit: 768m
+    logging: *beta-logging
     environment:
       NODE_ENV: production
       MAX_MEETINGS: "5"
       DEBUG_TEXT: "0"
+      SPEECH_PROVIDER: ${SPEECH_PROVIDER:-deepgram}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       PROVIDER_OPENROUTER_URL: ${PROVIDER_OPENROUTER_URL:-https://openrouter.ai/api/v1}
       PROVIDER_GETAPI_URL: ${PROVIDER_GETAPI_URL:-https://api.getapi.trade/v1}
       PROVIDER_GETAPI_KEY: ${PROVIDER_GETAPI_KEY:-}
+      PROVIDER_POLZA_URL: ${PROVIDER_POLZA_URL:-https://polza.ai/api/v1}
+      PROVIDER_POLZA_KEY: ${PROVIDER_POLZA_KEY:-}
+      PROVIDER_GETAPI_RU_URL: ${PROVIDER_GETAPI_RU_URL:-https://api.getapi.ru/v1}
+      PROVIDER_GETAPI_RU_KEY: ${PROVIDER_GETAPI_RU_KEY:-}
   core:
     build: !reset null
     image: sha256:${BETA_CORE_SHA256:?BETA_CORE_SHA256 is required}
     pull_policy: never
+    mem_limit: 512m
+    logging: *beta-logging
     environment:
       NODE_ENV: production
       DEV_FIXED_CODE: ""
     networks: [internal, beta-desktop]
   db:
     image: pgvector/pgvector@sha256:${BETA_POSTGRES_SHA256:?BETA_POSTGRES_SHA256 is required}
+    mem_limit: 768m
+    logging: *beta-logging
 networks:
   beta-desktop:

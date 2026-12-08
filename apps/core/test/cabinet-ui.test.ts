@@ -10,9 +10,16 @@ describe('cabinet UI assets', () => {
     const response = await app.inject({ method: 'GET', url: '/cabinet/' });
     expect(response.statusCode).toBe(200);
     expect(response.headers['content-security-policy']).toContain("script-src 'self'");
+    expect(response.headers['content-security-policy']).toContain("font-src 'self'");
+    const font = await app.inject({ method: 'GET', url: '/cabinet/fonts/inter-cyrillic-wght-normal.woff2' });
+    expect(font.statusCode).toBe(200);
+    expect(font.headers['content-type']).toContain('font/woff2');
+    const missingFont = await app.inject({ method: 'GET', url: '/cabinet/fonts/unknown.woff2' });
+    expect(missingFont.statusCode).toBe(404);
     const html = response.body;
     for (const id of ['context-list', 'context-empty', 'context-name', 'context-create', 'context-cancel',
-      'meeting-state', 'review-coverage', 'refresh-review', 'events-more', 'delete-meeting', 'documents-empty']) {
+      'meeting-state', 'review-coverage', 'refresh-review', 'events-more', 'delete-meeting', 'documents-empty',
+      'model-latency-heading', 'refresh-model-latency', 'model-latency-status', 'model-latency-list']) {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toContain('Изменения не меняют уже начатую встречу');
@@ -24,6 +31,12 @@ describe('cabinet UI assets', () => {
     expect(() => new Function(browserScript)).not.toThrow();
     expect(browserScript).toContain("api('/settings/contexts')");
     expect(browserScript).toContain("'/settings/contexts/' + encodeURIComponent(context.id) + '/activate'");
+    expect(browserScript).toContain("api('/settings')");
+    expect(browserScript).toContain('latencyPollBackoff = 15_000');
+    expect(browserScript).toContain("const enabledProfiles = options.filter((model) => model.enabled !== false)");
+    expect(browserScript).toContain("'fixed-delay-80ms'");
+    expect(browserScript).toContain("api('/settings/model', 'PUT', { kind, key })");
+    expect(browserScript).toContain("byId('refresh-model-latency').onclick = () => void refreshModelLatency()");
     expect(browserScript).toContain("result.state === 'pending' && reviewPollCount < 5");
     expect(browserScript).toContain("textContent = item.text");
     expect(browserScript).toContain("textContent = '«' + evidence.quote + '»'");

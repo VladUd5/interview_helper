@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 import { normalizeText } from './detector.js';
 
-export interface ClosedUtterance { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }
+export interface ClosedUtterance { text: string; confidence: number | null; startSec: number; endSec: number; speechEndAt: number }
 /** A closed utterance of the interviewer not yet handed out. */
 export interface Closed { u: ClosedUtterance; pauseAt: number | null; started: boolean }
 /** What the pause-to-confirmation state needs to know about a turn. */

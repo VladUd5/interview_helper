@@ -12,6 +12,7 @@ export interface EngineConfig {
   aliveMs: number; outboxFlushMs: number; outboxBatch: number; outboxMax: number;
   probeIntervalMs: number; showTracker: boolean;
   documentSearchMs: number;
+  llmBudget?: { softMs: number; hardMs: number };
   desktopDocumentChars: number;
 }
 
@@ -28,7 +29,10 @@ const flag = (env: NodeJS.ProcessEnv, name: string, def: boolean): boolean => {
 };
 
 export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
+  const useBudget = env.SPEECH_PROVIDER?.trim() === 'nexara' || Boolean(env.LLM_FIRST_TOKEN_HARD_MS);
+  const hardMs = Math.max(250, Math.min(60_000, num(env, 'LLM_FIRST_TOKEN_HARD_MS', 5000)));
   return {
+    ...(useBudget ? { llmBudget: { hardMs, softMs: Math.min(hardMs, Math.max(100, num(env, 'LLM_FIRST_TOKEN_SOFT_MS', 1500))) } } : {}),
     pauseMs: num(env, 'PAUSE_MS', 200),
     utteranceEndMs: num(env, 'UTTERANCE_END_MS', 1000),
     watchdogMs: num(env, 'WATCHDOG_MS', 2000),

@@ -1,6 +1,6 @@
 import type { MeetingEvent } from '@ia/shared';
 import type { Db } from './db.js';
-import { addSamples } from './latency.js';
+import { addSamples, addSpeechSamples } from './latency.js';
 import { isUuid } from './ids.js';
 import { stripNul } from './nul.js';
 
@@ -46,11 +46,21 @@ export async function ingestEvents(db: Db, rawEvents: MeetingEvent[], now: Date)
     const samples = fresh.flatMap((e) => {
       if (e.type !== 'answer' || !added.has(e.id.toLowerCase()) || e.outcome !== 'done') return [];
       const { request, modelFirst } = e.marks;
-      if (request === undefined || modelFirst === undefined) return [];
-      const ms = Math.round(modelFirst - request);
-      return ms >= 0 && ms <= MAX_INT ? [{ model: e.model, firstTokenMs: ms, at: e.at }] : [];
+      const measured = e.marks.firstTokenMs;
+      if (measured === undefined && (request === undefined || modelFirst === undefined)) return [];
+      const ms = Math.round(measured ?? (modelFirst! - request!));
+      return ms >= 0 && ms <= MAX_INT ? [{ model: e.model, firstTokenMs: ms, at: e.at, measured: measured !== undefined }] : [];
     });
-    if (samples.length > 0) await addSamples(client, 'answer', samples);
+    await addSamples(client, 'answer', samples.filter((s) => !s.measured));
+    await addSamples(client, 'live-traffic', samples.filter((s) => s.measured));
+    const speech = fresh.flatMap((e) => {
+      if (e.type !== 'service' || e.kind !== 'speech_metric' || !added.has(e.id.toLowerCase())) return [];
+      const { model, metric, ms } = e.data;
+      if (model !== 'nexara-realtime' || (metric !== 'firstWord' && metric !== 'silenceToFinal')
+        || typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 180_000) return [];
+      return [{ metric, ms, at: e.at }];
+    });
+    await addSpeechSamples(client, speech);
     await client.query('commit');
   } catch (e) {
     await client.query('rollback');

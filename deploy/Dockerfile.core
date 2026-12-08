@@ -17,6 +17,7 @@ COPY --from=build /app/packages/shared/package.json packages/shared/package.json
 COPY --from=build /app/packages/shared/dist packages/shared/dist
 COPY --from=build /app/apps/core/package.json apps/core/package.json
 COPY --from=build /app/apps/core/dist apps/core/dist
+COPY --from=build /app/apps/core/assets apps/core/dist/assets
 COPY --from=build /app/config config
 COPY --from=build /app/apps/core/src/migrations apps/core/dist/src/migrations
 RUN apt-get update \

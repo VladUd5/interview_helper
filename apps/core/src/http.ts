@@ -12,7 +12,7 @@ import { clearContext, getContext, setContextText } from './contexts.js';
 import { getLanguage, setLanguage } from './settings.js';
 import { resumeSession, closeSessionRuntime, closeMeeting, endSession, getActiveSession, openMeeting, resumeMeeting, startSession } from './meetings.js';
 import { ingestEvents } from './events.js';
-import { addSamples } from './latency.js';
+import { addSamples, addTransportProbes } from './latency.js';
 import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
 import { cabinetPlugin, CABINET_PREFIX } from './cabinet.js';
@@ -222,6 +222,16 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
     });
     r.post('/latency', async (req) => {
       await addSamples(db, 'probe', samples.parse(req.body).samples);
+      return { ok: true };
+    });
+
+    r.post('/transport-latency', async (req) => {
+      const body = z.object({ samples: z.array(z.object({
+        provider: z.enum(['getapi', 'polza', 'getapi-ru']),
+        rttMs: z.number().int().min(0).max(10000).nullable(),
+        at: z.number().int().min(0).max(8_640_000_000_000_000),
+      })).max(3) }).parse(req.body);
+      await addTransportProbes(db, body.samples);
       return { ok: true };
     });
 

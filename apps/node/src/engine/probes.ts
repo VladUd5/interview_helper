@@ -30,7 +30,7 @@ async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSign
     if (ac.signal.aborted) fail(); else ac.signal.addEventListener('abort', fail, { once: true });
   });
   aborted.catch(() => undefined);
-  const started = Date.now();
+  const started = performance.now();
   let it: AsyncIterator<unknown> | undefined;
   try {
     const stream = text(m.provider).stream({
@@ -42,7 +42,7 @@ async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSign
     for (;;) {
       const r = await Promise.race([iter.next(), aborted]);
       if (r.done) throw new ProbeError('no_output');
-      if (r.value.type === 'delta') return Date.now() - started;
+      if (r.value.type === 'delta' && r.value.text.trim()) return Math.round(performance.now() - started);
     }
   } finally {
     clearTimeout(timer);
@@ -53,7 +53,7 @@ async function probeOne(text: TextProviders, m: CatalogModelDto, stop: AbortSign
 }
 
 /** Periodic first-fragment probes; samples go to the core in one batch. */
-export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pick<EngineConfig, 'probeIntervalMs'>; log: Logger }):
+export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pick<EngineConfig, 'probeIntervalMs'>; log: Logger; allowInference?: boolean }):
   { runOnce(): Promise<void>; stop(): void } {
   const { core, text, log } = a;
   let stopped = false;
@@ -62,6 +62,7 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
   let every: NodeJS.Timeout | null = null;
 
   async function runOnce(): Promise<void> {
+    if (a.allowInference === false || stopped) return;
     try {
       // The signed-in local CLI is reserved for user-initiated requests, not background traffic.
       const models = (await core.catalog()).filter((m) => m.enabled && m.provider !== 'codex-local'
@@ -94,12 +95,14 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
     }
   }
 
-  first = setTimeout(() => {
-    void runOnce();
-    every = setInterval(() => void runOnce(), a.config.probeIntervalMs);
-    every.unref();
-  }, FIRST_RUN_MS);
-  first.unref();
+  if (a.allowInference !== false) {
+    first = setTimeout(() => {
+      void runOnce();
+      every = setInterval(() => void runOnce(), a.config.probeIntervalMs);
+      every.unref();
+    }, FIRST_RUN_MS);
+    first.unref();
+  }
 
   return {
     runOnce,
@@ -110,4 +113,37 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
       if (every) clearInterval(every);
     },
   };
+}
+
+/** No inference: enabled, allowlisted providers only, globally at most two in flight. */
+export function startTransportProbes(a: { core: CoreApi; text: TextProviders; log: Logger }): () => Promise<void> {
+  if (!a.core.pushTransportProbes) return async () => {};
+  let stopped = false;
+  let work: Promise<void> | undefined;
+  const run = (): void => {
+    if (stopped || work) return;
+    work = (async () => {
+      const models = await a.core.catalog();
+      const names = [...new Set(models.filter((m) => m.enabled && (m.kind === 'text' || m.kind === 'vision'))
+        .map((m) => m.provider).filter((name) => name === 'getapi' || name === 'polza' || name === 'getapi-ru'))];
+      const results: import('@ia/shared').TransportProbeSample[] = [];
+      const worker = async () => {
+        for (let provider = names.shift(); provider && !stopped; provider = names.shift()) {
+          try {
+            const result = await a.text(provider).transportProbe?.();
+            if (result) results.push({ provider, ...result });
+          } catch { /* No configured provider: no fabricated measurement. */ }
+        }
+      };
+      await Promise.all([worker(), worker()]);
+      if (!stopped && results.length) await a.core.pushTransportProbes?.(results);
+    })().catch(() => {
+      if (!stopped) a.log.debug('transport latency probes unavailable');
+    }).finally(() => { work = undefined; });
+  };
+  const first = setTimeout(run, 1_000);
+  const timer = setInterval(run, 30_000);
+  first.unref();
+  timer.unref();
+  return async () => { stopped = true; clearTimeout(first); clearInterval(timer); await work; };
 }

@@ -1,0 +1,26 @@
+[
+  {
+    "id": "ru",
+    "language": "ru",
+    "voice": "ru",
+    "question": "Что такое идемпотентность и зачем она нужна при повторе запроса?",
+    "terms": ["идемпотентность", "запроса"],
+    "concepts": [["повтор"], ["результат", "эффект", "состояни"]]
+  },
+  {
+    "id": "en",
+    "language": "en",
+    "voice": "en-us",
+    "question": "How does a mutex prevent a race condition?",
+    "terms": ["mutex", "race condition"],
+    "concepts": [["mutual exclusion", "one thread", "one at a time"], ["critical section", "shared state", "shared resource"]]
+  },
+  {
+    "id": "mixed",
+    "language": "mixed",
+    "voice": "ru",
+    "question": "Как работает {en}circuit breaker{ru} при сбое внешнего сервиса?",
+    "terms": ["circuit breaker", "сервиса"],
+    "concepts": [["ошиб", "сбо"], ["прекращ", "блокир", "размыка", "не отправ"]]
+  }
+]

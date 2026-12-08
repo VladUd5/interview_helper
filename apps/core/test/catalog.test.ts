@@ -2,10 +2,11 @@ import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../src/db.js';
 import { parseCatalog, setEnabled, syncCatalog, listCatalog, type CatalogFile } from '../src/catalog.js';
-import { testDb } from './helpers/db.js';
+import { setModel } from '../src/settings.js';
+import { insertUser, testDb } from './helpers/db.js';
 
 const dev = parseCatalog(readFileSync('config/catalog.dev.yaml', 'utf8'));
-const without = (f: CatalogFile, key: string): CatalogFile => ({ ...f, models: f.models.filter((m) => m.key !== key) });
+const target = parseCatalog(readFileSync('config/catalog.nexara.yaml', 'utf8'));
 
 describe('parseCatalog', () => {
   it('подставной каталог проходит проверку', () => {
@@ -45,12 +46,35 @@ describe('catalog in database', () => {
   it('синхронизация пишет модели и значения по умолчанию; исчезнувшие выключаются', async () => {
     expect(await syncCatalog(db, dev)).toEqual({ upserted: 7, disabled: 0 });
     expect((await db.query('select model_key from app_defaults where name = $1', ['fast'])).rows[0].model_key).toBe('fake-fast');
-    const r = await syncCatalog(db, without(dev, 'fake-backup'));
+    const replacement = 'fake-replacement';
+    const r = await syncCatalog(db, { ...dev, models: dev.models.map((model) => ({
+      ...model, key: model.key === 'fake-backup' ? replacement : model.key,
+      fallbacks: model.fallbacks?.map((key) => key === 'fake-backup' ? replacement : key),
+    })) });
     expect(r.disabled).toBe(1);
     expect((await listCatalog(db)).find((m) => m.key === 'fake-backup')!.enabled).toBe(false);
     expect((await listCatalog(db, { enabledOnly: true })).map((m) => m.key)).not.toContain('fake-backup');
     await syncCatalog(db, dev);
     expect((await listCatalog(db)).find((m) => m.key === 'fake-backup')!.enabled).toBe(true);
+  });
+  it('sync отказывается от некорректного файла до изменения каталога и дефолтов', async () => {
+    await syncCatalog(db, dev);
+    const invalid = { ...dev, defaults: { ...dev.defaults, speech: 'missing' } } as CatalogFile;
+    await expect(syncCatalog(db, invalid)).rejects.toThrow(/defaults\.speech/);
+    expect((await db.query('select model_key from app_defaults where name = $1', ['speech'])).rows[0].model_key)
+      .toBe('fake-speech');
+    expect((await listCatalog(db, { enabledOnly: true })).map((m) => m.key)).toContain('fake-speech');
+  });
+  it('sync публикует capabilities и сбрасывает сохранённый legacy STT на выбор по умолчанию', async () => {
+    await syncCatalog(db, dev);
+    const userId = await insertUser(db, 'legacy-speech-choice');
+    await db.query('insert into user_settings (user_id, speech_model) values ($1, $2)', [userId, 'fake-speech']);
+    await syncCatalog(db, target);
+    expect((await db.query('select speech_model from user_settings where user_id = $1', [userId])).rows[0].speech_model)
+      .toBeNull();
+    expect((await listCatalog(db)).find((model) => model.key === 'nexara-realtime')?.features)
+      .toEqual(['realtime', 'two-lanes', 'fixed-delay-80ms']);
+    await syncCatalog(db, dev);
   });
   it('setEnabled: неизвестный ключ — not_found', async () => {
     await expect(setEnabled(db, 'nope', false)).rejects.toMatchObject({ code: 'not_found' });
@@ -58,5 +82,16 @@ describe('catalog in database', () => {
   it('модель по умолчанию выключить нельзя', async () => {
     await expect(setEnabled(db, 'fake-smart', false)).rejects.toMatchObject({ code: 'invalid' });
     expect((await listCatalog(db)).find((m) => m.key === 'fake-smart')!.enabled).toBe(true);
+  });
+  it('sync сохраняет Polza как disabled-кандидатов, а Core запрещает их выбрать', async () => {
+    await syncCatalog(db, target);
+    const listed = await listCatalog(db);
+    expect(listed.find((model) => model.key === 'polza-claude-sonnet-55'))
+      .toMatchObject({ enabled: false, features: ['streaming'] });
+    expect(listed.find((model) => model.key === 'polza-vision-claude-sonnet-55'))
+      .toMatchObject({ enabled: false, features: ['streaming', 'vision'] });
+    const userId = await insertUser(db, 'unverified-provider-route');
+    await expect(setModel(db, userId, 'text', 'polza-claude-sonnet-55'))
+      .rejects.toMatchObject({ code: 'invalid' });
   });
 });

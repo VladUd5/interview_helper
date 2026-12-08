@@ -35,3 +35,23 @@ describe('config/catalog.beta-getapi.yaml', () => {
     }
   });
 });
+
+describe('config/catalog.nexara.yaml', () => {
+  it('оставляет отдельный opt-in target с Nexara и capabilities, не меняя beta', () => {
+    const file = parseCatalog(readFileSync('config/catalog.nexara.yaml', 'utf8'));
+    expect(file.defaults.speech).toBe('nexara-realtime');
+    expect(file.models.filter(model => model.kind === 'speech')).toEqual([
+      expect.objectContaining({
+        key: 'nexara-realtime', provider: 'nexara', model: 'nexara-realtime',
+        features: expect.arrayContaining(['realtime', 'two-lanes', 'fixed-delay-80ms']),
+      }),
+    ]);
+    expect(file.models.filter(model => model.provider === 'polza')).toEqual([
+      expect.objectContaining({ key: 'polza-claude-sonnet-55', enabled: false, model: 'anthropic/claude-sonnet-5.5' }),
+      expect.objectContaining({ key: 'polza-vision-claude-sonnet-55', kind: 'vision', enabled: false,
+        model: 'anthropic/claude-sonnet-5.5', features: expect.arrayContaining(['vision']) }),
+    ]);
+    expect(parseCatalog(readFileSync('config/catalog.beta-getapi.yaml', 'utf8')).defaults.speech)
+      .toBe('deepgram-nova-3');
+  });
+});

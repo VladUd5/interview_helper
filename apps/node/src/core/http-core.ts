@@ -128,6 +128,9 @@ export class HttpCore implements CoreApi {
   async pushLatency(samples: { model: string; firstTokenMs: number; at: number }[]): Promise<void> {
     await this.call({ method: 'POST', path: '/latency', body: { samples } });
   }
+  async pushTransportProbes(samples: import('@ia/shared').TransportProbeSample[]): Promise<void> {
+    await this.call({ method: 'POST', path: '/transport-latency', body: { samples } });
+  }
   saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
     return this.call({ method: 'POST', path: `/files?meetingId=${encodeURIComponent(a.meetingId)}`,
       raw: { mime: a.mime, data: a.data }, long: true });

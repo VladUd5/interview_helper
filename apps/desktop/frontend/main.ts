@@ -10,16 +10,25 @@ type Context = { title: string | null; revision: string };
 type ContextChoice = { id: string; title: string; active: boolean };
 type ContextPicker = { context: Context; contexts: ContextChoice[] };
 type ModelKind = "speech" | "text" | "vision";
+type LatencyMetric = {
+  lastMs: number | null; p50Ms: number | null; p95Ms: number | null; sampleCount: number;
+  measuredAt: string | null; source: "live-traffic" | "live-benchmark" | "transport-probe" | "offline-fixture";
+  boundary: string; mode: string; stale?: boolean; status?: string;
+};
 type ModelProfiles = {
   choices: Record<ModelKind, string | null>;
   defaults: Record<ModelKind, string | null>;
   unavailable?: ModelKind[];
   models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high";
-    medianFirstTokenMs?: number; fallbacks?: string[] }[];
+    enabled?: boolean; features?: string[]; medianFirstTokenMs?: number; fallbacks?: string[] }[];
+  latency?: { models?: Record<string, { apiRtt?: LatencyMetric | null; ttft?: LatencyMetric | null }>;
+    speech?: { connection?: string; firstWord?: LatencyMetric | null; silenceToFinal?: LatencyMetric | null };
+    updatedAt?: string | null };
 };
 type Meeting = {
   meetingId: string; title: string; startedAtUnixMs: number; state: string;
   epoch: number; contextRevision: string; commandLease: string; canContinue: boolean; canResume?: boolean;
+  speechModel?: string; textModel?: string; visionModel?: string;
 };
 type Active = { meeting?: Meeting | null; startCommandLease: string };
 type Summary = { id: string; title: string; startedAt: string; endedAt: string | null; state: string };
@@ -38,10 +47,14 @@ type Detail = { meeting: Summary; events: TimelineEvent[]; nextCursor: string | 
 type Track = "microphone" | "system";
 type Source = { id: string; label: string };
 type DesktopEvent = Materials & {
-  text?: string; kind?: string; track?: Track; message?: string; enabled?: boolean;
+  text?: string; kind?: string; track?: Track; lane?: string; message?: string; enabled?: boolean;
   peak?: number;
   epoch?: number; seq?: number; turnId?: string; sourceQuestionId?: string; textDelta?: string;
   questionId?: string; questionText?: string; outcome?: string;
+  model?: string; fallbackIndex?: number; ttftMs?: number; charactersPerSecond?: number;
+  speechStatus?: string; apiRttMs?: number;
+  recognitionMetric?: string; recognitionMs?: number; fallbackReason?: "deadline" | "cooldown" | "empty" | "provider";
+  lostAudioBytes?: number;
   code?: string; requestKind?: string;
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
@@ -96,11 +109,22 @@ let modelsBusy = false;
 let modelSavePending = false;
 let modelsRequest = 0;
 let modelsNotice = "";
+let modelRefreshTimer: number | undefined;
+let modelRefreshBackoff = 15_000;
+let modelRefreshPending = false;
+let modelRefreshSerial = 0;
 let active: Active | undefined;
 let liveQuestion = "";
 let liveAnswer = "";
 const liveSections = new Map<AnswerSectionName, AnswerSection & { next: number }>();
 let liveTurn = "";
+let currentAnswerModel = "";
+let currentFallbackIndex: number | undefined;
+let currentAnswerTTFT: number | undefined;
+let latestAnswerSpeed: number | undefined;
+let speechConnections: Record<string, { status: string; apiRttMs?: number }> = {};
+let lastSpeechRecognition: { lane: string; metric: string; ms: number } | undefined;
+let currentFallbackReason: string | undefined;
 let liveOutcome: string | undefined;
 let incompleteSectionOutcome: string | undefined;
 const previousTurns: PreviousTurn[] = [];
@@ -329,6 +353,7 @@ function failure(error: unknown): { code?: string; message: string } {
 }
 
 function clearSession(): void {
+  stopModelRefresh();
   stopFocusFit();
   authenticated = false;
   context = undefined;
@@ -347,6 +372,8 @@ function clearSession(): void {
   modelsNotice = "";
   active = undefined;
   liveQuestion = liveAnswer = draft = "";
+  currentAnswerModel = ""; currentFallbackIndex = currentAnswerTTFT = latestAnswerSpeed = undefined;
+  speechConnections = {}; lastSpeechRecognition = undefined; currentFallbackReason = undefined;
   liveSections.clear();
   clearPreviousTurns();
   clearMaterials();
@@ -522,6 +549,8 @@ function drawFocus(): void {
   byId<HTMLButtonElement>("refresh-context-list").disabled = contextBusy;
   byId("context-list-status").textContent = contextBusy ? "Обновляем контекст…" : contextNotice || (contextChoices.length ? "Выбор применяется к следующим встречам." : "Создайте контекст в кабинете, затем обновите список.");
   byId("meeting-title").textContent = meeting?.title || "Фокус";
+  byId("models-next-meeting-warning").hidden = !meeting;
+  drawMeetingModelStatus();
   setStatus("meeting-state", !active ? "Проверяем текущую встречу…"
     : !meeting ? "Готово к текстовой встрече"
     : meeting.canContinue ? "Встреча идёт" : "Встреча активна, но безопасное продолжение недоступно");
@@ -616,6 +645,25 @@ function drawLiveAnswer(): void {
   materials.hidden = !hasText || !materials.childElementCount;
 }
 
+function drawMeetingModelStatus(): void {
+  const status = document.getElementById("meeting-model-status");
+  if (!status) return;
+  const speech = Object.entries(speechConnections).map(([lane, item]) =>
+    `${lane === "me" || lane === "microphone" ? "Микрофон" : "Системный звук"}: ${item.status}` +
+    (item.apiRttMs !== undefined && Number.isFinite(item.apiRttMs) && item.apiRttMs >= 0 ? ` · WebSocket RTT ${Math.round(item.apiRttMs)} мс` : "")).join("; ");
+  const recognized = lastSpeechRecognition ? `${lastSpeechRecognition.lane === "me" || lastSpeechRecognition.lane === "microphone" ? "Микрофон" : "Системный звук"}: ` +
+    `${lastSpeechRecognition.metric === "silenceToFinal" ? "сигнал тишины → финал" : "первое слово"} ${Math.round(lastSpeechRecognition.ms)} мс (engine-only)` : "";
+  const displayModel = modelProfiles?.models.find((model) => model.key === currentAnswerModel)?.title ?? currentAnswerModel;
+  const answer = displayModel ? `Ответ: ${displayModel}${currentFallbackIndex ? ` · резерв №${currentFallbackIndex + 1}` : ""}` : "";
+  const fallbackLabels: Record<string, string> = { deadline: "истёк срок ожидания", cooldown: "таймаут резерва", empty: "пустой ответ", provider: "ошибка провайдера" };
+  const fallback = currentFallbackReason ? `Причина резерва: ${fallbackLabels[currentFallbackReason] ?? "неизвестно"}` : "";
+  const timing = currentAnswerTTFT !== undefined ? `TTFT ${Math.round(currentAnswerTTFT)} мс` : "";
+  const speed = latestAnswerSpeed !== undefined ? `${Math.round(latestAnswerSpeed)} символов/с` : "";
+  status.textContent = [speech, recognized, answer, fallback, timing, speed].filter(Boolean).join(" · ");
+  status.hidden = !status.textContent;
+  drawSpeechMeasurements();
+}
+
 function clearPreviousTurns(): void {
   previousTurns.length = 0;
   observedTurns.clear();
@@ -636,6 +684,8 @@ function beginLiveTurn(question: string, turnId = ""): void {
   }
   liveQuestion = question;
   liveTurn = turnId;
+  currentAnswerModel = ""; currentFallbackIndex = currentAnswerTTFT = latestAnswerSpeed = undefined;
+  currentFallbackReason = undefined;
   if (turnId) observedTurns.add(turnId);
   liveAnswer = "";
   liveOutcome = undefined;
@@ -1064,6 +1114,7 @@ function bindFocusSettings(): void {
     feedback("");
     byId("settings-feedback").textContent = "";
     dialog.showModal();
+    startModelRefresh();
     dialog.scrollTop = 0;
     if (section) {
       section.focus({ preventScroll: true });
@@ -1073,9 +1124,14 @@ function bindFocusSettings(): void {
   }
   byId("open-settings").onclick = () => openSettings();
   byId("open-meeting-models").onclick = () => openSettings(byId("models-heading"));
+  dialog.addEventListener("close", stopModelRefresh);
+  byId<HTMLButtonElement>("refresh-model-latency").onclick = () => void refreshModelLatency(true);
   for (const kind of ["speech", "text", "vision"] as const) {
     byId<HTMLSelectElement>(`${kind}-model`).onchange = () => drawModelSave(kind);
     byId(`save-${kind}-model`).onclick = () => void saveModelProfile(kind);
+  }
+  for (const kind of ["text", "vision"] as const) {
+    byId(`reset-${kind}-model`).onclick = () => void saveModelProfile(kind, true);
   }
   drawModelProfiles();
   const layout = byId<HTMLSelectElement>("focus-layout");
@@ -1135,19 +1191,119 @@ function drawModelSave(kind: ModelKind): void {
   const fallbacks = (selected?.fallbacks ?? []).map(key => modelProfiles?.models.find(model => model.key === key)?.title).filter(Boolean);
   const details = byId(`${kind}-model-status`);
   const choiceStatus = modelProfiles?.unavailable?.includes(kind) ? "Прежний выбор недоступен. " : "";
+  const current = active?.meeting?.[`${kind}Model`] || undefined;
+  const modelName = (key: string) => modelProfiles?.models.find((model) => model.key === key)?.title ?? key;
+  const pinned = current ? ` Сейчас: ${modelName(current)}.` : "";
+  const pending = current && effective && current !== effective ? ` Со следующей встречи: ${modelName(effective)}.` : "";
   details.textContent = modelProfiles ? choiceStatus + (modelProfiles.choices[kind] ? "Настроено в аккаунте." :
     modelProfiles.defaults[kind] ? "По умолчанию." : "Модель по умолчанию недоступна.")
     + (selected ? ` Провайдер: ${selected.provider}.` : "")
-    + (fallbacks.length ? ` Резерв в каталоге: ${fallbacks.join(", ")}.` : "") : "";
+    + (kind === "speech" && selected?.features?.includes("fixed-delay-80ms") ? " Модель и задержка зафиксированы: 80 мс." : "")
+    + (fallbacks.length ? ` Резерв в каталоге: ${fallbacks.join(", ")}.` : "") + pinned + pending : pinned;
   details.hidden = !details.textContent;
-  byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || select.value === effective;
+  byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || selected.enabled === false || select.value === effective;
+  if (kind !== "speech") {
+    const reset = byId<HTMLButtonElement>(`reset-${kind}-model`);
+    reset.hidden = !(modelProfiles?.choices[kind] || modelProfiles?.unavailable?.includes(kind));
+    reset.disabled = modelsBusy || modelSavePending || !modelProfiles?.defaults[kind];
+  }
   if (kind === "vision") byId("vision-model-note").hidden = selected?.provider !== "fake";
   if (kind !== "speech") {
     const estimate = byId(`${kind}-model-latency`);
-    const ms = selected?.medianFirstTokenMs;
     estimate.hidden = false;
-    estimate.textContent = ms !== undefined && Number.isFinite(ms) && ms >= 0
-      ? `До первого текста: ≈ ${ms.toLocaleString("ru-RU")} мс (медиана реальных замеров)` : "Нет замеров";
+    estimate.textContent = selected ? describeModelLatency(selected.key) : "Нет замеров";
+  }
+}
+
+function formatMetric(metric: LatencyMetric | null | undefined, label: string): string {
+  if (!metric) return `${label}: Нет замеров`;
+  if (metric.status === "unavailable" || metric.status === "Недоступна") return `${label}: Недоступна`;
+  if (metric.status === "unchecked" || metric.status === "Не проверено") return `${label}: Не проверено`;
+  if (metric.stale || metric.status === "stale" || metric.status === "Устарело") return `${label}: Устарело`;
+  const p50 = metric.p50Ms;
+  const p95 = metric.p95Ms;
+  const last = metric.lastMs;
+  const valid = (value: number | null) => value !== null && Number.isFinite(value) && value >= 0;
+  if (!valid(p50) && !valid(last)) return `${label}: Нет замеров`;
+  const summary = valid(p50) ? `p50 ${Math.round(p50!)} мс${valid(p95) ? ` / p95 ${Math.round(p95!)} мс` : ""}` : `последнее ${Math.round(last!)} мс`;
+  const exploratory = metric.sampleCount < 30 ? " · p95 предварительный" : "";
+  const source = metric.source === "live-traffic" ? "живой трафик" : metric.source === "live-benchmark" ? "бенчмарк" :
+    metric.source === "transport-probe" ? "API RTT" : "offline fixture";
+  const measuredAt = metric.measuredAt ? ` · ${new Date(metric.measuredAt).toLocaleString("ru-RU")}` : "";
+  return `${label}: ${summary} · ${metric.sampleCount} зам. · ${source} · ${metric.boundary}; ${metric.mode}${exploratory}${measuredAt}`;
+}
+
+function describeModelLatency(key: string): string {
+  const metrics = modelProfiles?.latency?.models?.[key];
+  return `${formatMetric(metrics?.apiRtt, "Провайдер API RTT")} · ${formatMetric(metrics?.ttft, "Первый токен TTFT")}`;
+}
+
+function drawSpeechMeasurements(): void {
+  const panel = byId("speech-model-latency");
+  if (!panel) return;
+  const speech = modelProfiles?.latency?.speech;
+  const key = modelProfiles?.choices.speech ?? modelProfiles?.defaults.speech;
+  const activeModel = modelProfiles?.models.find(model => model.key === key && model.kind === "speech");
+  const fixed = activeModel?.features?.includes("fixed-delay-80ms");
+  const connections = Object.values(speechConnections).map(({ status }) => status).join(" / ");
+  const connection = connections || speech?.connection || "Не проверено";
+  panel.textContent = `${activeModel?.title ?? "Профиль речи не выбран"}${fixed ? " · задержка модели 80 мс (фиксированная)" : ""}. ` +
+    `Соединение: ${connection}. ${formatMetric(speech?.firstWord, "Первое слово")} · ${formatMetric(speech?.silenceToFinal, "Сигнал тишины → финал")}`;
+}
+
+function startModelRefresh(): void {
+  stopModelRefresh();
+  modelRefreshBackoff = 15_000;
+  const tick = () => {
+    if (!byId<HTMLDialogElement>("focus-settings").open || !authenticated) return;
+    void refreshModelLatency(false).finally(() => {
+      if (!byId<HTMLDialogElement>("focus-settings").open || !authenticated) return;
+      modelRefreshTimer = window.setTimeout(tick, modelRefreshBackoff);
+    });
+  };
+  modelRefreshTimer = window.setTimeout(tick, 15_000);
+}
+
+function stopModelRefresh(): void {
+  if (modelRefreshTimer !== undefined) window.clearTimeout(modelRefreshTimer);
+  modelRefreshTimer = undefined;
+  modelRefreshSerial++;
+  modelRefreshPending = false;
+}
+
+async function refreshModelLatency(manual: boolean): Promise<void> {
+  if (modelRefreshPending || modelsBusy || modelSavePending || !authenticated || privacy.status !== "verified") return;
+  const serial = ++modelRefreshSerial;
+  const epoch = sessionEpoch;
+  const oldValues = Object.fromEntries((['speech', 'text', 'vision'] as const).map(kind =>
+    [kind, byId<HTMLSelectElement>(`${kind}-model`).value]));
+  modelRefreshPending = true;
+  if (manual) modelsNotice = "Обновляем кэшированные задержки…";
+  drawModelProfiles();
+  try {
+    const result = await call<ModelProfiles>("models");
+    if (serial !== modelRefreshSerial || epoch !== sessionEpoch || !authenticated || !byId<HTMLDialogElement>("focus-settings").open) return;
+    modelProfiles = result;
+    modelRefreshBackoff = 15_000;
+    modelsNotice = result.latency?.updatedAt ? `Замеры обновлены: ${new Date(result.latency.updatedAt).toLocaleTimeString("ru-RU")}.` : "Кэшированные данные обновлены; новых замеров пока нет.";
+    drawModelProfiles();
+    // A refresh is observational and must not replace an unsaved model choice.
+    for (const kind of ["speech", "text", "vision"] as const) {
+      const select = byId<HTMLSelectElement>(`${kind}-model`);
+      if (oldValues[kind] && [...select.options].some(option => option.value === oldValues[kind])) select.value = oldValues[kind]!;
+      drawModelSave(kind);
+    }
+  } catch (error) {
+    if (serial !== modelRefreshSerial || epoch !== sessionEpoch) return;
+    modelRefreshBackoff = Math.min(120_000, Math.max(15_000, modelRefreshBackoff * 2));
+    modelsNotice = manual ? failure(error).message : "Не удалось обновить задержки; повторим позже.";
+    if (manual) onError(error);
+    byId("models-feedback").textContent = modelsNotice;
+  } finally {
+    if (serial === modelRefreshSerial) {
+      modelRefreshPending = false;
+      byId<HTMLButtonElement>("refresh-model-latency").disabled = modelsBusy || modelSavePending;
+    }
   }
 }
 
@@ -1155,13 +1311,29 @@ function drawModelProfiles(): void {
   if (!document.getElementById("text-model")) return;
   for (const kind of ["speech", "text", "vision"] as const) {
     const select = byId<HTMLSelectElement>(`${kind}-model`);
-    const available = modelProfiles?.models.filter(model => model.kind === kind) ?? [];
+    const available = modelProfiles?.models.filter(model => model.kind === kind).sort((a, b) => {
+      const left = modelProfiles?.latency?.models?.[a.key]?.ttft?.p50Ms;
+      const right = modelProfiles?.latency?.models?.[b.key]?.ttft?.p50Ms;
+      const leftMetric = modelProfiles?.latency?.models?.[a.key]?.ttft;
+      const rightMetric = modelProfiles?.latency?.models?.[b.key]?.ttft;
+      const leftFresh = left !== null && left !== undefined && !leftMetric?.stale && leftMetric?.status !== "stale";
+      const rightFresh = right !== null && right !== undefined && !rightMetric?.stale && rightMetric?.status !== "stale";
+      if (leftFresh !== rightFresh) return leftFresh ? -1 : 1;
+      return leftFresh && rightFresh ? left! - right! : a.title.localeCompare(b.title, "ru");
+    }) ?? [];
     const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
     select.replaceChildren();
     for (const model of available) {
       const option = document.createElement("option");
       option.value = model.key;
+      option.disabled = model.enabled === false;
+      const metrics = modelProfiles?.latency?.models?.[model.key];
+      const badge = (metric: LatencyMetric | null | undefined, label: string) =>
+        metric && !metric.stale && metric.p50Ms !== null && metric.status !== "unavailable"
+          ? ` · ${label} ${Math.round(metric.p50Ms)} мс` : "";
       option.textContent = (model.provider === "codex-local" ? "Codex · модель по умолчанию" : model.title) +
+        (model.enabled === false ? " · Недоступна (отключена сервером)" : "") +
+        badge(metrics?.ttft, "TTFT p50") + badge(metrics?.apiRtt, "API RTT p50") +
         (model.reasoning === "off" ? "" : ` · рассуждение: ${model.reasoning}`);
       select.append(option);
     }
@@ -1173,10 +1345,16 @@ function drawModelProfiles(): void {
       select.prepend(unavailable);
     }
     select.value = effective ?? "";
-    select.disabled = modelsBusy || !available.length;
+    const enabledProfiles = available.filter(model => model.enabled !== false);
+    const lockedSpeech = kind === "speech" && enabledProfiles.length === 1 && enabledProfiles[0]?.features?.includes("fixed-delay-80ms");
+    select.disabled = modelsBusy || !available.length || Boolean(lockedSpeech);
+    byId<HTMLButtonElement>(`save-${kind}-model`).hidden = Boolean(lockedSpeech);
     drawModelSave(kind);
   }
   byId("models-feedback").textContent = modelsNotice;
+  const refresh = byId<HTMLButtonElement>("refresh-model-latency");
+  if (refresh) refresh.disabled = modelRefreshPending || modelsBusy || modelSavePending;
+  drawSpeechMeasurements();
 }
 
 async function loadModelProfiles(): Promise<void> {
@@ -1202,15 +1380,15 @@ async function loadModelProfiles(): Promise<void> {
   }
 }
 
-async function saveModelProfile(kind: ModelKind): Promise<void> {
+async function saveModelProfile(kind: ModelKind, reset = false): Promise<void> {
   if (modelsBusy || busy || contextBusy || !authenticated || privacy.status !== "verified") return;
   if (lifecycleOps.has("start")) {
     modelsNotice = "Сначала уточните результат начала встречи повтором команды.";
     drawModelProfiles();
     return;
   }
-  const key = byId<HTMLSelectElement>(`${kind}-model`).value;
-  if (!modelProfiles?.models.some(model => model.kind === kind && model.key === key)) return;
+  const key = reset ? null : byId<HTMLSelectElement>(`${kind}-model`).value;
+  if (key !== null && !modelProfiles?.models.some(model => model.kind === kind && model.key === key && model.enabled !== false)) return;
   const epoch = sessionEpoch;
   const generation = privacy.generation;
   const request = ++modelsRequest;
@@ -1238,7 +1416,8 @@ async function saveModelProfile(kind: ModelKind): Promise<void> {
     context = refreshed.context;
     contextChoices = refreshed.contexts;
     contextReady = true;
-    modelsNotice = "Выбор сохранён в аккаунте для следующей встречи.";
+    modelsNotice = key === null ? "Восстановлен профиль по умолчанию."
+      : active?.meeting ? "Выбор сохранён для следующей встречи." : "Выбор сохранён в аккаунте.";
   } catch (error) {
     if (!isCurrent()) return;
     modelsNotice = saved
@@ -1466,6 +1645,22 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
           watchRetries = 0;
           autoEnabled = Boolean(value.enabled);
           if (streamStatus === "Связь с событиями встречи прервана.") streamStatus = "";
+        } else if (value.kind === "speechStatus" && value.lane) {
+          const label: Record<string, string> = { connecting: "Соединяемся", connected: "Подключено",
+            reconnecting: "Переподключаемся", unavailable: "Недоступно" };
+          speechConnections[value.lane] = { status: (label[value.speechStatus ?? ""] ?? "Неизвестно") +
+            (value.lostAudioBytes ? ` · потеряно ${value.lostAudioBytes} байт` : ""), apiRttMs: value.apiRttMs };
+          drawMeetingModelStatus();
+        } else if (value.kind === "speechRecognition" && value.lane && value.recognitionMetric &&
+          typeof value.recognitionMs === "number" && Number.isFinite(value.recognitionMs) && value.recognitionMs >= 0) {
+          lastSpeechRecognition = { lane: value.lane, metric: value.recognitionMetric, ms: value.recognitionMs };
+          drawMeetingModelStatus();
+        } else if (value.kind === "answerRoute" && value.model) {
+          currentAnswerModel = value.model;
+          currentFallbackIndex = value.fallbackIndex;
+          currentAnswerTTFT = value.ttftMs;
+          currentFallbackReason = value.fallbackReason;
+          drawMeetingModelStatus();
         } else if ((value.kind === "utterance" || value.kind === "questionState") && value.questionId && value.questionText) {
           lastQuestion = { id: value.questionId, text: value.questionText };
         } else if (value.kind === "turnStarted" && value.turnId) {
@@ -1488,6 +1683,12 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
         } else if (value.turnId && value.turnId === watchTurn && !manualAnswer) {
           if (value.kind === "answerDelta" || value.kind === "sectionEnded") applyAnswerDelta(value);
           else if (value.kind === "turnEnded") {
+            currentAnswerModel = value.model || currentAnswerModel;
+            currentFallbackIndex = value.fallbackIndex ?? currentFallbackIndex;
+            currentAnswerTTFT = value.ttftMs ?? currentAnswerTTFT;
+            latestAnswerSpeed = value.charactersPerSecond;
+            currentFallbackReason = value.fallbackReason ?? currentFallbackReason;
+            drawMeetingModelStatus();
             liveOutcome = value.outcome;
             watchTurn = "";
             const outcome = value.outcome === "done" ? incompleteSectionOutcome ?? "done" : value.outcome;

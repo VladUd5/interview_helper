@@ -34,14 +34,20 @@ export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meeti
     const r = c ? enabled.get(c) : undefined;
     return r && r.kind === kind ? r : need(defaults[kind]);
   };
+  const sp = primaryOf('speech');
   const choice = (kind: 'text' | 'vision'): TextChoice => {
     const primary = primaryOf(kind);
     const picked: Row[] = [];
     const add = (key: string | undefined): void => {
       const r = key ? enabled.get(key) : undefined;
-      if (r && r.key !== primary.key && !picked.some((p) => p.key === r.key) && picked.length < 2) picked.push(r);
+      if (r && r.kind === kind && r.key !== primary.key && !picked.some((p) => p.key === r.key) && picked.length < 2) picked.push(r);
     };
     primary.fallbacks.forEach(add);
+    if (sp.provider === 'nexara') {
+      // Keep the historical tuple on the wire; the bounded generator skips repeated keys.
+      while (picked.length < 2) picked.push(primary);
+      return { primary: textModel(primary), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
+    }
     (kind === 'text' ? [defaults.text, defaults.fast] : [defaults.vision]).forEach(add);
     // Not enough distinct models: repeat the fast (screenshots: vision) default.
     const filler = need(kind === 'text' ? defaults.fast : defaults.vision);
@@ -49,7 +55,6 @@ export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meeti
     return { primary: textModel(primary), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
   };
 
-  const sp = primaryOf('speech');
   const speech: SpeechModel = { key: sp.key, provider: sp.provider, model: sp.model };
   return {
     meetingId, userId, language: user.rows[0]?.language ?? 'ru', context,

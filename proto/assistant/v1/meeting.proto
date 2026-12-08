@@ -96,6 +96,9 @@ message MeetingRef {
   string command_lease = 7;
   bool can_continue = 8;
   bool can_resume = 9;
+  optional string speech_model = 10;
+  optional string text_model = 11;
+  optional string vision_model = 12;
 }
 message GetActiveMeetingResponse {
   MeetingRef meeting = 1;
@@ -173,6 +176,16 @@ message SessionEvent {
   string request_kind = 15;
   optional string section = 16;
   optional int64 part_index = 17;
+  optional string model = 18;
+  optional int32 fallback_index = 19;
+  optional double ttft_ms = 20;
+  optional double characters_per_second = 21;
+  optional string speech_status = 22;
+  optional double api_rtt_ms = 23;
+  optional int32 lost_audio_bytes = 24;
+  optional string recognition_metric = 25;
+  optional double recognition_ms = 26;
+  optional string fallback_reason = 27;
 }
 
 // Prompt inclusion is not proof that the answer's claims are supported by the material.

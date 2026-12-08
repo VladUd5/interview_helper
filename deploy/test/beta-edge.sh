@@ -18,6 +18,9 @@ DEBUG_TEXT=1
 DEV_FIXED_CODE=000000
 PROVIDER_OPENROUTER_KEY=fixture-openrouter
 PROVIDER_GETAPI_KEY=fixture-getapi
+PROVIDER_POLZA_KEY=fixture-polza
+PROVIDER_GETAPI_RU_KEY=fixture-getapi-ru
+NEXARA_API_KEY=fixture-nexara
 REVIEW_WORKER_SECRET=fixture-review
 MAX_MEETINGS=40
 ENV
@@ -45,8 +48,16 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.ok(!Object.hasOwn(services.core.environment, "PROVIDER_OPENROUTER_KEY"));
   assert.equal(services.node.environment.PROVIDER_GETAPI_URL, "https://api.getapi.trade/v1");
   assert.equal(services.node.environment.PROVIDER_GETAPI_KEY, "fixture-getapi");
+  assert.equal(services.node.environment.PROVIDER_POLZA_URL, "https://polza.ai/api/v1");
+  assert.equal(services.node.environment.PROVIDER_POLZA_KEY, "fixture-polza");
+  assert.equal(services.node.environment.PROVIDER_GETAPI_RU_URL, "https://api.getapi.ru/v1");
+  assert.equal(services.node.environment.PROVIDER_GETAPI_RU_KEY, "fixture-getapi-ru");
+  assert.equal(services.node.environment.SPEECH_PROVIDER, "deepgram");
+  assert.equal(services.node.environment.DEEPGRAM_API_KEY, "");
   for (const service of [services.core, services.db, services.proxy]) {
-    assert.ok(!Object.hasOwn(service.environment ?? {}, "PROVIDER_GETAPI_KEY"));
+    for (const key of ["PROVIDER_GETAPI_KEY", "PROVIDER_POLZA_KEY", "PROVIDER_GETAPI_RU_KEY", "NEXARA_API_KEY"]) {
+      assert.ok(!Object.hasOwn(service.environment ?? {}, key));
+    }
   }
   assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
@@ -55,6 +66,27 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.ok(!Object.hasOwn(services.proxy.networks, "internal"));
   assert.ok(services.proxy.volumes.some(volume => volume.source.endsWith("/beta/Caddyfile") && volume.read_only));
 '
+target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml -f deploy/beta/compose.models02.yml --env-file "$work/env")
+"${target_compose[@]}" config --format json | node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFileSync } from "node:fs";
+  const { services } = JSON.parse(readFileSync(0, "utf8"));
+  const env = services.node.environment;
+  assert.equal(env.SPEECH_PROVIDER, "nexara");
+  assert.equal(env.NEXARA_API_KEY, "fixture-nexara");
+  assert.equal(env.NEXARA_DELAY_MS, "80");
+  assert.equal(env.LLM_FIRST_TOKEN_HARD_MS, "5000");
+  assert.equal(env.LLM_FIRST_TOKEN_SOFT_MS, "1500");
+  assert.equal(env.RACE_ON_DEADLINE, "0");
+  for (const service of [services.core, services.db, services.proxy]) {
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEY"));
+  }
+'
+if NEXARA_API_KEY='' "${target_compose[@]}" config --quiet 2> "$work/nexara-error"; then
+  printf '%s\n' 'Target overlay accepted a missing Nexara key.' >&2
+  exit 1
+fi
+rg -q 'NEXARA_API_KEY' "$work/nexara-error"
 BETA_CADDYFILE=./beta/Caddyfile.bootstrap "${compose[@]}" config | rg -q 'source: .*/beta/Caddyfile.bootstrap$'
 if BETA_NODE_SHA256='' "${compose[@]}" config --quiet 2> "$work/config-error"; then
   printf '%s\n' 'Missing image digest was accepted.' >&2

@@ -19,12 +19,12 @@ export interface Snapshot {
 /** Answer timestamps, epoch milliseconds by the node clock. */
 export interface AnswerMarks {
   speechEnd?: number; pause?: number; decision?: number; request?: number;
-  modelFirst?: number; confirm?: number; clientFirst?: number; end?: number;
+  modelFirst?: number; firstTokenMs?: number; confirm?: number; clientFirst?: number; end?: number;
 }
 
 export interface UserDto { id: string; email: string; role: 'user' | 'admin'; createdAt: string }
 export interface CatalogModelDto {
   key: string; kind: 'speech' | 'text' | 'vision'; provider: string; model: string; title: string;
-  reasoning: Reasoning; fallbacks: string[]; firstTokenDeadlineMs: number; enabled: boolean;
+  reasoning: Reasoning; features: string[]; fallbacks: string[]; firstTokenDeadlineMs: number; enabled: boolean;
   medianFirstTokenMs: number | null;
 }

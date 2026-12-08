@@ -23,6 +23,9 @@ export interface SessionMeetingRef {
   commandLease: string;
   canContinue: boolean;
   canResume: boolean;
+  speechModel?: string;
+  textModel?: string;
+  visionModel?: string;
 }
 export interface ActiveSession {
   meeting: SessionMeetingRef | null;
@@ -63,6 +66,8 @@ export interface EndSessionInput {
   opId: string;
 }
 
+export interface TransportProbeSample { provider: string; rttMs: number | null; at: number }
+
 export interface CoreApi {
   /** Node-local verification of a core-issued opaque meeting lease; returns server expiry. */
   verifySessionCommandLease?(a: { userId: string; meetingId: string; epoch: number; commandLease: string }): Promise<number>;
@@ -86,6 +91,7 @@ export interface CoreApi {
   closeMeeting(meetingId: string, reason: 'user' | 'node'): Promise<void>;
   pushEvents(events: MeetingEvent[]): Promise<void>;
   pushLatency(samples: { model: string; firstTokenMs: number; at: number }[]): Promise<void>;
+  pushTransportProbes?(samples: TransportProbeSample[]): Promise<void>;
   saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }>;
   catalog(): Promise<CatalogModelDto[]>;
 }

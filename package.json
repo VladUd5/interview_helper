@@ -17,7 +17,9 @@
     "dev:core": "node --conditions=development --import tsx apps/core/src/main.ts",
     "dev:desktop": "npm run build && python3 tools/testclient/desktop/main.py",
     "admin": "node --conditions=development --import tsx apps/core/src/cli.ts",
-    "build": "tsc -b"
+    "build": "tsc -b",
+    "models:discover": "node --conditions=development --import tsx apps/node/src/model-discovery-cli.ts",
+    "models:benchmark": "node --conditions=development --import tsx apps/node/src/model-benchmark-cli.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

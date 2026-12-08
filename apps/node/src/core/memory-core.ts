@@ -29,7 +29,7 @@ const CATALOG: CatalogModelDto[] = ([
   ['fake-vision-3', 'vision', 'vision-model-3', 'Подставные скриншоты 3', 'off', ['fake-vision', 'fake-vision-2']],
 ] as const).map(([key, kind, model, title, reasoning, fallbacks]) => ({
   key, kind, provider: 'fake', model, title, reasoning, fallbacks: [...fallbacks],
-  firstTokenDeadlineMs: 3000, enabled: true, medianFirstTokenMs: null,
+  firstTokenDeadlineMs: 3000, enabled: true, features: [], medianFirstTokenMs: null,
 }));
 
 const text = (key: string): TextModel => {

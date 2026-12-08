@@ -6,8 +6,10 @@ import { EngineError } from './engine.js';
 export interface LaneEvents {
   draft(text: string): void;
   pause(a: { text: string; speechEndAt: number }): void;
-  utterance(u: { text: string; confidence: number; startSec: number; endSec: number; speechEndAt: number }): void;
+  utterance(u: { text: string; confidence: number | null; startSec: number; endSec: number; speechEndAt: number }): void;
   reconnect(attempt: number): void;
+  status?(status: string, rttMs?: number, lostAudioBytes?: number): void;
+  recognition?(metric: 'firstWord' | 'silenceToFinal', ms: number): void;
 }
 
 const BYTES_PER_SEC = 32_000;
@@ -47,6 +49,8 @@ export class AudioLane {
 
   private pieces: Piece[] = [];
   private draft = '';
+  private transcript = '';
+  private silence?: { turn: number; at: number };
 
   constructor(a: { lane: Lane; provider: SpeechProvider; model: SpeechModel; language: string; terms: string[];
                    config: EngineConfig; events: LaneEvents; onBytesDropped?: (n: number) => void; canServe?: () => boolean }) {
@@ -68,7 +72,12 @@ export class AudioLane {
     if (buf.length === 0) return;
     const at = Date.now();
     if (this.stream) this.send(this.stream, buf, at);
-    else this.keepOffline(Buffer.from(buf), at);
+    else if (!this.provider.authoritativeTurns) this.keepOffline(Buffer.from(buf), at);
+  }
+
+  /** A new capture stream can explicitly retry a terminal authoritative provider failure. */
+  retry(): void {
+    if (this.provider.authoritativeTurns && this.stream === null && this.active()) this.connect();
   }
 
   /** Forgets the half sample held from the previous client stream; the next stream starts on a sample boundary. */
@@ -82,10 +91,11 @@ export class AudioLane {
   }
 
   commit(): void {
-    this.closeUtterance();
+    if (!this.provider.authoritativeTurns) this.closeUtterance();
   }
 
   openText(): string {
+    if (this.provider.authoritativeTurns) return this.transcript.trim();
     return [...this.pieces.map((p) => p.text), ...(this.draft ? [this.draft] : [])].join(' ');
   }
 
@@ -115,7 +125,8 @@ export class AudioLane {
         onSignal: (s) => { if (gen === this.gen && this.active()) this.onSignal(s); },
       });
     } catch {
-      this.scheduleReconnect();
+      if (this.provider.authoritativeTurns) this.events.status?.('unavailable');
+      else this.scheduleReconnect();
       return;
     }
     this.stream = stream;
@@ -130,6 +141,7 @@ export class AudioLane {
   }
 
   private send(stream: SpeechStream, buf: Buffer, at: number): void {
+    if (this.provider.authoritativeTurns) { stream.write(buf); return; }
     this.sent += buf.length;
     const last = this.table[this.table.length - 1];
     if (!last || this.sent - last.pos >= TABLE_STEP_BYTES) this.table.push({ pos: this.sent, at });
@@ -168,11 +180,45 @@ export class AudioLane {
 
   private onSignal(s: SpeechSignal): void {
     switch (s.kind) {
+      case 'status':
+        if (s.state === 'reconnecting' || s.state === 'unavailable') {
+          this.transcript = '';
+          this.silence = undefined;
+        }
+        if (s.lostAudioBytes) this.onBytesDropped?.(s.lostAudioBytes);
+        this.events.status?.(s.state, s.rttMs === undefined ? undefined : Math.round(s.rttMs), s.lostAudioBytes);
+        return;
+      case 'transcript':
+        this.transcript = (this.transcript + s.text).slice(-this.config.transcriptChars);
+        this.events.draft(this.transcript);
+        if (s.firstWordMs !== undefined && Number.isFinite(s.firstWordMs) && s.firstWordMs >= 0) {
+          this.events.recognition?.('firstWord', Math.round(s.firstWordMs));
+        }
+        return;
+      case 'speech_resumed':
+        if (this.silence?.turn === s.turn) this.silence = undefined;
+        return;
+      case 'speech_ended':
+        if (typeof s.turn === 'number') this.silence = { turn: s.turn, at: performance.now() };
+        return; // Audible pause is not a final turn; no watchdog and no speculative publication.
+      case 'turn_end':
+        this.transcript = '';
+        if (this.silence && this.silence.turn === s.turn && s.text.trim()) {
+          this.events.recognition?.('silenceToFinal', Math.round(performance.now() - this.silence.at));
+        }
+        this.silence = undefined;
+        if (s.text.trim()) this.events.utterance({ text: s.text, confidence: s.confidence ?? null,
+          startSec: s.startSec, endSec: s.endSec, speechEndAt: Date.now() });
+        return;
       case 'closed': {
         this.gen++; // later signals of this connection are stale
         const old = this.stream;
         this.stream = null;
         try { old?.close(); } catch { /* already gone */ }
+        if (this.provider.authoritativeTurns) {
+          this.transcript = '';
+          return;
+        }
         if (Date.now() - this.connectedAt >= HEALTHY_LIFETIME_MS) this.failures = 0;
         this.scheduleReconnect();
         return;

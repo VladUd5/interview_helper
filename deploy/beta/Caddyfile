@@ -23,7 +23,7 @@
 	handle /desktop/v1/* {
 		reverse_proxy core:8090
 	}
-	@cabinet path /cabinet /cabinet/ /cabinet/style.css /cabinet/app.js /cabinet/api/*
+	@cabinet path /cabinet /cabinet/ /cabinet/style.css /cabinet/app.js /cabinet/fonts/* /cabinet/api/*
 	handle @cabinet {
 		reverse_proxy core:8090
 	}

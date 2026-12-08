@@ -32,6 +32,7 @@ interface DesktopMeeting { canServe(): boolean; onEvent(event: DesktopEvent): vo
 interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
+  firstVisibleClock?: number; visibleCharacters?: number; fallbackReason?: string;
   kind: RequestKind; usage: { in: number; out: number } | null;
   /** False while the hidden turn is only a preparation: no request event yet, new words cancel it silently. */
   confirmed: boolean;
@@ -91,6 +92,12 @@ export class Meeting {
       if (question?.type === 'utterance') this.desktopQuestion = { id: question.questionId ?? question.id, text: question.text };
     }
     warmProviders(this.snapshot, this.deps.text, this.deps.log);
+
+  }
+
+  warmSpeech(): void {
+    if (!this.deps.speech.authoritativeTurns || this.closed) return;
+    for (const lane of ['me', 'them'] as const) if (!this.lanes.has(lane)) this.lanes.set(lane, this.openLane(lane));
   }
 
   attachLane(lane: Lane, onUtterance: (u: UtteranceOut) => void, onEnd: (err?: EngineError) => void): LaneHandle {
@@ -100,6 +107,7 @@ export class Meeting {
     }
     let rec = this.lanes.get(lane);
     if (!rec) { rec = this.openLane(lane); this.lanes.set(lane, rec); }
+    else if (!rec.stream) rec.audio.retry();
     const lr = rec;
     const old = lr.stream;
     const stream: Stream = { onUtterance, onEnd };
@@ -223,6 +231,13 @@ export class Meeting {
           const item = { u, pauseAt: rec.pauseAt, started: false };
           rec.pauseAt = null;
           if (lane === 'them') this.prep.enqueue(item); else this.onUtterance(lane, rec, item); // the interviewer's queue up behind a model check
+        },
+        status: (speechStatus, apiRttMs, lostAudioBytes) =>
+          this.desktop?.onEvent({ kind: 'speechStatus', lane, speechStatus, apiRttMs, lostAudioBytes }),
+        recognition: (recognitionMetric, recognitionMs) => {
+          this.desktop?.onEvent({ kind: 'speechRecognition', lane, recognitionMetric, recognitionMs });
+          this.emit({ type: 'service', kind: 'speech_metric',
+            data: { model: this.snapshot.models.speech.key, metric: recognitionMetric, ms: recognitionMs } });
         },
         reconnect: (attempt) => this.emit({ type: 'service', kind: 'lane_reconnect', data: { lane, attempt } }),
       },
@@ -470,11 +485,13 @@ export class Meeting {
       run.materialsStatus = body.materials.length ? 'included' : materialsStatus;
     }
     const starts: number[] = [];
+    const dispatch: number[] = [];
     const hooks = {
       onRequest: (m: TextModel, i: number): void => {
         // Publish inclusion only when the budgeted request is actually being sent to a model.
         if (this.desktop && turn.marks.request === undefined) this.desktop.onEvent({ kind: 'turnMaterials', turnId: turn.id,
           sourceQuestionId: run.sourceQuestionId, materials: run.materials, materialsStatus: run.materialsStatus });
+        dispatch[i] = performance.now();
         starts[i] = Date.now(); run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i];
       },
       onFirst: (m: TextModel, i: number): void => {
@@ -482,9 +499,18 @@ export class Meeting {
         if (i < 0) return;
         run.model = m.key; run.fallbackIndex = i; turn.marks.request = starts[i];
         turn.marks.modelFirst ??= Date.now();
+        run.firstVisibleClock = performance.now();
+        run.visibleCharacters = 0;
+        if (dispatch[i] !== undefined && m.provider !== 'fake' && m.provider !== 'codex-local') {
+          turn.marks.firstTokenMs = Math.round(performance.now() - dispatch[i]!);
+        }
+        if (run.desktopStarted) this.desktop?.onEvent({ kind: 'answerRoute', turnId: turn.id,
+          sourceQuestionId: run.sourceQuestionId, model: m.key, fallbackIndex: i, ttftMs: turn.marks.firstTokenMs,
+          fallbackReason: i > 0 ? run.fallbackReason ?? 'deadline' : undefined });
       },
       onDelta: (t: string, section?: AnswerSectionName): void => {
         if (turn.state === 'finished' || (desktop && !desktop.canServe())) return;
+        if (section === 'detail' && run.visibleCharacters !== undefined) run.visibleCharacters += Array.from(t).length;
         const partIndex = turn.push(t, section);
         if (run.desktopStarted && section && t) this.desktop?.onEvent({ kind: 'answerDelta', turnId: turn.id,
           sourceQuestionId: run.sourceQuestionId, textDelta: t, section, partIndex });
@@ -492,6 +518,8 @@ export class Meeting {
       onSectionEnd: (section: AnswerSectionName, outcome: 'done' | 'cut'): void => { this.endSection(run, section, outcome); },
       onFailure: (m: TextModel, i: number, err: unknown): void => {
         const error = err instanceof Error ? err.constructor.name : typeof err;
+        if (i >= 0) run.fallbackReason = error === 'FirstTokenTimeout' ? 'deadline'
+          : error === 'ProviderCooldown' ? 'cooldown' : error === 'EmptyStreamError' ? 'empty' : 'provider';
         this.deps.log.warn({ meetingId: this.id, model: m.key, fallbackIndex: i, error }, 'text model failed');
         this.emit({ type: 'service', kind: 'provider_error', data: { model: m.key, fallbackIndex: i, error } });
       },
@@ -506,7 +534,14 @@ export class Meeting {
     }
     const common = { providers: this.deps.text, canServe: desktop?.canServe,
       signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
-    const dual = !answerSections && this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
+    const dualRequested = !answerSections && this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
+    const budget = this.deps.config.llmBudget;
+    const dual = dualRequested && !budget;
+    if (dualRequested && budget) {
+      body.system += this.snapshot.language.startsWith('ru')
+        ? '\nСначала дай короткий полезный ответ, затем добавь подробности.'
+        : '\nStart with a short useful answer, then provide the details.';
+    }
     void (dual
       ? generateDual({
         ...common, main: { choice, body }, boundShortWait: Boolean(desktop),
@@ -515,7 +550,7 @@ export class Meeting {
           body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },
         },
       })
-      : generate({ ...common, choice, body, answerSections })
+      : generate({ ...common, choice, body, answerSections, budget })
     ).then((r) => {
       if (desktop && !desktop.canServe()) { this.finish(run, 'cancelled'); return; }
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;
@@ -530,8 +565,13 @@ export class Meeting {
     if (run.turn.state === 'finished') return;
     const answer = run.turn.text;
     for (const section of run.turn.answerSections(outcome)) this.endSection(run, section.section, section.outcome);
+    const visibleMs = run.firstVisibleClock === undefined ? 0 : performance.now() - run.firstVisibleClock;
+    const charactersPerSecond = outcome === 'done' && run.turn.marks.firstTokenMs !== undefined
+      && visibleMs >= 1 && run.visibleCharacters ? Math.round(run.visibleCharacters * 1000 / visibleMs) : undefined;
     if (run.desktopStarted) this.desktop?.onEvent({ kind: 'turnEnded', turnId: run.turn.id,
-      sourceQuestionId: run.sourceQuestionId, outcome });
+      sourceQuestionId: run.sourceQuestionId, outcome, model: run.model, fallbackIndex: run.fallbackIndex,
+      ttftMs: run.turn.marks.firstTokenMs, charactersPerSecond,
+      fallbackReason: run.fallbackIndex > 0 ? run.fallbackReason ?? 'deadline' : undefined });
     run.turn.finish(outcome, tail);
     run.ac.abort();
     this.live.delete(run);

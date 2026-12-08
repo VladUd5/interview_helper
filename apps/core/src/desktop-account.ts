@@ -9,6 +9,7 @@ import { readDesktopSummary } from './desktop-summaries.js';
 import { readEvidenceReview, requestEvidenceReview } from './evidence-review-jobs.js';
 import { readDesktopAnswerFragment } from './desktop-documents.js';
 import { listCatalog } from './catalog.js';
+import { readModelLatency, readSpeechLatency } from './latency.js';
 import { getModelChoices, setModel } from './settings.js';
 import { activateContext, listContextChoices } from './contexts.js';
 
@@ -25,19 +26,24 @@ type QueryDb = Pick<Db, 'query'>;
 type MeetingRow = { id: string; title: string; started_at: Date; ended_at: Date | null; state: 'active' | 'closed' };
 
 async function readDesktopModels(db: Db, userId: string) {
-  const catalog = await listCatalog(db, { enabledOnly: true });
+  const catalog = await listCatalog(db);
   const choices = await getModelChoices(db, userId);
-  const { rows } = await db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults');
+  const [{ rows }, latencyModels, speechLatency] = await Promise.all([
+    db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults'),
+    readModelLatency(db),
+    catalog.some((m) => m.enabled && m.kind === 'speech' && m.provider === 'nexara') ? readSpeechLatency(db) : undefined,
+  ]);
   const defaults = new Map(rows.map((row) => [row.name, row.model_key]));
   const models = catalog.map((model) => ({
     key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
+    enabled: model.enabled !== false, features: model.features,
     ...(model.fallbacks.length ? { fallbacks: model.fallbacks } : {}),
     ...(model.kind !== 'speech' && model.provider !== 'fake' && model.medianFirstTokenMs !== null &&
       Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0
       ? { medianFirstTokenMs: model.medianFirstTokenMs } : {}),
   }));
   const applicable = (kind: 'speech' | 'text' | 'vision', key: string | null | undefined): string | null =>
-    models.find((model) => model.key === key && model.kind === kind)?.key ?? null;
+    models.find((model) => model.key === key && model.kind === kind && model.enabled !== false)?.key ?? null;
   const saved = { speech: applicable('speech', choices.speech), text: applicable('text', choices.text), vision: applicable('vision', choices.vision) };
   const unavailable = (['speech', 'text', 'vision'] as const).filter((kind) => choices[kind] && !saved[kind]);
   return {
@@ -45,6 +51,12 @@ async function readDesktopModels(db: Db, userId: string) {
     ...(unavailable.length ? { unavailable } : {}),
     defaults: { speech: applicable('speech', defaults.get('speech')), text: applicable('text', defaults.get('text')), vision: applicable('vision', defaults.get('vision')) },
     models,
+    latency: { models: Object.fromEntries(models.flatMap(model => latencyModels[model.key]
+      ? [[model.key, latencyModels[model.key]]] : [])),
+      ...(speechLatency ? { speech: speechLatency } : {}),
+      updatedAt: [...Object.values(latencyModels).flatMap(value => [value.ttft?.measuredAt, value.apiRtt?.measuredAt]),
+        ...Object.values(speechLatency ?? {}).map((metric) => metric.measuredAt)]
+        .filter((at): at is string => Boolean(at)).sort().at(-1) ?? null },
   };
 }
 
@@ -204,7 +216,7 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
     const owner = (req: unknown): string => (req as { desktopOwnerId: string }).desktopOwnerId;
     app.get('/models', async (req) => readDesktopModels(db, owner(req)));
     app.put('/models', async (req) => {
-      const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1) }).strict().parse(req.body);
+      const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1).max(256).nullable() }).strict().parse(req.body);
       await setModel(db, owner(req), kind, key);
       return readDesktopModels(db, owner(req));
     });

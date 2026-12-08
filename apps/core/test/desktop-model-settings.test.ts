@@ -20,11 +20,15 @@ class ModelDb {
   defaults = new Map([['text', 'text-a'], ['vision', 'vision-a'], ['speech', 'speech'], ['fast', 'text-a']]);
   users = new Map<string, boolean>();
   settings = new Map<string, { speech_model: string | null; text_model: string | null; vision_model: string | null }>();
+  latencyRows: object[] = [];
+  transportRows: object[] = [];
   async query(sql: string, params: unknown[] = []) {
     const result = (rows: object[]) => ({ rows, rowCount: rows.length });
     if (sql.includes('select a.email is not null as allowed')) {
       return result(this.users.has(String(params[0])) ? [{ allowed: this.users.get(String(params[0])) }] : []);
     }
+    if (sql.includes('from catalog_models m join latency_samples')) return result(this.latencyRows);
+    if (sql.includes('from provider_transport_samples')) return result(this.transportRows);
     if (sql.startsWith('select * from catalog_models')) {
       return result(this.models.filter((m) => !sql.includes('where enabled') || m.enabled).sort((a, b) => a.key.localeCompare(b.key)));
     }
@@ -80,11 +84,12 @@ describe('desktop model settings: authenticated owner and safe catalog projectio
     expect(response.headers['cache-control']).toBe('no-store');
     expect(response.json()).toEqual({ choices: { speech: null, text: null, vision: null }, defaults: { speech: 'speech', text: 'text-a', vision: 'vision-a' },
       models: [
-        { key: 'speech', kind: 'speech', title: 'speech', provider: 'fake', reasoning: 'off' },
-        { key: 'text-a', kind: 'text', title: 'text-a', provider: 'fake', reasoning: 'off' },
-        { key: 'text-b', kind: 'text', title: 'text-b', provider: 'fake', reasoning: 'off' },
-        { key: 'vision-a', kind: 'vision', title: 'vision-a', provider: 'fake', reasoning: 'off' },
-      ] });
+        { key: 'disabled', kind: 'text', title: 'disabled', provider: 'fake', reasoning: 'off', enabled: false, features: [] },
+        { key: 'speech', kind: 'speech', title: 'speech', provider: 'fake', reasoning: 'off', enabled: true, features: [] },
+        { key: 'text-a', kind: 'text', title: 'text-a', provider: 'fake', reasoning: 'off', enabled: true, features: [] },
+        { key: 'text-b', kind: 'text', title: 'text-b', provider: 'fake', reasoning: 'off', enabled: true, features: [] },
+        { key: 'vision-a', kind: 'vision', title: 'vision-a', provider: 'fake', reasoning: 'off', enabled: true, features: [] },
+      ], latency: { models: {}, updatedAt: null } });
   });
 
   it('persists speech selections only for the bearer owner and returns the current shape', async () => {
@@ -112,6 +117,26 @@ describe('desktop model settings: authenticated owner and safe catalog projectio
     expect(models.filter(model => model.medianFirstTokenMs !== undefined)).toMatchObject([
       { key: 'text-measured', medianFirstTokenMs: 450 }, { key: 'vision-measured', medianFirstTokenMs: 850 },
     ]);
+  });
+
+  it('returns sanitized trusted route metrics from the authenticated read path, never client-supplied values', async () => {
+    database.latencyRows = [{ key: 'text-a', last: 410, p50: 430, p95: 600, n: 7,
+      measured_at: new Date('2026-12-07T10:00:00.000Z') }];
+    database.transportRows = [{ key: 'text-a', last: 90, p50: 95, p95: 120, n: 12,
+      measured_at: new Date('2026-12-07T10:01:00.000Z') }];
+    const response = await get();
+    expect(response.statusCode).toBe(200);
+    expect(response.json().latency.models['text-a'].ttft).toMatchObject({
+      lastMs: 410, p50Ms: 430, p95Ms: 600, sampleCount: 7,
+      source: 'live-traffic', boundary: 'node-provider-dispatch-to-visible-content', mode: 'unknown', stale: false,
+    });
+    expect(response.json().latency.models['text-a'].apiRtt).toMatchObject({
+      lastMs: 90, p50Ms: 95, p95Ms: 120, sampleCount: 12,
+      source: 'transport-probe', boundary: 'node-https-models-list', mode: 'pool', stale: false,
+    });
+    expect((await get(bob)).json().latency.models['text-a']).toEqual(response.json().latency.models['text-a']);
+    expect(JSON.stringify(response.json())).not.toMatch(/transcript|prompt|token|credential|audio/i);
+    expect((await put({ kind: 'text', key: 'text-b', latency: { ttft: { p50Ms: 0 } } })).statusCode).toBe(400);
   });
 
   it('treats removed, disabled or wrong-kind saved keys and defaults as absent', async () => {

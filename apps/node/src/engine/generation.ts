@@ -1,5 +1,6 @@
 import type { TextChoice, TextModel } from '@ia/shared';
-import type { ChatMessage, TextProvider, TextProviders } from '../providers/text.js';
+import { TextStatusError } from '../providers/text-openai.js';
+import type { ChatMessage, TextEvent, TextProvider, TextProviders } from '../providers/text.js';
 
 export interface GenerationHooks {
   onRequest(model: TextModel, index: number): void;
@@ -19,6 +20,7 @@ export interface GenerationResult {
 interface GenerateArgs {
   choice: TextChoice; body: { system: string; messages: ChatMessage[]; maxTokens?: number };
   providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
+  budget?: { softMs: number; hardMs: number };
   answerSections?: TextProvider['answerSections'];
 }
 
@@ -28,7 +30,83 @@ interface GenerateArgs {
  * first-token deadline, and the first model to produce a fragment wins. Structured answers use one call, without fallback.
  */
 export function generate(a: GenerateArgs): Promise<GenerationResult> {
+  if (a.budget && !a.answerSections) return boundedSequential(a, a.budget);
   return a.raceOnDeadline && !a.answerSections ? race(a) : sequential(a);
+}
+
+class FirstTokenTimeout extends Error {}
+class ProviderCooldown extends Error {}
+const cooling = new WeakMap<TextProvider, number>();
+const cooldownMs = 30_000;
+
+function readNext(iterator: AsyncIterator<TextEvent>, signal: AbortSignal): Promise<IteratorResult<TextEvent>> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return; }
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    void Promise.resolve().then(() => iterator.next()).then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/** A soft deadline can move to the next route, but never extends the original hard deadline or overlaps calls. */
+async function boundedSequential(a: GenerateArgs, budget: { softMs: number; hardMs: number }): Promise<GenerationResult> {
+  const deadline = performance.now() + budget.hardMs;
+  const candidates = [a.choice.primary, ...a.choice.fallbacks]
+    .map((model, index) => ({ model, index }))
+    .filter(({ model }, index, all) => all.findIndex((x) => x.model.key === model.key) === index);
+  for (const [position, { model, index }] of candidates.entries()) {
+    const result = (outcome: GenerationResult['outcome'], usage: GenerationResult['usage'] = null): GenerationResult =>
+      ({ outcome, model: model.key, fallbackIndex: index, usage });
+    if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
+    const left = deadline - performance.now();
+    if (left <= 0) break;
+    let provider: TextProvider | undefined;
+    let iterator: AsyncIterator<TextEvent> | undefined;
+    let visible = false;
+    let usage: GenerationResult['usage'] = null;
+    const attempt = new AbortController();
+    const signal = AbortSignal.any([a.signal, attempt.signal]);
+    const timeout = position + 1 < candidates.length ? Math.min(left, budget.softMs) : left;
+    const timer = setTimeout(() => attempt.abort(new FirstTokenTimeout()), Math.max(1, Math.floor(timeout)));
+    try {
+      provider = a.providers(model.provider);
+      if ((cooling.get(provider) ?? 0) > performance.now()) throw new ProviderCooldown();
+      a.hooks.onRequest(model, index);
+      iterator = provider.stream({ ...a.body, model: model.model, reasoning: model.reasoning, signal })[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await readNext(iterator, signal);
+        if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
+        if (next.done) break;
+        const event = next.value;
+        if (event.type === 'usage') { usage = { in: event.in, out: event.out }; continue; }
+        if (!visible) {
+          if (!event.text.trim()) continue;
+          visible = true;
+          clearTimeout(timer);
+          a.hooks.onFirst(model, index);
+        }
+        a.hooks.onDelta(event.text, 'detail');
+      }
+      if (visible) return result('done', usage);
+      throw new EmptyStreamError('empty stream');
+    } catch (error) {
+      if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
+      if (visible) return result('cut');
+      if (provider && error instanceof TextStatusError && ([401, 402, 403, 429].includes(error.status) || error.status >= 500)) {
+        cooling.set(provider, performance.now() + cooldownMs);
+      }
+      a.hooks.onFailure?.(model, index, error);
+    } finally {
+      clearTimeout(timer);
+      attempt.abort();
+      void Promise.resolve(iterator?.return?.()).catch(() => undefined);
+    }
+  }
+  return { outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null };
 }
 
 /** Key of the final grace timer among the deadline timers (which are keyed by model index). */

@@ -1,0 +1,21 @@
+[Unit]
+Description=Daily local Replika beta backup (PostgreSQL + files with restore verification)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/replika
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+Environment=IA_COMPOSE_PROJECT=replika-beta
+Environment=IA_COMPOSE_ENV=/etc/replika/beta.env
+Environment=IA_COMPOSE_FILE=/opt/replika/deploy/compose.yml:/opt/replika/deploy/beta/compose.yml:/opt/replika/deploy/beta/compose.models02.yml
+Environment=BACKUP_DIR=/var/backups/replika
+Environment=BACKUP_SSH=local:/var/backups/replika
+Environment=BETA_BACKUP_VALIDATE_FILES=1
+ExecStart=/opt/replika/deploy/backup.sh
+PrivateTmp=true
+UMask=0077
+TimeoutStartSec=30m
+KillMode=control-group
+TimeoutStopSec=45s

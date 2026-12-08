@@ -9,6 +9,7 @@ export interface TextProvider {
   stream(req: TextRequest): AsyncIterable<TextEvent>;
   answerSections?(req: TextRequest): Promise<TextAnswerSections>;
   warm?(): Promise<void>;
+  transportProbe?(): Promise<{ rttMs: number | null; at: number }>;
 }
 /** Throws for an unknown provider name. */
 export type TextProviders = (provider: string) => TextProvider;

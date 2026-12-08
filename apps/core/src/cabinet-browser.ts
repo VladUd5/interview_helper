@@ -19,6 +19,10 @@ let documentRows = [];
 let documentPollCount = 0;
 let viewVersion = 0;
 let sessionVersion = 0;
+let latencyPollTimer = 0;
+let latencyPollBackoff = 15_000;
+let latencyRequest = false;
+let latencyRequestGeneration = 0;
 
 function notice(message = '', retry = null) {
   byId('notice').textContent = message;
@@ -28,6 +32,11 @@ function notice(message = '', retry = null) {
 
 function view(name) {
   viewVersion++;
+  if (name !== 'settings') {
+    latencyRequestGeneration++;
+    latencyRequest = false;
+    if (latencyPollTimer) { clearTimeout(latencyPollTimer); latencyPollTimer = 0; }
+  }
   if (name !== 'documents' && documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (name !== 'detail' && reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
   for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications']) byId(id).hidden = id !== name;
@@ -35,6 +44,9 @@ function view(name) {
 
 function signedOut(message) {
   sessionVersion++;
+  latencyRequestGeneration++;
+  if (latencyPollTimer) { clearTimeout(latencyPollTimer); latencyPollTimer = 0; }
+  latencyRequest = false;
   if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
   byId('logout').hidden = true;
@@ -61,6 +73,8 @@ function signedOut(message) {
   contextRows = []; editingContextId = null; contextBaseline = '';
   documentRows = [];
   byId('model-forms').replaceChildren();
+  byId('model-latency-list').replaceChildren();
+  byId('model-latency-status').textContent = '';
   byId('upload-form').reset();
   byId('search-form').reset();
   for (const id of ['document-list', 'search-results', 'review-status', 'review-questions']) byId(id).replaceChildren();
@@ -344,12 +358,109 @@ byId('settings-back').onclick = () => {
 };
 
 const modelLabels = { speech: 'Распознавание речи', text: 'Текстовые ответы', vision: 'Ответы по скриншотам' };
+function latencyLabel(metric, label) {
+  if (!metric) return label + ': Нет замеров';
+  if (metric.status === 'unavailable') return label + ': Недоступна';
+  if (metric.status === 'unchecked') return label + ': Не проверено';
+  if (metric.stale || metric.status === 'stale') return label + ': Устарело';
+  const p50 = metric.p50Ms, p95 = metric.p95Ms;
+  const valid = (value) => value !== null && value !== undefined && Number.isFinite(value) && value >= 0;
+  if (!valid(p50) && !valid(metric.lastMs)) return label + ': Нет замеров';
+  const value = valid(p50) ? 'p50 ' + Math.round(p50) + ' мс' + (valid(p95) ? ' / p95 ' + Math.round(p95) + ' мс' : '') : 'последнее ' + Math.round(metric.lastMs) + ' мс';
+  const source = metric.source === 'live-traffic' ? 'живой трафик' : metric.source === 'live-benchmark' ? 'бенчмарк' : metric.source === 'transport-probe' ? 'API RTT' : 'offline fixture';
+  const measuredAt = metric.measuredAt ? ' · ' + new Date(metric.measuredAt).toLocaleString('ru-RU') : '';
+  return label + ': ' + value + ' · ' + metric.sampleCount + ' зам. · ' + source + ' · ' + metric.boundary + '; ' + metric.mode +
+    (metric.sampleCount < 30 ? ' · p95 предварительный' : '') + measuredAt;
+}
+function renderModelLatency(settings) {
+  const root = byId('model-latency-list');
+  root.replaceChildren();
+  const metrics = settings.latency || {};
+  const speech = document.createElement('p');
+  const speechModel = (settings.models || []).find((model) => model.kind === 'speech' && (model.features || []).includes('realtime')) ||
+    (settings.models || []).find((model) => model.kind === 'speech');
+  const fixedDelay = speechModel && (speechModel.features || []).includes('fixed-delay-80ms');
+  speech.textContent = (speechModel ? speechModel.title : 'Модель не настроена') + (fixedDelay ? ' · фиксированная задержка модели 80 мс' : '') + ' · ' +
+    'Соединение: ' + ((metrics.speech && metrics.speech.connection) || 'Не проверено') + ' · ' +
+    latencyLabel(metrics.speech && metrics.speech.firstWord, 'Первое слово') + ' · ' +
+    latencyLabel(metrics.speech && metrics.speech.silenceToFinal, 'Сигнал тишины → финал');
+  root.append(speech);
+  for (const kind of ['text', 'vision']) {
+    const heading = document.createElement('h3');
+    heading.textContent = modelLabels[kind];
+    root.append(heading);
+    const entries = (settings.models || []).filter((model) => model.kind === kind).slice().sort((a, b) => {
+      const left = metrics.models && metrics.models[a.key] && metrics.models[a.key].ttft;
+      const right = metrics.models && metrics.models[b.key] && metrics.models[b.key].ttft;
+      const lv = left && !left.stale && left.status !== 'stale' && Number.isFinite(left.p50Ms) ? left.p50Ms : null;
+      const rv = right && !right.stale && right.status !== 'stale' && Number.isFinite(right.p50Ms) ? right.p50Ms : null;
+      if (lv === null && rv !== null) return 1;
+      if (rv === null && lv !== null) return -1;
+      return lv === null ? a.title.localeCompare(b.title, 'ru') : lv - rv;
+    });
+    for (const model of entries) {
+      const row = document.createElement('p');
+      const perModel = metrics.models && metrics.models[model.key] || {};
+      const saved = (settings.choices && settings.choices[kind]) || (settings.defaults && settings.defaults[kind]);
+      row.textContent = model.title + ' · ' + model.provider + (model.enabled === false ? ' · Недоступна (отключена)' : ' · Доступна') +
+        (saved === model.key ? ' · Для следующих встреч' : '') + ' · ' + latencyLabel(perModel.apiRtt, 'API RTT') + ' · ' + latencyLabel(perModel.ttft, 'TTFT');
+      root.append(row);
+    }
+  }
+  byId('model-latency-status').textContent = metrics.updatedAt ? 'Обновлено: ' + new Date(metrics.updatedAt).toLocaleTimeString('ru-RU') : 'Нет актуальных замеров';
+}
+function scheduleLatencyPoll() {
+  if (latencyPollTimer) clearTimeout(latencyPollTimer);
+  if (byId('settings').hidden || !email) { latencyPollTimer = 0; return; }
+  latencyPollTimer = setTimeout(async () => {
+    if (latencyRequest) { scheduleLatencyPoll(); return; }
+    latencyRequest = true;
+    const request = ++latencyRequestGeneration;
+    const session = sessionVersion;
+    const currentView = viewVersion;
+    try {
+      const settings = await api('/settings');
+      if (request === latencyRequestGeneration && session === sessionVersion && currentView === viewVersion && !byId('settings').hidden) {
+        renderModelLatency(settings);
+        latencyPollBackoff = 15_000;
+      }
+    } catch (error) {
+      if (request === latencyRequestGeneration) {
+        if (error.status === 401) signedOut('Сессия закончилась. Войдите снова.');
+        else latencyPollBackoff = Math.min(120_000, Math.max(15_000, latencyPollBackoff * 2));
+      }
+    } finally { if (request === latencyRequestGeneration) latencyRequest = false; scheduleLatencyPoll(); }
+  }, latencyPollBackoff);
+}
+async function refreshModelLatency() {
+  if (latencyRequest || byId('settings').hidden) return;
+  latencyRequest = true;
+  const request = ++latencyRequestGeneration;
+  const session = sessionVersion;
+  const currentView = viewVersion;
+  byId('model-latency-status').textContent = 'Обновляем кэшированные данные…';
+  try {
+    const settings = await api('/settings');
+    if (request === latencyRequestGeneration && session === sessionVersion && currentView === viewVersion && !byId('settings').hidden) {
+      renderModelLatency(settings);
+      latencyPollBackoff = 15_000;
+    }
+  } catch (error) {
+    if (request === latencyRequestGeneration) {
+      if (error.status === 401) signedOut('Сессия закончилась. Войдите снова.');
+      else byId('model-latency-status').textContent = 'Не удалось обновить задержки';
+    }
+  } finally { if (request === latencyRequestGeneration) latencyRequest = false; scheduleLatencyPoll(); }
+}
 async function loadSettings() {
   view('settings');
   const renderVersion = viewVersion;
-  const [{ choices, defaults = {}, models }, { contexts }] = await Promise.all([api('/settings'), api('/settings/contexts')]);
+  const [settingsSnapshot, { contexts }] = await Promise.all([api('/settings'), api('/settings/contexts')]);
+  const { choices, defaults = {}, models } = settingsSnapshot;
   if (renderVersion !== viewVersion || byId('settings').hidden) return;
   contextRows = contexts;
+  // The same authenticated settings response carries only sanitized aggregate metrics.
+  renderModelLatency(settingsSnapshot);
   renderContextList();
   const forms = Object.entries(modelLabels).map(([kind, title]) => {
     const form = document.createElement('form');
@@ -359,9 +470,18 @@ async function loadSettings() {
     select.id = 'model-' + kind;
     label.htmlFor = select.id;
     label.textContent = title;
-    const options = models.filter((model) => model.kind === kind);
-    const available = options.some((model) => model.key === choices[kind]);
-    const defaultModel = options.find((model) => model.key === defaults[kind]);
+    const optionList = models.filter((model) => model.kind === kind);
+    const options = optionList.slice().sort((a, b) => {
+      const left = settingsSnapshot.latency && settingsSnapshot.latency.models && settingsSnapshot.latency.models[a.key] && settingsSnapshot.latency.models[a.key].ttft;
+      const right = settingsSnapshot.latency && settingsSnapshot.latency.models && settingsSnapshot.latency.models[b.key] && settingsSnapshot.latency.models[b.key].ttft;
+      const lv = left && !left.stale && left.status !== 'stale' && Number.isFinite(left.p50Ms) ? left.p50Ms : null;
+      const rv = right && !right.stale && right.status !== 'stale' && Number.isFinite(right.p50Ms) ? right.p50Ms : null;
+      if (lv === null && rv !== null) return 1;
+      if (rv === null && lv !== null) return -1;
+      return lv === null ? a.title.localeCompare(b.title, 'ru') : lv - rv;
+    });
+    const available = options.some((model) => model.key === choices[kind] && model.enabled !== false);
+    const defaultModel = options.find((model) => model.key === defaults[kind] && model.enabled !== false);
     const effective = available ? choices[kind] : defaultModel?.key ?? '';
     const status = document.createElement('p');
     const showSelection = (key, explicit) => {
@@ -370,22 +490,29 @@ async function loadSettings() {
       const prefix = choices[kind] && !available && !explicit ? 'Прежний выбор недоступен. ' : '';
       status.textContent = prefix + (model
         ? (explicit ? 'Выбрана: ' : 'По умолчанию: ') + model.title : 'Модель по умолчанию недоступна')
+        + (kind === 'speech' && model && (model.features || []).includes('fixed-delay-80ms') ? '. Nexara и задержка 80 мс зафиксированы.' : '')
         + (fallbacks.length ? '. Резерв в каталоге: ' + fallbacks.join(', ') : '');
     };
     select.add(new Option('Выберите модель', ''));
     select.options[0].disabled = true;
     for (const model of options) {
-      const measured = model.medianFirstTokenMs;
-      const suffix = Number.isFinite(measured) ? ' · медиана первого токена: ' + measured + ' мс' : ' · нет замеров';
+      const perModel = settingsSnapshot.latency && settingsSnapshot.latency.models && settingsSnapshot.latency.models[model.key] || {};
+      const suffix = ' · ' + latencyLabel(perModel.ttft, 'TTFT') + ' · ' + latencyLabel(perModel.apiRtt, 'API RTT');
       const profile = model.reasoning ? ' · ' + model.reasoning : '';
       const provider = model.provider ? ' · ' + model.provider : '';
-      select.add(new Option(model.title + provider + profile + suffix, model.key));
+      const option = new Option(model.title + provider + profile + suffix + (model.enabled === false ? ' · Недоступна (отключена)' : ''), model.key);
+      option.disabled = model.enabled === false;
+      select.add(option);
     }
     select.value = effective;
+    const enabledProfiles = options.filter((model) => model.enabled !== false);
+    const lockedSpeech = kind === 'speech' && enabledProfiles.length === 1 && (enabledProfiles[0].features || []).includes('fixed-delay-80ms');
+    select.disabled = Boolean(lockedSpeech);
     showSelection(effective, available);
     select.required = true;
     button.textContent = 'Сохранить выбор';
-    button.disabled = options.length === 0;
+    button.disabled = options.length === 0 || !enabledProfiles.length;
+    button.hidden = Boolean(lockedSpeech);
     form.onsubmit = (event) => {
       event.preventDefault();
       const key = select.value;
@@ -394,17 +521,36 @@ async function loadSettings() {
         await api('/settings/model', 'PUT', { kind, key });
         if (renderVersion !== viewVersion || byId('settings').hidden) return;
         showSelection(key, true);
+        reset.hidden = lockedSpeech || kind === 'speech';
         notice('Модель сохранена для следующих встреч.');
       }, button);
     };
-    form.append(label, select, button, status);
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = 'По умолчанию';
+    reset.hidden = lockedSpeech || kind === 'speech' || !available;
+    reset.onclick = () => {
+      const renderVersion = viewVersion;
+      run(async () => {
+        await api('/settings/model', 'PUT', { kind, key: null });
+        if (renderVersion !== viewVersion || byId('settings').hidden) return;
+        select.value = defaultModel?.key ?? '';
+        reset.hidden = true;
+        showSelection(select.value, false);
+        notice('Восстановлен профиль по умолчанию для следующих встреч.');
+      }, reset);
+    };
+    form.append(label, select, button, reset, status);
     return form;
   });
   byId('model-forms').replaceChildren(...forms);
   byId('context-create').focus();
+  latencyPollBackoff = 15_000;
+  scheduleLatencyPoll();
 }
 
 byId('open-settings').onclick = () => run(loadSettings, byId('open-settings'));
+byId('refresh-model-latency').onclick = () => void refreshModelLatency();
 byId('context-form').onsubmit = (event) => {
   event.preventDefault();
   const title = byId('context-name').value.trim();

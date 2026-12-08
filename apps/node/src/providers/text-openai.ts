@@ -4,7 +4,17 @@ import type { Reasoning } from '@ia/shared';
 import type { ChatPart, TextEvent, TextProvider, TextRequest } from './text.js';
 
 const KEEP_ALIVE_MS = 60_000;
-const WARM_TIMEOUT_MS = 5_000;
+const WARM_TIMEOUT_MS = 3_000;
+const MAX_SSE_BUFFER = 2 * 1024 * 1024;
+
+export class TextStatusError extends Error {
+  constructor(readonly status: number) { super(`Text provider answered with status ${status}`); }
+}
+
+function discardBody(body: Awaited<ReturnType<typeof request>>['body']): void {
+  body.once('error', () => {}); // undici emits AbortError when the body is deliberately discarded
+  body.destroy();
+}
 
 /** The only place where a reasoning level becomes request fields (OpenRouter format, `effort: "none"` switches it off). */
 export function reasoningParam(r: Reasoning): object {
@@ -28,9 +38,15 @@ export class OpenAiText implements TextProvider {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly log: Logger;
+  private readonly sendReasoning: boolean;
+  private warming?: Promise<{ rttMs: number | null; at: number }>;
+  private warmResult?: { rttMs: number | null; at: number };
+  private warmedAt = -Infinity;
+  private readonly lifecycle = new AbortController();
 
-  constructor(a: { baseUrl: string; apiKey: string; log: Logger }) {
+  constructor(a: { baseUrl: string; apiKey: string; log: Logger; reasoning?: boolean }) {
     this.baseUrl = a.baseUrl.replace(/\/+$/, ''); this.apiKey = a.apiKey; this.log = a.log;
+    this.sendReasoning = a.reasoning ?? true;
   }
 
   async *stream(req: TextRequest): AsyncGenerator<TextEvent> {
@@ -42,37 +58,53 @@ export class OpenAiText implements TextProvider {
         { role: 'system', content: req.system },
         ...req.messages.map((m) => ({ role: m.role, content: m.parts.map(part) })),
       ],
-      ...reasoningParam(req.reasoning),
+      ...(this.sendReasoning ? reasoningParam(req.reasoning) : {}),
     });
     const res = await request(`${this.baseUrl}/chat/completions`, {
-      method: 'POST', dispatcher: this.agent, signal: req.signal, body,
+      method: 'POST', dispatcher: this.agent, signal: AbortSignal.any([req.signal, this.lifecycle.signal]), body,
       headers: { authorization: `Bearer ${this.apiKey}`, 'content-type': 'application/json', accept: 'text/event-stream' },
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      await res.body.dump().catch(() => {});
+      discardBody(res.body);
       this.log.warn({ model: req.model, status: res.statusCode }, 'text provider returned an error status');
-      throw new Error(`Text provider answered with status ${res.statusCode}`);
+      throw new TextStatusError(res.statusCode);
     }
     // Line-based SSE: the aggregator sends one JSON per `data:` line and `:` comment keep-alives, so no event assembly is needed.
     const decoder = new TextDecoder();
     let buf = '';
     let done = false;
+    let visible = false;
     const handle = (line: string): TextEvent[] => {
       if (!line.startsWith('data:')) return [];
       const data = line.slice(5).trim();
       if (data === '[DONE]') { done = true; return []; }
       let chunk: Chunk;
       try { chunk = JSON.parse(data) as Chunk; } catch { throw new Error('Text provider sent an unreadable stream chunk'); }
-      if (chunk.error) throw new Error(`Text provider reported an error in the stream (code ${chunk.error.code ?? 'unknown'})`);
+      if (chunk?.error) {
+        const code = chunk.error.code;
+        if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code <= 599) throw new TextStatusError(code);
+        throw new Error('Text provider reported an error in the stream');
+      }
+      if (!chunk || typeof chunk !== 'object') throw new Error('Text provider sent an unreadable stream chunk');
       const out: TextEvent[] = [];
       const text = chunk.choices?.[0]?.delta?.content;
-      if (text) out.push({ type: 'delta', text });
-      if (chunk.usage) out.push({ type: 'usage', in: chunk.usage.prompt_tokens ?? 0, out: chunk.usage.completion_tokens ?? 0 });
+      if (typeof text === 'string' && text && (visible || text.trim())) {
+        visible = true;
+        out.push({ type: 'delta', text });
+      }
+      const input = chunk.usage?.prompt_tokens;
+      const output = chunk.usage?.completion_tokens;
+      if (typeof input === 'number' && Number.isSafeInteger(input) && input >= 0
+        && typeof output === 'number' && Number.isSafeInteger(output) && output >= 0) {
+        out.push({ type: 'usage', in: input, out: output });
+      }
       return out;
     };
     // After DONE the body is still read to its end, so the connection goes back to the pool.
     for await (const bytes of res.body) {
+      if (done) continue;
       buf += decoder.decode(bytes as Buffer, { stream: true });
+      if (buf.length > MAX_SSE_BUFFER) throw new Error('Text provider stream frame is too large');
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).replace(/\r$/, '');
@@ -85,20 +117,39 @@ export class OpenAiText implements TextProvider {
     if (!done) throw new Error('Text provider stream ended without DONE');
   }
 
-  /** Opens the connection ahead of the first request; never throws. */
-  async warm(): Promise<void> {
+  /** Coalesce warmups and on-demand transport measurements for a provider connection. */
+  async warm(): Promise<void> { await this.transportProbe(); }
+
+  transportProbe(): Promise<{ rttMs: number | null; at: number }> {
+    if (this.warming) return this.warming;
+    if (this.warmResult && performance.now() - this.warmedAt < 30_000) return Promise.resolve(this.warmResult);
+    if (this.lifecycle.signal.aborted) return Promise.resolve({ rttMs: null, at: Date.now() });
+    this.warmedAt = performance.now();
+    this.warming = this.warmConnection().then((result) => (this.warmResult = result))
+      .finally(() => { this.warming = undefined; });
+    return this.warming;
+  }
+
+  private async warmConnection(): Promise<{ rttMs: number | null; at: number }> {
+    const start = performance.now();
     try {
       const res = await request(`${this.baseUrl}/models`, {
-        method: 'GET', dispatcher: this.agent, signal: AbortSignal.timeout(WARM_TIMEOUT_MS),
+        method: 'GET', dispatcher: this.agent,
+        signal: AbortSignal.any([this.lifecycle.signal, AbortSignal.timeout(WARM_TIMEOUT_MS)]),
         headers: { authorization: `Bearer ${this.apiKey}` },
       });
-      // the whole list is read inside the timeout: a partly read body would destroy the connection this call is meant to keep
-      for await (const _ of res.body) { /* drain */ }
-    } catch (e) {
-      this.log.debug({ error: e instanceof Error ? e.constructor.name : typeof e }, 'text provider warm-up failed');
+      if (res.statusCode !== 200) { discardBody(res.body); return { rttMs: null, at: Date.now() }; }
+      let size = 0;
+      for await (const bytes of res.body) {
+        size += (bytes as Buffer).length;
+        if (size > MAX_SSE_BUFFER) { discardBody(res.body); return { rttMs: null, at: Date.now() }; }
+      }
+      return { rttMs: Math.round(performance.now() - start), at: Date.now() };
+    } catch {
+      return { rttMs: null, at: Date.now() };
     }
   }
 
-  /** Closes pooled connections. */
-  async close(): Promise<void> { await this.agent.close(); }
+  /** Closes pooled connections and cancels an outstanding warmup. */
+  async close(): Promise<void> { this.lifecycle.abort(); await this.agent.close(); }
 }

@@ -16,6 +16,7 @@ export interface CoreConfig {
   tokenTtlMs: number;
   silenceCloseMs: number;
   medianWindowMs: number;
+  transportMeasurementMs: number;
 }
 
 const str = (env: NodeJS.ProcessEnv, name: string, def: string): string => {
@@ -45,6 +46,7 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     tokenTtlMs: 30 * 86_400_000,
     silenceCloseMs: 2 * 3_600_000,
     medianWindowMs: 24 * 3_600_000,
+    transportMeasurementMs: Math.max(1000, Math.min(24 * 3_600_000, Number(env.TRANSPORT_MEASUREMENT_MS) || 60_000)),
   };
 }
 

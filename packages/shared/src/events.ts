@@ -21,13 +21,13 @@ export const desktopMaterialRefSchema = z.object({
 
 interface Base { id: string; meetingId: string; at: number; epoch?: number }
 export type MeetingEvent = Base & (
-  | { type: 'utterance'; lane: Lane; text: string; confidence: number; startSec: number; endSec: number; verdict: Verdict | null; questionId?: string }
+  | { type: 'utterance'; lane: Lane; text: string; confidence: number | null; startSec: number; endSec: number; verdict: Verdict | null; questionId?: string }
   | { type: 'request'; turnId: string; kind: RequestKind; text: string; fileKeys: string[]; sourceQuestionId?: string }
   | { type: 'answer'; turnId: string; model: string; fallbackIndex: number; text: string;
       outcome: AnswerOutcome; marks: AnswerMarks; usage: { in: number; out: number } | null;
       materials?: DesktopMaterialRef[]; materialsStatus?: DesktopMaterialsStatus; sections?: AnswerSection[] }
   | { type: 'service'; kind: 'meeting_open' | 'meeting_close' | 'alive' | 'auto_answer' | 'lane_reconnect'
-        | 'provider_error' | 'prep_cancelled'; data: Record<string, string | number | boolean> }
+        | 'provider_error' | 'prep_cancelled' | 'speech_metric'; data: Record<string, string | number | boolean> }
 );
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 /** id and at are added by the node queue. */
@@ -40,13 +40,13 @@ const requestKindSchema = z.enum(['auto', 'ask', 'text', 'screenshot']);
 const outcomeSchema = z.enum(['done', 'cut', 'cancelled', 'superseded', 'failed']);
 const marksSchema = z.object({
   speechEnd: z.number().optional(), pause: z.number().optional(), decision: z.number().optional(),
-  request: z.number().optional(), modelFirst: z.number().optional(), confirm: z.number().optional(),
+  request: z.number().optional(), modelFirst: z.number().optional(), firstTokenMs: z.number().min(0).max(180_000).optional(), confirm: z.number().optional(),
   clientFirst: z.number().optional(), end: z.number().optional(),
 });
 
 export const meetingEventSchema = z.discriminatedUnion('type', [
   z.object({ ...base, type: z.literal('utterance'), lane: laneSchema, text: z.string(),
-    confidence: z.number(), startSec: z.number(), endSec: z.number(), verdict: verdictSchema.nullable(), questionId: z.string().optional() }),
+    confidence: z.number().nullable(), startSec: z.number(), endSec: z.number(), verdict: verdictSchema.nullable(), questionId: z.string().optional() }),
   z.object({ ...base, type: z.literal('request'), turnId: z.string(), kind: requestKindSchema,
     text: z.string(), fileKeys: z.array(z.string()), sourceQuestionId: z.string().optional() }),
   z.object({ ...base, type: z.literal('answer'), turnId: z.string(), model: z.string(),
@@ -57,6 +57,6 @@ export const meetingEventSchema = z.discriminatedUnion('type', [
     materialsStatus: z.enum(['included', 'no_match', 'unavailable', 'not_requested']).optional() }),
   z.object({ ...base, type: z.literal('service'),
     kind: z.enum(['meeting_open', 'meeting_close', 'alive', 'auto_answer', 'lane_reconnect',
-      'provider_error', 'prep_cancelled']),
+      'provider_error', 'prep_cancelled', 'speech_metric']),
     data: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }),
 ]) satisfies z.ZodType<MeetingEvent>;

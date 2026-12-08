@@ -7,3 +7,5 @@ tools/.cache/
 coverage/
 *.tsbuildinfo
 /data/backups/
+
+/artifacts/model-benchmarks/

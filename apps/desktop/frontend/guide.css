@@ -1,49 +1,58 @@
 .focus-guide-offer {
   margin-bottom: 12px;
-  padding: 10px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
   font-size: 13px;
 }
-.focus-guide-offer p { margin: 0 0 7px; }
+.focus-guide-offer p { margin: 0 0 8px; }
 .focus-guide-dialog {
   width: min(520px, calc(100% - 24px));
   max-height: calc(100% - 24px);
   padding: 0;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
   color: var(--ink);
-  background: var(--rail);
+  background: var(--surface);
+  box-shadow: var(--elevated-shadow);
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.focus-guide-dialog::backdrop { background: var(--backdrop); }
+.focus-guide-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(4px); }
 .focus-guide-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 10px 13px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--line);
+  background: var(--glass-chrome-bg);
 }
-.focus-guide-heading h2 { font-size: 15px; margin: 0; }
-.focus-guide-body { padding: 0 13px 10px; }
-.focus-guide-body section { margin-top: 16px; }
-.focus-guide-body h3 { font-size: 14px; margin: 0 0 6px; }
-.focus-guide-body .row { gap: 5px; }
+.focus-guide-heading h2 { font-size: 15px; font-weight: 650; margin: 0; }
+.focus-guide-body { padding: 4px 16px 14px; }
+.focus-guide-body section {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--rail);
+}
+.focus-guide-body h3 { font-size: 13.5px; font-weight: 600; margin: 0 0 6px; }
+.focus-guide-body .row { gap: 6px; }
 .focus-guide-dialog button, .focus-guide-offer button { font-size: 13px; white-space: normal; }
 .focus-guide-signal { padding: 8px 0; }
 .focus-guide-signal meter { width: min(170px, 100%); }
 .focus-guide-signal p { margin: 3px 0 0; }
 .focus-guide-signal[data-state="lost"] { color: var(--warn); }
-.focus-guide-question { color: var(--accent); }
+.focus-guide-question { color: var(--accent); font-weight: 500; }
 .focus-guide-answer { border-top: 1px solid var(--line); padding-top: 8px; }
-.focus-guide-answer h4 { color: var(--muted); font-size: 12px; margin: 0; }
+.focus-guide-answer h4 { color: var(--muted); font-size: 12px; font-weight: 600; margin: 0; }
 .focus-guide-answer p { margin: 4px 0 10px; }
-.focus-guide-actions { padding: 10px 13px; border-top: 1px solid var(--line); }
+.focus-guide-actions { padding: 12px 16px; border-top: 1px solid var(--line); background: var(--glass-footer-bg); }
 .focus-guide-dialog :focus-visible, .focus-guide-offer :focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

@@ -1,0 +1,34 @@
+# Exact upstream IDs from individual Polza model cards: https://polza.ai/models
+# Public listings do not authorize or verify inference for an account.
+# Trade entries match the existing beta catalog; the routes are distinct.
+text:
+  gpt-oss-120b: {polza: openai/gpt-oss-120b}
+  gpt-6-luna: {polza: openai/gpt-6-luna, getapi: gpt-6-luna}
+  gpt-6.1-terra: {polza: openai/gpt-6.1-terra}
+  gpt-6.2-sol: {polza: openai/gpt-6.2-sol}
+  claude-haiku-5.5: {polza: anthropic/claude-haiku-5.5}
+  claude-sonnet-5.5: {polza: anthropic/claude-sonnet-5.5, getapi: claude-sonnet-5-5}
+  claude-opus-5.5: {polza: anthropic/claude-opus-5.5, getapi: claude-opus-5-5}
+  qwen3.8-27b: {polza: qwen/qwen3.8-27b}
+  qwen3.8-omni-flash: {polza: qwen/qwen3.8-omni-flash}
+  qwen3.7-plus: {missing: 'No exact Plus listing; Qwen3.7 Max is a different identity.'}
+  qwen4-max: {polza: qwen/qwen4-max}
+  glm-5.3-flash: {polza: z-ai/glm-5.3-flash}
+  glm-5.3: {polza: z-ai/glm-5.3}
+  glm-5.3-prime: {polza: z-ai/glm-5.3-prime}
+  kimi-k3: {polza: moonshotai/kimi-k3}
+  kimi-k3.1-pro: {polza: moonshotai/kimi-k3.1-pro}
+  deepseek-v4.1-flash-1017: {polza: deepseek/deepseek-v4.1-flash-1017}
+  deepseek-v4-pro-0813: {polza: deepseek/deepseek-v4-pro-0813}
+  grok-4.3: {polza: x-ai/grok-4.3}
+  grok-4.6: {polza: x-ai/grok-4.6}
+  gemini-3.5-flash-lite: {polza: google/gemini-3.5-flash-lite}
+  gemini-4-hydrogen: {polza: google/gemini-4-hydrogen}
+  gemini-4-neon: {polza: google/gemini-4-neon}
+  gemini-4-argon: {polza: google/gemini-4-argon}
+vision:
+  claude-sonnet-5.5: {polza: anthropic/claude-sonnet-5.5, getapi: claude-sonnet-5-5}
+  claude-opus-5.5: {getapi: claude-opus-5-5}
+  gpt-6-luna: {getapi: gpt-6-luna}
+  qwen3.8-omni-flash: {polza: qwen/qwen3.8-omni-flash}
+  gemini-4-hydrogen: {polza: google/gemini-4-hydrogen}

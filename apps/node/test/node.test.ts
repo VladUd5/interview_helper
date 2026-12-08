@@ -28,7 +28,7 @@ describe('buildNode', () => {
   it('после stop() таймера проб не остаётся', async () => {
     vi.useFakeTimers();
     try {
-      const node = buildNode({ core: new MemoryCore(), env: { GRPC_PORT: '0', HTTP_PORT: '0' }, log: pino({ level: 'silent' }) });
+      const node = buildNode({ core: new MemoryCore(), env: { GRPC_PORT: '0', HTTP_PORT: '0', RUN_PAID_LATENCY_PROBES: '1' }, log: pino({ level: 'silent' }) });
       expect(vi.getTimerCount()).toBeGreaterThan(0);
       await node.stop();
       expect(vi.getTimerCount()).toBe(0);

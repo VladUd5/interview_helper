@@ -15,7 +15,7 @@ export class EngineError extends Error {
 }
 
 export interface UtteranceOut {
-  id: string; meetingId: string; lane: Lane; text: string; confidence: number;
+  id: string; meetingId: string; lane: Lane; text: string; confidence: number | null;
   startSec: number; endSec: number; verdict: Verdict | null; questionConfidence: number; autoTriggered: boolean;
 }
 export interface ImageIn { mime: 'image/jpeg' | 'image/png'; data: Buffer }
@@ -64,6 +64,10 @@ export class MeetingEngine {
     } catch (e) {
       if (e instanceof CoreError && e.code === 'access_denied') throw new EngineError('access_denied');
       throw e;
+    }
+    if (!this.acceptsSpeech(snapshot)) {
+      await this.deps.core.closeMeeting(snapshot.meetingId, 'node').catch(() => {});
+      throw new EngineError('restarting', 'Распознавание речи недоступно для выбранного профиля');
     }
     // a concurrent open of the same user may have registered a meeting while the core was answering
     while (this.byUser.has(a.userId)) await this.closeActiveMeeting(a.userId);
@@ -115,6 +119,7 @@ export class MeetingEngine {
       if (result.runtimeId !== this.runtimeId) return { ...current.meeting, canContinue: false };
       const existing = this.meetings.get(result.meeting.meetingId);
       if (existing) return this.sessionAvailability(current.meeting, a.userId);
+      if (!this.acceptsSpeech(result.snapshot)) return { ...current.meeting, canContinue: false };
       const desktop = await this.desktopRegistration(result.meeting, a.userId, until);
       if (!desktop) return { ...current.meeting, canContinue: false };
       const previousId = this.byUser.get(a.userId);
@@ -178,6 +183,7 @@ export class MeetingEngine {
       if (registered?.userId === a.userId && registered.sessionEpoch === result.meeting.epoch) {
         return this.sessionAvailability(current.meeting, a.userId);
       }
+      if (!this.acceptsSpeech(result.snapshot)) return { ...current.meeting, canContinue: false };
       const desktop = await this.desktopRegistration(result.meeting, a.userId, until);
       if (!desktop) return { ...current.meeting, canContinue: false };
       const previousId = this.byUser.get(a.userId);
@@ -230,7 +236,9 @@ export class MeetingEngine {
   private sessionAvailability(ref: SessionMeetingRef, userId: string): SessionMeetingRef {
     const rec = this.meetings.get(ref.meetingId);
     const canContinue = ref.state === 'active' && rec?.userId === userId && rec.sessionEpoch === ref.epoch && this.runtimeValid(rec.runtime);
+    const pinned = canContinue ? rec.snapshot.models : undefined;
     return { ...ref, canContinue,
+      ...(pinned ? { speechModel: pinned.speech.key, textModel: pinned.text.primary.key, visionModel: pinned.vision.primary.key } : {}),
       canResume: ref.state === 'active' && ref.canResume && Boolean(this.deps.core.resumeSession) && !canContinue };
   }
 
@@ -518,6 +526,7 @@ export class MeetingEngine {
     const { snapshot, events } = await pending;
     this.checkRunning();
     if (snapshot.userId !== userId) throw new EngineError('session_not_active');
+    if (!this.acceptsSpeech(snapshot)) throw new EngineError('restarting', 'Распознавание речи недоступно для выбранного профиля');
     const other = this.byUser.get(userId);
     if (!this.meetings.has(meetingId) && this.meetings.size - (other && other !== meetingId ? 1 : 0) >= this.deps.config.maxMeetings) {
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
@@ -539,6 +548,14 @@ export class MeetingEngine {
       if (e instanceof CoreError && e.code === 'not_resumable') throw new EngineError('session_not_active');
       throw e;
     }
+  }
+
+  private acceptsSpeech(snapshot: Snapshot): boolean {
+    const speech = snapshot.models.speech;
+    if (this.deps.speech.authoritativeTurns) {
+      return speech.provider === 'nexara' && speech.key === 'nexara-realtime' && speech.model === 'nexara-realtime';
+    }
+    return speech.provider !== 'nexara';
   }
 
   private register(snapshot: Snapshot, autoAnswer: boolean, history?: MeetingEvent[], desktop?: DesktopRegistration): MeetingRec {
@@ -567,6 +584,7 @@ export class MeetingEngine {
     };
     this.meetings.set(id, rec);
     this.byUser.set(rec.userId, id);
+    meeting.warmSpeech();
     const cfg = this.deps.config;
     rec.timers.add(setInterval(() => {
       if (this.meetings.get(id) === rec && (!session || canServe())) this.service(id, 'alive', {}, sessionEpoch);

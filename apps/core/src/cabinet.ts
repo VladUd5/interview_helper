@@ -9,6 +9,7 @@ import { isUuid } from './ids.js';
 import { listCabinetMeetings, readCabinetMeeting, readCabinetMeetingRecord } from './cabinet-meetings.js';
 import { activateContext, createContext, deleteContext, getContext, listContexts, setActiveContext, updateContext } from './contexts.js';
 import { getModelChoices, setModel } from './settings.js';
+import { readModelLatency, readSpeechLatency } from './latency.js';
 import { listCatalog } from './catalog.js';
 import { stripNul } from './nul.js';
 import { deleteDocument, documentBytes, findDocumentSearchResults, listDocuments, MAX_DOCUMENT_BASE64, uploadDocument } from './documents.js';
@@ -154,19 +155,34 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
   app.get('/settings', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
-    const [context, choices, models, defaults] = await Promise.all([
-      getContext(db, user.id), getModelChoices(db, user.id), listCatalog(db, { enabledOnly: true }),
+    const [context, rawChoices, models, defaults, latencyModels] = await Promise.all([
+      getContext(db, user.id), getModelChoices(db, user.id), listCatalog(db),
       db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults'),
+      readModelLatency(db),
     ]);
+    const nexaraCatalog = models.some((m) => m.enabled && m.kind === 'speech' && m.provider === 'nexara');
+    const speechLatency = nexaraCatalog ? await readSpeechLatency(db) : undefined;
+    const applicable = (kind: 'speech' | 'text' | 'vision', key: string | null | undefined): string | null =>
+      models.find((model) => model.key === key && model.kind === kind && model.enabled !== false)?.key ?? null;
+    const choices = { speech: applicable('speech', rawChoices.speech), text: applicable('text', rawChoices.text), vision: applicable('vision', rawChoices.vision) };
+    const defaultChoices = Object.fromEntries(defaults.rows.map(({ name, model_key }) => [name,
+      applicable(name === 'fast' ? 'text' : name as 'speech' | 'text' | 'vision', model_key)]));
     return { context, choices,
-      defaults: Object.fromEntries(defaults.rows.map(({ name, model_key }) => [name, model_key])),
-      models: models.map(({ key, kind, title, provider, reasoning, fallbacks, medianFirstTokenMs }) => ({
-      key, kind, title, provider, reasoning,
+      defaults: defaultChoices,
+      models: models.filter((model) => nexaraCatalog || model.enabled).map(({ key, kind, title, provider, reasoning, fallbacks, medianFirstTokenMs, enabled, features }) => ({
+      key, kind, title, provider, reasoning, enabled, features,
       fallbacks,
       ...(provider !== 'fake' && (kind === 'text' || kind === 'vision') && medianFirstTokenMs !== null
         && Number.isFinite(medianFirstTokenMs) && medianFirstTokenMs >= 0
         ? { medianFirstTokenMs } : {}),
-    })) };
+    })),
+      latency: { models: Object.fromEntries(models.flatMap(model => latencyModels[model.key]
+        ? [[model.key, latencyModels[model.key]]] : [])),
+        ...(speechLatency ? { speech: speechLatency } : {}),
+        updatedAt: [...Object.values(latencyModels).flatMap(value => [value.ttft?.measuredAt, value.apiRtt?.measuredAt]),
+          ...Object.values(speechLatency ?? {}).map((metric) => metric.measuredAt)]
+          .filter((at): at is string => Boolean(at)).sort().at(-1) ?? null },
+    };
   });
 
   app.put('/settings/context', async (req, reply) => {
@@ -213,7 +229,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
   app.put('/settings/model', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
-    const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1).max(256) }).strict().parse(req.body);
+    const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1).max(256).nullable() }).strict().parse(req.body);
     await setModel(db, user.id, kind, key);
     return { ok: true };
   });

@@ -250,7 +250,9 @@ export class DesktopRuntime {
       if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
       if (args.kind !== 'speech' && args.kind !== 'text' && args.kind !== 'vision') throw new PublicError('invalid', 'Выберите тип модели.');
       const key = args.key;
-      if (typeof key !== 'string' || !key.length || key.includes('\0')) throw new PublicError('invalid', 'Выберите профиль.');
+      if (key !== null && (typeof key !== 'string' || !key.length || key.length > 256 || key.includes('\0'))) {
+        throw new PublicError('invalid', 'Выберите профиль.');
+      }
       this.modelWrite = true;
       try { return await this.api.put('/desktop/v1/models', { kind: args.kind, key }, client.getAccessToken(), pending.stop.signal); }
       finally { this.modelWrite = false; }

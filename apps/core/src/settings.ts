@@ -9,11 +9,14 @@ export async function getModelChoices(db: Db, userId: string) {
   return { speech: row?.speech_model ?? null, text: row?.text_model ?? null, vision: row?.vision_model ?? null };
 }
 
-export async function setModel(db: Db, userId: string, kind: 'speech' | 'text' | 'vision', key: string): Promise<void> {
+export async function setModel(db: Db, userId: string, kind: 'speech' | 'text' | 'vision', key: string | null): Promise<void> {
+  if (!Object.hasOwn(columns, kind)) throw new CoreError('invalid', 'Неизвестный вид модели');
   const col = columns[kind];
   if (!col) throw new CoreError('invalid', 'Неизвестный вид модели');
-  const { rows } = await db.query('select kind, enabled from catalog_models where key = $1', [key]);
-  if (!rows[0] || rows[0].kind !== kind || !rows[0].enabled) throw new CoreError('invalid', 'Эта модель недоступна');
+  if (key !== null) {
+    const { rows } = await db.query('select kind, enabled from catalog_models where key = $1', [key]);
+    if (!rows[0] || rows[0].kind !== kind || !rows[0].enabled) throw new CoreError('invalid', 'Эта модель недоступна');
+  }
   await db.query(
     `insert into user_settings (user_id, ${col}) values ($1, $2) on conflict (user_id) do update set ${col} = excluded.${col}`,
     [userId, key]);

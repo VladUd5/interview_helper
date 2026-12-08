@@ -1,6 +1,6 @@
 /** Process-local transport counters, deliberately free of meeting/provider credentials and content. */
 export interface SpeechConnectionMetrics {
-  provider: 'deepgram' | 'fake';
+  provider: 'deepgram' | 'nexara' | 'fake';
   active: number;
   opened: number;
   closed: number;

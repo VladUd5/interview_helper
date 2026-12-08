@@ -40,6 +40,23 @@ check_disk() {
 }
 
 check_backup() {
+  if [[ ${BETA_BACKUP_MODE:-offsite} == local ]]; then
+    local backup_dir=${BETA_LOCAL_BACKUP_DIR:-/var/backups/replika}
+    local latest timestamp now
+    latest=$(find "$backup_dir" -maxdepth 1 -type f -name 'ia-backup-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 || true)
+    if [[ -z $latest ]]; then
+      alert backup-stale 'No local beta backup archive is present.'
+      return
+    fi
+    timestamp=${latest%%.*}
+    now=$(date -u +%s)
+    if [[ ! $timestamp =~ ^[0-9]+$ ]] || (( timestamp > now )); then
+      alert backup-check-failed 'Could not validate the latest local beta backup timestamp.'
+    elif (( now - timestamp > backup_age_limit )); then
+      alert backup-stale 'The latest local beta backup is more than 26 hours old.'
+    fi
+    return
+  fi
   source "$beta_dir/backup-common.sh"
   local metadata timestamp now
   if ! check_backup_config >&2 || ! metadata=$(latest_backup_snapshot); then
@@ -57,8 +74,25 @@ check_backup() {
   fi
 }
 
+check_docker() {
+  [[ ${BETA_MONITOR_DOCKER:-0} == 1 ]] || return 0
+  local project=${BETA_COMPOSE_PROJECT:-replika-beta}
+  local svc cname state health
+  for svc in db core node proxy; do
+    cname="${project}-${svc}-1"
+    state=$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)
+    health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo missing)
+    if [[ $state != running ]]; then
+      alert "container-${svc}-down" "Container ${cname} is not running (status: ${state})."
+    elif [[ $health != healthy && $health != none ]]; then
+      alert "container-${svc}-unhealthy" "Container ${cname} health is ${health}."
+    fi
+  done
+}
+
 check_external() {
   local ip=${BETA_MONITOR_IP:-201.50.112.5}
+  local domain=${BETA_MONITOR_DOMAIN:-}
   local status certificate
   if ! python3 -c 'from ipaddress import IPv4Address; import sys; IPv4Address(sys.argv[1])' "$ip" 2>/dev/null; then
     alert probe-config-invalid 'BETA_MONITOR_IP must be a literal IPv4 address.'
@@ -77,10 +111,24 @@ check_external() {
   elif ! openssl x509 -noout -checkend "$tls_expiry_limit" <<< "$certificate" >/dev/null 2>&1; then
     alert tls-expiring 'The public beta TLS certificate expires in less than 48 hours.'
   fi
+  if [[ -n $domain ]]; then
+    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 5 --max-time 15 \
+        --output /dev/null --write-out '%{http_code}' "https://$domain/cabinet/" 2>/dev/null) ||
+       [[ $status != 200 ]]; then
+      alert domain-https-unavailable "The domain endpoint https://${domain}/cabinet/ did not return HTTP 200."
+    fi
+    if ! certificate=$(timeout 15s openssl s_client -connect "$domain:443" -servername "$domain" \
+        -verify_hostname "$domain" -verify_return_error </dev/null 2>/dev/null |
+        openssl x509 -outform PEM 2>/dev/null); then
+      alert domain-tls-unavailable "Could not verify the TLS certificate for ${domain}."
+    elif ! openssl x509 -noout -checkend "$tls_expiry_limit" <<< "$certificate" >/dev/null 2>&1; then
+      alert domain-tls-expiring "The TLS certificate for ${domain} expires in less than 48 hours."
+    fi
+  fi
 }
 
 case $1 in
-  host) check_disk; check_backup ;;
+  host) check_disk; check_backup; check_docker ;;
   external) check_external ;;
 esac
 exit "$failed"

@@ -2,9 +2,10 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-mkdir -p web-build packaging/resources
+mkdir -p web-build/fonts packaging/resources
 node ../../node_modules/typescript/bin/tsc -p frontend/tsconfig.json
 cp frontend/{index.html,style.css,guide.css} web-build/
+cp frontend/fonts/*.woff2 web-build/fonts/
 if [[ "$(uname -s)" == Linux ]]; then
   library_dir=$(pkg-config --variable=libdir display-affinity)
   install -m 755 "$library_dir/libdisplay-affinity.so.1" packaging/resources/libdisplay-affinity.so.1
