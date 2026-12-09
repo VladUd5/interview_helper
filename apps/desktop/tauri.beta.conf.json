@@ -1,5 +1,5 @@
 {
   "build": {
-    "beforeBuildCommand": "bash desktop/packaging/prepare.sh --beta"
+    "beforeBuildCommand": "if [ -f packaging/prepare.sh ]; then bash packaging/prepare.sh --beta; elif [ -f desktop/packaging/prepare.sh ]; then bash desktop/packaging/prepare.sh --beta; else bash apps/desktop/packaging/prepare.sh --beta; fi"
   }
 }

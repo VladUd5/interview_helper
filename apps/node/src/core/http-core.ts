@@ -7,6 +7,16 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const LONG_TIMEOUT_MS = 10_000;
+const MAX_ERROR_MESSAGE_CHARS = 200;
+const UNSAFE_ERROR_PATTERN = /(?:\b(?:bearer|token|secret|password|apikey|api_key)\b|sk-[a-z0-9_-]{8,}|(?:postgres|https?):\/\/|\bat\s+\S+:\d+)/i;
+
+function sanitizeErrorMessage(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (/[\r\n\u0000-\u001f\u007f]/.test(value)) return undefined;
+  const clean = value.trim();
+  if (!clean || clean.length > MAX_ERROR_MESSAGE_CHARS || UNSAFE_ERROR_PATTERN.test(clean)) return undefined;
+  return clean;
+}
 
 interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean; signal?: AbortSignal }
 
@@ -40,6 +50,7 @@ export class HttpCore implements CoreApi {
       const timeout = AbortSignal.timeout(c.long ? this.timeouts.long : this.timeouts.default);
       const res = await fetch(`${this.base}${c.path}`, {
         method: c.method, headers, ...(body !== undefined ? { body } : {}), dispatcher: this.agent,
+        redirect: 'error',
         signal: c.signal ? AbortSignal.any([c.signal, timeout]) : timeout,
       });
       status = res.status;
@@ -53,12 +64,13 @@ export class HttpCore implements CoreApi {
       if (json === undefined) throw new CoreError('unavailable');
       return json as T;
     }
-    const e = json as { error?: unknown; message?: unknown } | undefined;
-    if (e && typeof e.error === 'string' && CORE_ERROR_STATUS[e.error as CoreErrorCode] === status) {
-      throw new CoreError(e.error as CoreErrorCode, typeof e.message === 'string' ? e.message : undefined);
+    const e = json && typeof json === 'object' ? (json as { error?: unknown; message?: unknown }) : undefined;
+    if (e && typeof e.error === 'string' && Object.hasOwn(CORE_ERROR_STATUS, e.error)
+      && CORE_ERROR_STATUS[e.error as CoreErrorCode] === status) {
+      throw new CoreError(e.error as CoreErrorCode, sanitizeErrorMessage(e.message));
     }
     if (status === 403) {
-      throw new CoreError('access_denied', typeof e?.message === 'string' ? e.message : undefined);
+      throw new CoreError('access_denied', sanitizeErrorMessage(e?.message));
     }
     throw new CoreError('unavailable');
   }

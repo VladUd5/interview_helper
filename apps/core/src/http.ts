@@ -17,14 +17,37 @@ import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
 import { cabinetPlugin, CABINET_PREFIX } from './cabinet.js';
 import { cabinetPage } from './cabinet-page.js';
+import { sitePage } from './site-page.js';
 import { findDocumentFragments } from './documents.js';
 import { desktopAccountPlugin, DESKTOP_ACCOUNT_PREFIX } from './desktop-account.js';
-import { findDesktopDocumentFragments } from './desktop-documents.js';
+import { searchDesktopDocuments } from './desktop-documents.js';
+import { DEFAULT_DESKTOP_SEMANTIC_BUDGET_MS } from './document-retrieval.js';
 import { claimDesktopSummary, finishDesktopSummary } from './desktop-summaries.js';
-import { claimEvidenceReview, finishEvidenceReview } from './evidence-review-jobs.js';
+import {
+  claimEvidenceReview,
+  claimEvidenceReviewV2,
+  finishEvidenceReview,
+  finishEvidenceReviewChunk,
+  finishEvidenceReviewChunkSchema,
+  finishEvidenceReviewSynthesis,
+  finishEvidenceReviewSynthesisSchema,
+} from './evidence-review-jobs.js';
+import {
+  DEFAULT_REVIEW_WORKER_HEARTBEAT_TTL_SECONDS,
+  MAX_REVIEW_WORKER_HEARTBEAT_TTL_SECONDS,
+  getReviewWorkerHealth,
+  recordReviewWorkerHeartbeat,
+  reviewWorkerHeartbeatSchema,
+} from './review-worker-health.js';
+import {
+  createDisabledEmbeddingProvider,
+  createEmbeddingProvider,
+  type EmbeddingProvider,
+} from './embedding-provider.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 const ACTIVE_SESSION_CACHE_MAX = 512;
+const ACTIVE_SESSION_VERSION_MAX = 2_048;
 
 const uuid = z.string().refine(isUuid, 'must be a uuid');
 const email = z.string().min(1).max(320);
@@ -35,16 +58,63 @@ const samples = z.object({
 
 const digest = (s: string): Buffer => createHash('sha256').update(s).digest();
 
-export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<string>; jwks(): { keys: object[] } };
-  mailer: Mailer; config: CoreConfig; log: Logger }) {
+export interface CoreAppOptions {
+  db: Db;
+  signer: { sign(u: UserDto): Promise<string>; jwks(): { keys: object[] } };
+  mailer: Mailer;
+  config: CoreConfig;
+  log: Logger;
+  embeddingProvider?: EmbeddingProvider;
+  now?: () => number;
+}
+
+export function createCoreApp(a: CoreAppOptions) {
   const { db, signer, mailer, config, log } = a;
+  const nowMs = a.now ?? (() => Date.now());
+  const ownedEmbeddingProvider = !a.embeddingProvider;
+  const embeddingProvider = a.embeddingProvider
+    ?? (config.embedding ? createEmbeddingProvider(config.embedding) : createDisabledEmbeddingProvider());
+  const reviewHeartbeatTtlSeconds = config.reviewWorkerHeartbeatTtlMs !== undefined
+    ? Math.max(1, Math.min(MAX_REVIEW_WORKER_HEARTBEAT_TTL_SECONDS, Math.floor(config.reviewWorkerHeartbeatTtlMs / 1_000)))
+    : DEFAULT_REVIEW_WORKER_HEARTBEAT_TTL_SECONDS;
+
   // Request bodies carry meeting texts: Fastify's request log lists only method and url, and no handler logs a body.
   const app = Fastify({ loggerInstance: log, bodyLimit: FILE_BODY_LIMIT });
   const activeSessionCache = new Map<string, { value: ActiveSession; expiresAt: number }>();
+  let globalActiveSessionVersion = 0;
+  const userActiveSessionVersion = new Map<string, number>();
+
   const invalidateActiveSession = (userId?: string): void => {
-    if (userId) activeSessionCache.delete(userId);
-    else activeSessionCache.clear();
+    if (userId) {
+      activeSessionCache.delete(userId);
+      if (!userActiveSessionVersion.has(userId) && userActiveSessionVersion.size >= ACTIVE_SESSION_VERSION_MAX) {
+        globalActiveSessionVersion += 1;
+        userActiveSessionVersion.clear();
+      }
+      userActiveSessionVersion.set(userId, (userActiveSessionVersion.get(userId) ?? 0) + 1);
+    } else {
+      activeSessionCache.clear();
+      globalActiveSessionVersion += 1;
+    }
   };
+
+  app.addHook('onClose', async () => {
+    activeSessionCache.clear();
+    userActiveSessionVersion.clear();
+    if (ownedEmbeddingProvider) embeddingProvider.close();
+  });
+
+  app.addHook('onResponse', async (req, reply) => {
+    const route = req.routeOptions.url ?? '';
+    if (
+      (req.method === 'POST' && route === `${CABINET_PREFIX}/auth/logout`)
+      || (req.method === 'DELETE' && (route === `${CABINET_PREFIX}/meetings/:id` || route === `${DESKTOP_ACCOUNT_PREFIX}/history/:meetingId`))
+      || ((route.startsWith(DESKTOP_ACCOUNT_PREFIX) || route.startsWith(CABINET_PREFIX))
+        && (reply.statusCode === 401 || reply.statusCode === 403))
+    ) {
+      invalidateActiveSession();
+    }
+  });
 
   app.addContentTypeParser(/^image\//, { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
@@ -62,28 +132,63 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
     return reply.code(500).send({ error: 'internal', message: 'Внутренняя ошибка' });
   });
 
+  const reviewCredential = config.reviewWorkerSecret;
+  const reviewSecret = reviewCredential && reviewCredential !== config.nodeSecret ? digest(reviewCredential) : null;
+
   app.get('/healthz', { logLevel: 'warn' }, async (_req, reply) => {
     try {
       await db.query('select 1');
-      return { ok: true };
+      if (!reviewSecret) return { ok: true };
+      const health = await getReviewWorkerHealth(db, {
+        minProtocolVersion: 2,
+        ttlSeconds: reviewHeartbeatTtlSeconds,
+      });
+      return {
+        ok: true,
+        reviewWorker: {
+          online: health.workerOnline,
+          compatible: health.compatibleWorkerOnline,
+          workerOnline: health.workerOnline,
+          compatibleWorkerOnline: health.compatibleWorkerOnline,
+          modelReady: health.modelReady,
+          modelStatus: health.modelStatus,
+          protocolVersion: health.maxProtocolVersion,
+          lastPollAt: health.lastPollAt,
+          lastError: health.lastError,
+        },
+      };
     } catch {
       return reply.code(503).send({ ok: false });
     }
   });
 
-  const reviewCredential = config.reviewWorkerSecret;
-  const reviewSecret = reviewCredential && reviewCredential !== config.nodeSecret ? digest(reviewCredential) : null;
-
   void app.register(cabinetPage);
-  void app.register(desktopAccountPlugin, {
-    prefix: DESKTOP_ACCOUNT_PREFIX, db, signer, evidenceReviewEnabled: reviewSecret !== null,
+  void app.register(sitePage, { db });
+  const desktopPluginOpts = {
+    prefix: DESKTOP_ACCOUNT_PREFIX,
+    db,
+    signer,
+    evidenceReviewEnabled: reviewSecret !== null,
+    embeddingProvider,
+    reviewWorkerHeartbeatTtlSeconds: reviewHeartbeatTtlSeconds,
+    onInvalidateActiveSession: invalidateActiveSession,
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
-  });
-  void app.register(cabinetPlugin, {
-    prefix: CABINET_PREFIX, db, signer, mailer, config, evidenceReviewEnabled: reviewSecret !== null,
+  };
+  void app.register(desktopAccountPlugin, desktopPluginOpts);
+  const cabinetPluginOpts = {
+    prefix: CABINET_PREFIX,
+    db,
+    signer,
+    mailer,
+    config,
+    evidenceReviewEnabled: reviewSecret !== null,
+    embeddingProvider,
+    reviewWorkerHeartbeatTtlSeconds: reviewHeartbeatTtlSeconds,
+    onInvalidateActiveSession: invalidateActiveSession,
     // Do not log query strings, headers or bodies on browser-facing routes.
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
-  });
+  };
+  void app.register(cabinetPlugin, cabinetPluginOpts);
 
   void app.register(async (worker) => {
     worker.addHook('onRequest', async (req, reply) => {
@@ -106,6 +211,23 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
       ]).parse(req.body);
       return finishEvidenceReview(db, input);
     });
+    worker.post('/heartbeat', { bodyLimit: 2_048, logLevel: 'warn' }, async (req) => {
+      const input = reviewWorkerHeartbeatSchema.parse(req.body);
+      await recordReviewWorkerHeartbeat(db, input);
+      return { ok: true };
+    });
+    worker.post('/v2/claim', { bodyLimit: 1024, logLevel: 'warn' }, async (req) => {
+      z.strictObject({}).parse(req.body ?? {});
+      return claimEvidenceReviewV2(db);
+    });
+    worker.post('/v2/finish-chunk', { bodyLimit: 500_000 }, async (req) => {
+      const input = finishEvidenceReviewChunkSchema.parse(req.body);
+      return finishEvidenceReviewChunk(db, input);
+    });
+    worker.post('/v2/finish-synthesis', { bodyLimit: 500_000 }, async (req) => {
+      const input = finishEvidenceReviewSynthesisSchema.parse(req.body);
+      return finishEvidenceReviewSynthesis(db, input);
+    });
   }, { prefix: '/internal/review-worker' });
 
   const secret = digest(config.nodeSecret);
@@ -113,11 +235,39 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
   app.post('/service/document-search', { bodyLimit: 24_000 }, async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     if (!hasNodeSecret(req.headers['x-node-secret'])) return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
-    const { meetingId, query } = z.object({ meetingId: uuid, query: z.string().trim().min(1).max(2_000) }).strict().parse(req.body);
+    const { meetingId, query, budgetMs } = z.object({
+      meetingId: uuid,
+      query: z.string().trim().min(1).max(2_000),
+      budgetMs: z.number().int().min(20).max(5_000).optional(),
+    }).strict().parse(req.body);
     const { rows: [meeting] } = await db.query<{ user_id: string }>(
       `select m.user_id from meetings m join users u on u.id = m.user_id
        join allowed_emails a on a.email = u.email where m.id = $1 and m.state = 'active'`, [meetingId]);
-    return { fragments: meeting ? await findDocumentFragments(db, meeting.user_id, query) : [] };
+    if (!meeting) return { fragments: [] };
+    const semanticBudgetMs = Math.max(
+      15,
+      Math.min(
+        config.ragEmbeddingQueryTimeoutMs,
+        budgetMs !== undefined ? Math.max(15, budgetMs - 25) : DEFAULT_DESKTOP_SEMANTIC_BUDGET_MS,
+      ),
+    );
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!reply.raw.writableEnded) controller.abort();
+    };
+    reply.raw.once('close', onClose);
+    try {
+      return {
+        fragments: await findDocumentFragments(db, meeting.user_id, query, {
+          embeddingProvider,
+          semanticBudgetMs,
+          signal: controller.signal,
+        }),
+      };
+    } finally {
+      reply.raw.off('close', onClose);
+      controller.abort();
+    }
   });
   void app.register(async (r) => {
     r.addHook('onRequest', async (req, reply) => {
@@ -126,23 +276,65 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
       if (!ok) return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
     });
 
+    const assertSessionOwnerAllowed = async (userId: string): Promise<void> => {
+      const { rowCount } = await db.query(
+        'select 1 from users u join allowed_emails a on a.email = u.email where u.id = $1',
+        [userId],
+      );
+      if (rowCount !== 1) {
+        invalidateActiveSession(userId);
+        throw new CoreError('access_denied');
+      }
+    };
+
     r.post('/auth/start', async (req) => {
       const { email: addr } = z.object({ email }).parse(req.body);
-      const { code } = await requestCode(db, addr, new Date(), config.devFixedCode);
+      const { code } = await requestCode(db, addr, new Date(nowMs()), config.devFixedCode);
       await mailer.sendCode(addr, code);
       return { ok: true };
     });
     r.post('/auth/confirm', async (req) => {
       const b = z.object({ email, code: z.string().min(1).max(32) }).parse(req.body);
-      const user = await confirmCode(db, b.email, b.code, new Date());
+      const user = await confirmCode(db, b.email, b.code, new Date(nowMs()));
+      invalidateActiveSession(user.id);
       return { token: await signer.sign(user), user };
     });
     r.get('/auth/jwks', async () => signer.jwks());
 
-    r.post('/desktop/document-search', { bodyLimit: 24000 }, async (req) => {
-      const input = z.object({ userId: uuid, meetingId: uuid,
-        query: z.string().trim().min(1).max(2000) }).strict().parse(req.body);
-      return { fragments: await findDesktopDocumentFragments(db, input) };
+    r.post('/desktop/document-search', { bodyLimit: 24000 }, async (req, reply) => {
+      const input = z.object({
+        userId: uuid,
+        meetingId: uuid,
+        query: z.string().trim().min(1).max(2000),
+        budgetMs: z.number().int().min(20).max(5_000).optional(),
+      }).strict().parse(req.body);
+      const semanticBudgetMs = Math.max(
+        15,
+        Math.min(
+          config.ragEmbeddingQueryTimeoutMs,
+          input.budgetMs !== undefined ? Math.max(15, input.budgetMs - 25) : DEFAULT_DESKTOP_SEMANTIC_BUDGET_MS,
+        ),
+      );
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!reply.raw.writableEnded) controller.abort();
+      };
+      reply.raw.once('close', onClose);
+      try {
+        const result = await searchDesktopDocuments(db, {
+          userId: input.userId,
+          meetingId: input.meetingId,
+          query: input.query,
+        }, {
+          embeddingProvider,
+          semanticBudgetMs,
+          signal: controller.signal,
+        });
+        return { fragments: result.fragments, mode: result.mode };
+      } finally {
+        reply.raw.off('close', onClose);
+        controller.abort();
+      }
     });
 
     // Desktop lifecycle and model job execution are service-to-service only.
@@ -163,16 +355,55 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
       const ttlMs = config.activeSessionCacheTtlMs;
       if (ttlMs > 0) {
         const cached = activeSessionCache.get(userId);
-        if (cached && cached.expiresAt > Date.now()) return cached.value;
-        activeSessionCache.delete(userId);
-      }
-      const value = await getActiveSession(db, userId, config.nodeSecret, new Date());
-      if (ttlMs > 0) {
-        if (activeSessionCache.size >= ACTIVE_SESSION_CACHE_MAX) {
-          const oldest = activeSessionCache.keys().next().value;
-          if (oldest !== undefined) activeSessionCache.delete(oldest);
+        const now = nowMs();
+        if (cached && cached.expiresAt > now) {
+          const hitGlobalVersion = globalActiveSessionVersion;
+          const hitUserVersion = userActiveSessionVersion.get(userId) ?? 0;
+          // Cache is read-only optimization, never authorization authority.
+          await assertSessionOwnerAllowed(userId);
+          if (
+            globalActiveSessionVersion === hitGlobalVersion
+            && (userActiveSessionVersion.get(userId) ?? 0) === hitUserVersion
+            && cached.expiresAt > nowMs()
+          ) {
+            return structuredClone(cached.value);
+          }
+        } else if (cached) {
+          activeSessionCache.delete(userId);
         }
-        activeSessionCache.set(userId, { value, expiresAt: Date.now() + ttlMs });
+      }
+      const capturedGlobalVersion = globalActiveSessionVersion;
+      const capturedUserVersion = userActiveSessionVersion.get(userId) ?? 0;
+      const startedAt = nowMs();
+      let value: ActiveSession;
+      try {
+        value = await getActiveSession(db, userId, config.nodeSecret, new Date(startedAt));
+      } catch (err) {
+        if (err instanceof CoreError && err.code === 'access_denied') {
+          invalidateActiveSession(userId);
+        }
+        throw err;
+      }
+      const expiresAt = startedAt + ttlMs;
+      if (
+        ttlMs > 0
+        && expiresAt > nowMs()
+        && globalActiveSessionVersion === capturedGlobalVersion
+        && (userActiveSessionVersion.get(userId) ?? 0) === capturedUserVersion
+      ) {
+        if (activeSessionCache.has(userId)) {
+          activeSessionCache.delete(userId);
+        } else if (activeSessionCache.size >= ACTIVE_SESSION_CACHE_MAX) {
+          const currentNow = nowMs();
+          for (const [key, entry] of activeSessionCache) {
+            if (entry.expiresAt <= currentNow) activeSessionCache.delete(key);
+          }
+          if (activeSessionCache.size >= ACTIVE_SESSION_CACHE_MAX) {
+            const oldest = activeSessionCache.keys().next().value;
+            if (oldest !== undefined) activeSessionCache.delete(oldest);
+          }
+        }
+        activeSessionCache.set(userId, { value: structuredClone(value), expiresAt });
       }
       return value;
     });
@@ -182,7 +413,8 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         contextRevision: z.string().min(1).max(256), replaceExpectedId: uuid.optional(),
         runtimeId: uuid,
       }).strict().parse(req.body);
-      try { return await startSession(db, input, config.nodeSecret, new Date()); }
+      invalidateActiveSession(input.userId);
+      try { return await startSession(db, input, config.nodeSecret, new Date(nowMs())); }
       finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/resume', async (req) => {
@@ -191,7 +423,8 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         commandLease: z.string().min(1).max(2048), opId: uuid, runtimeId: uuid,
         contextRevision: z.string().min(1).max(200),
       }).strict().parse(req.body);
-      try { return await resumeSession(db, input, config.nodeSecret, new Date()); }
+      invalidateActiveSession(input.userId);
+      try { return await resumeSession(db, input, config.nodeSecret, new Date(nowMs())); }
       finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/runtime-close', async (req) => {
@@ -199,7 +432,8 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         runtimeId: uuid, reason: z.enum(['user', 'node']),
       }).strict().parse(req.body);
-      try { return await closeSessionRuntime(db, input, new Date()); }
+      invalidateActiveSession(input.userId);
+      try { return await closeSessionRuntime(db, input, new Date(nowMs())); }
       finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/end', async (req) => {
@@ -207,7 +441,8 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         commandLease: z.string().min(1).max(4096), opId: uuid,
       }).strict().parse(req.body);
-      try { return await endSession(db, input, config.nodeSecret, new Date()); }
+      invalidateActiveSession(input.userId);
+      try { return await endSession(db, input, config.nodeSecret, new Date(nowMs())); }
       finally { invalidateActiveSession(input.userId); }
     });
 
@@ -231,17 +466,20 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
 
     r.post('/meetings', async (req) => {
       const b = z.object({ userId: uuid, title: z.string() }).parse(req.body);
-      try { return await openMeeting(db, { ...b, now: new Date() }); }
+      invalidateActiveSession(b.userId);
+      try { return await openMeeting(db, { ...b, now: new Date(nowMs()) }); }
       finally { invalidateActiveSession(b.userId); }
     });
     r.get('/meetings/:id/resume', async (req) => {
-      try { return await resumeMeeting(db, z.object({ id: z.string() }).parse(req.params).id, new Date()); }
+      invalidateActiveSession();
+      try { return await resumeMeeting(db, z.object({ id: z.string() }).parse(req.params).id, new Date(nowMs())); }
       finally { invalidateActiveSession(); }
     });
     r.post('/meetings/:id/close', async (req) => {
       const { id } = z.object({ id: z.string() }).parse(req.params);
+      invalidateActiveSession();
       try {
-        await closeMeeting(db, id, z.object({ reason: z.enum(['user', 'node']) }).parse(req.body).reason, new Date());
+        await closeMeeting(db, id, z.object({ reason: z.enum(['user', 'node']) }).parse(req.body).reason, new Date(nowMs()));
         return { ok: true };
       } finally {
         invalidateActiveSession();

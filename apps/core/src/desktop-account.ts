@@ -6,8 +6,16 @@ import { CoreError, verifyToken, type DesktopContext, type DesktopHistoryRespons
 import type { Db } from './db.js';
 import { isUuid } from './ids.js';
 import { readDesktopSummary } from './desktop-summaries.js';
-import { readEvidenceReview, requestEvidenceReview } from './evidence-review-jobs.js';
+import {
+  MAX_CHUNKS_BUDGET_LIMIT,
+  continueEvidenceReview,
+  readEvidenceReview,
+  readEvidenceReviewChunks,
+  requestEvidenceReviewV2,
+} from './evidence-review-jobs.js';
 import { readDesktopAnswerFragment } from './desktop-documents.js';
+import { getSemanticConsent, listDocuments } from './documents.js';
+import type { EmbeddingProvider } from './embedding-provider.js';
 import { listCatalog } from './catalog.js';
 import { readModelLatency, readSpeechLatency } from './latency.js';
 import { getModelChoices, setModel } from './settings.js';
@@ -21,9 +29,37 @@ const pageQuery = z.object({
   limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().int().min(1).max(MAX_LIMIT)).optional(),
   cursor: z.string().min(1).max(512).regex(/^[A-Za-z0-9_-]+$/).optional(),
 }).strict();
+const chunksQuery = z.object({
+  offset: z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(0).max(5000)).optional(),
+  limit: z.string().regex(/^\d{1,2}$/).transform(Number).pipe(z.number().int().min(1).max(50)).optional(),
+}).strict();
+const reviewRequestBody = z.object({
+  continuePartial: z.boolean().optional(),
+  maxChunksBudget: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+  additionalChunks: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+}).strict();
+const continueReviewBody = z.object({
+  additionalChunks: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+}).strict();
 const cursorSchema = z.tuple([z.literal(1), z.string(), uuid, z.iso.datetime({ precision: 6 }), uuid]);
 type QueryDb = Pick<Db, 'query'>;
 type MeetingRow = { id: string; title: string; started_at: Date; ended_at: Date | null; state: 'active' | 'closed' };
+
+export interface ModelReconciliationNotice {
+  kind: 'speech' | 'text' | 'vision';
+  previousKey: string;
+  fallbackKey: string | null;
+  reason: 'disabled' | 'missing' | 'wrong_kind';
+}
+
+export interface DesktopAccountPluginOptions {
+  db: Db;
+  evidenceReviewEnabled: boolean;
+  signer: { jwks(): { keys: object[] } };
+  embeddingProvider?: EmbeddingProvider;
+  reviewWorkerHeartbeatTtlSeconds?: number;
+  onInvalidateActiveSession?: (userId?: string) => void;
+}
 
 async function readDesktopModels(db: Db, userId: string) {
   const catalog = await listCatalog(db);
@@ -45,11 +81,26 @@ async function readDesktopModels(db: Db, userId: string) {
   const applicable = (kind: 'speech' | 'text' | 'vision', key: string | null | undefined): string | null =>
     models.find((model) => model.key === key && model.kind === kind && model.enabled !== false)?.key ?? null;
   const saved = { speech: applicable('speech', choices.speech), text: applicable('text', choices.text), vision: applicable('vision', choices.vision) };
+  const resolvedDefaults = {
+    speech: applicable('speech', defaults.get('speech')),
+    text: applicable('text', defaults.get('text')),
+    vision: applicable('vision', defaults.get('vision')),
+  };
   const unavailable = (['speech', 'text', 'vision'] as const).filter((kind) => choices[kind] && !saved[kind]);
+  const reconciliationNotices: ModelReconciliationNotice[] = unavailable.map((kind) => {
+    const previousKey = choices[kind]!;
+    const entry = models.find((model) => model.key === previousKey);
+    const reason: ModelReconciliationNotice['reason'] = !entry
+      ? 'missing'
+      : entry.kind !== kind
+        ? 'wrong_kind'
+        : 'disabled';
+    return { kind, previousKey, fallbackKey: resolvedDefaults[kind], reason };
+  });
   return {
     choices: saved,
-    ...(unavailable.length ? { unavailable } : {}),
-    defaults: { speech: applicable('speech', defaults.get('speech')), text: applicable('text', defaults.get('text')), vision: applicable('vision', defaults.get('vision')) },
+    ...(unavailable.length ? { unavailable, reconciliationNotices } : {}),
+    defaults: resolvedDefaults,
     models,
     latency: { models: Object.fromEntries(models.flatMap(model => latencyModels[model.key]
       ? [[model.key, latencyModels[model.key]]] : [])),
@@ -198,8 +249,8 @@ export async function readDesktopHistoryEvent(db: QueryDb, ownerId: string, meet
     type: event.type, at: Number(event.at) } as MeetingEvent };
 }
 
-export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEnabled: boolean; signer: { jwks(): { keys: object[] } } }> =
-  async (app, { db, signer, evidenceReviewEnabled }) => {
+export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOptions> =
+  async (app, { db, signer, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession }) => {
     app.decorateRequest('desktopOwnerId', '');
     app.addHook('onRequest', async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
@@ -220,6 +271,22 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
       await setModel(db, owner(req), kind, key);
       return readDesktopModels(db, owner(req));
     });
+    app.get('/documents', async (req) => {
+      const userId = owner(req);
+      const [documents, consent] = await Promise.all([
+        listDocuments(db, userId),
+        getSemanticConsent(db, userId),
+      ]);
+      return {
+        documents,
+        semantic: {
+          enabled: consent.enabled,
+          updatedAt: consent.updatedAt?.toISOString() ?? null,
+          providerEnabled: Boolean(embeddingProvider?.enabled),
+          modelKey: embeddingProvider?.enabled ? embeddingProvider.modelKey : null,
+        },
+      };
+    });
     app.get('/context', async (req) => ({ context: await readDesktopContext(db, owner(req)) }));
     app.get('/contexts', async (req) => readContextPicker(db, owner(req)));
     app.post('/contexts/:id/activate', async (req) => {
@@ -238,11 +305,51 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
     });
     app.get('/history/:meetingId/review', async (req) => {
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
-      return readEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled);
+      return readEvidenceReview(
+        db,
+        { userId: owner(req), meetingId },
+        evidenceReviewEnabled,
+        { heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds },
+      );
     });
     app.post('/history/:meetingId/review', { bodyLimit: 1024 }, async (req) => {
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
-      return requestEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled);
+      const body = req.body === undefined || req.body === null ? {} : reviewRequestBody.parse(req.body);
+      const scope = { userId: owner(req), meetingId };
+      if (body.continuePartial === true) {
+        return continueEvidenceReview(db, scope, evidenceReviewEnabled, {
+          additionalChunks: body.additionalChunks,
+          heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+        });
+      }
+      if (body.continuePartial === undefined) {
+        const current = await readEvidenceReview(db, scope, evidenceReviewEnabled, {
+          heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+        });
+        if (current.state === 'partial' && 'canContinue' in current && current.canContinue) {
+          return continueEvidenceReview(db, scope, evidenceReviewEnabled, {
+            additionalChunks: body.additionalChunks,
+            heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+          });
+        }
+      }
+      return requestEvidenceReviewV2(db, scope, evidenceReviewEnabled, {
+        maxChunksBudget: body.maxChunksBudget,
+        heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+      });
+    });
+    app.post('/history/:meetingId/review/continue', { bodyLimit: 1024 }, async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      const body = req.body === undefined || req.body === null ? {} : continueReviewBody.parse(req.body);
+      return continueEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled, {
+        additionalChunks: body.additionalChunks,
+        heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+      });
+    });
+    app.get('/history/:meetingId/review/chunks', async (req) => {
+      const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
+      const { offset, limit } = chunksQuery.parse(req.query);
+      return readEvidenceReviewChunks(db, { userId: owner(req), meetingId }, { offset, limit });
     });
     app.get('/history/:meetingId/events/:eventId', async (req) => {
       const { meetingId, eventId } = z.object({ meetingId: uuid, eventId: uuid }).parse(req.params);
@@ -260,6 +367,9 @@ export const desktopAccountPlugin: FastifyPluginAsync<{ db: Db; evidenceReviewEn
     });
     app.delete('/history/:meetingId', async (req) => {
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
-      return deleteDesktopHistory(db, owner(req), meetingId);
+      const userId = owner(req);
+      const result = await deleteDesktopHistory(db, userId, meetingId);
+      onInvalidateActiveSession?.(userId);
+      return result;
     });
   };

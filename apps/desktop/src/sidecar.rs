@@ -16,6 +16,7 @@ const MAX_RESPONSE_LINE: u64 = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
+    RestoreSession,
     RequestCode,
     ConfirmCode,
     SignOut,

@@ -58,6 +58,9 @@ export class MeetingEngine {
     if (this.meetings.size >= this.deps.config.maxMeetings) {
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
     }
+    if (!this.hasSpeechCapacityFor()) {
+      throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
+    }
     let snapshot: Snapshot;
     try {
       snapshot = await this.deps.core.openMeeting({ userId: a.userId, title: a.title });
@@ -71,11 +74,17 @@ export class MeetingEngine {
     }
     // a concurrent open of the same user may have registered a meeting while the core was answering
     while (this.byUser.has(a.userId)) await this.closeActiveMeeting(a.userId);
-    if (this.meetings.size >= this.deps.config.maxMeetings) {
+    if (this.meetings.size >= this.deps.config.maxMeetings || !this.hasSpeechCapacityFor()) {
       try { await this.deps.core.closeMeeting(snapshot.meetingId, 'node'); } catch { /* nothing registered yet */ }
       throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
     }
-    const rec = this.register(snapshot, a.autoAnswer);
+    let rec: MeetingRec;
+    try {
+      rec = this.register(snapshot, a.autoAnswer);
+    } catch (error) {
+      await this.deps.core.closeMeeting(snapshot.meetingId, 'node').catch(() => {});
+      throw error;
+    }
     this.service(snapshot.meetingId, 'meeting_open', { autoAnswer: a.autoAnswer });
     this.deps.log.info({ meetingId: snapshot.meetingId, userId: a.userId }, 'meeting opened');
     return { meetingId: snapshot.meetingId, startedAt: rec.startedAt };
@@ -103,9 +112,13 @@ export class MeetingEngine {
       this.checkRunning();
       if (!this.deps.core.startSession || !this.deps.core.getActiveSession) throw new EngineError('unsupported');
       const local = this.byUser.get(a.userId);
-      if (this.meetings.size - (local && local === a.replaceExpectedId ? 1 : 0) >= this.deps.config.maxMeetings) {
+      const replacingLocal = local && local === a.replaceExpectedId ? local : undefined;
+      if (this.meetings.size - (replacingLocal ? 1 : 0) >= this.deps.config.maxMeetings) {
         // A replay may already be registered even at capacity; core's durable op record resolves it safely.
         if (!local || !this.meetings.get(local)?.sessionEpoch) throw new EngineError('limit');
+      }
+      if (!this.hasSpeechCapacityFor(replacingLocal) && (!local || !this.meetings.get(local)?.sessionEpoch)) {
+        throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
       }
       const result = await this.deps.core.startSession({ ...a, runtimeId: this.runtimeId });
       this.checkRunning();
@@ -161,6 +174,9 @@ export class MeetingEngine {
       const localId = this.byUser.get(a.userId);
       // Do not claim an epoch we cannot host. The core still decides whether the requested ID is active.
       if (this.meetings.size - (localId === a.meetingId ? 1 : 0) >= this.deps.config.maxMeetings) throw new EngineError('limit');
+      if (!this.hasSpeechCapacityFor(localId === a.meetingId ? localId : undefined)) {
+        throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
+      }
       const result = await this.deps.core.resumeSession({ ...a, runtimeId: this.runtimeId });
       this.checkRunning();
       const existing = this.meetings.get(a.meetingId);
@@ -255,7 +271,16 @@ export class MeetingEngine {
     const runtime = rec.runtime;
     if (!runtime) return;
     this.checkRuntime(rec);
-    const { current, until } = await this.readSessionAuthority(rec.userId, runtime.abort.signal);
+    let current: ActiveSession;
+    let until: RuntimeDeadline;
+    try {
+      ({ current, until } = await this.readSessionAuthority(rec.userId, runtime.abort.signal));
+    } catch (error) {
+      if (error instanceof CoreError && (error.code === 'access_denied' || error.code === 'not_allowed')) {
+        this.release(rec.snapshot.meetingId, rec, new EngineError('access_denied'));
+      }
+      throw error;
+    }
     if (current.meeting?.state !== 'active' || current.meeting.meetingId !== rec.snapshot.meetingId
       || current.meeting.epoch !== rec.sessionEpoch) {
       this.release(rec.snapshot.meetingId, rec, new EngineError('session_not_active'));
@@ -385,14 +410,21 @@ export class MeetingEngine {
   private async authorizeSession(a: SessionScope): Promise<{ rec: MeetingRec; expiresAt: number }> {
     const rec = this.requireSessionRuntime(a);
     if (!this.deps.core.verifySessionCommandLease) throw new EngineError('unsupported');
-    await this.deps.core.verifySessionCommandLease({ userId: a.userId, meetingId: a.meetingId,
-      epoch: a.expectedEpoch, commandLease: a.commandLease });
-    await this.validateSession(rec);
-    const expiresAt = await this.deps.core.verifySessionCommandLease({ userId: a.userId, meetingId: a.meetingId,
-      epoch: a.expectedEpoch, commandLease: a.commandLease });
-    this.checkRunning();
-    this.checkRuntime(rec);
-    return { rec, expiresAt };
+    try {
+      await this.deps.core.verifySessionCommandLease({ userId: a.userId, meetingId: a.meetingId,
+        epoch: a.expectedEpoch, commandLease: a.commandLease });
+      await this.validateSession(rec);
+      const expiresAt = await this.deps.core.verifySessionCommandLease({ userId: a.userId, meetingId: a.meetingId,
+        epoch: a.expectedEpoch, commandLease: a.commandLease });
+      this.checkRunning();
+      this.checkRuntime(rec);
+      return { rec, expiresAt };
+    } catch (error) {
+      if (error instanceof CoreError && (error.code === 'access_denied' || error.code === 'not_allowed')) {
+        this.release(rec.snapshot.meetingId, rec, new EngineError('access_denied'));
+      }
+      throw error;
+    }
   }
 
   private sessionDigest(kind: string, a: SessionCommand, input: unknown): string {
@@ -550,6 +582,14 @@ export class MeetingEngine {
     }
   }
 
+  private hasSpeechCapacityFor(replacingMeetingId?: string): boolean {
+    if (!this.deps.speech.authoritativeTurns) return true;
+    const capacityAware = this.deps.speech as EngineDeps['speech'] & { canOpenLanes?(count: number): boolean };
+    if (!capacityAware.canOpenLanes) return true;
+    if (replacingMeetingId && this.meetings.has(replacingMeetingId)) return true;
+    return capacityAware.canOpenLanes(2);
+  }
+
   private acceptsSpeech(snapshot: Snapshot): boolean {
     const speech = snapshot.models.speech;
     if (this.deps.speech.authoritativeTurns) {
@@ -584,7 +624,13 @@ export class MeetingEngine {
     };
     this.meetings.set(id, rec);
     this.byUser.set(rec.userId, id);
-    meeting.warmSpeech();
+    try {
+      meeting.warmSpeech();
+    } catch (error) {
+      const err = error instanceof EngineError ? error : new EngineError('limit', 'Недостаточно свободных каналов распознавания речи');
+      this.release(id, rec, err);
+      throw err;
+    }
     const cfg = this.deps.config;
     rec.timers.add(setInterval(() => {
       if (this.meetings.get(id) === rec && (!session || canServe())) this.service(id, 'alive', {}, sessionEpoch);

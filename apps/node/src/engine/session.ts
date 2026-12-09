@@ -11,6 +11,7 @@ const JOURNAL_EVENTS = 1024;
 const WATCH_BUFFER_BYTES = 256 * 1024;
 const MAX_WATCHERS = 2;
 const COMMAND_RECORDS = 512;
+const MAX_TIMER_MS = 2_147_483_647;
 export interface SessionScope { userId: string; meetingId: string; expectedEpoch: number; commandLease: string }
 export interface SessionCommand extends SessionScope { opId: string }
 export interface DesktopEvent {
@@ -50,7 +51,7 @@ export class SessionJournal {
     if (this.commands.size >= COMMAND_RECORDS) throw new EngineError('limit');
     this.commands.set(opId, { digest, result: undefined, failed: true });
     const result = run();
-    this.commands.set(opId, { digest, result });
+    if (!this.closed) this.commands.set(opId, { digest, result });
     return result;
   }
 
@@ -66,7 +67,7 @@ export class SessionJournal {
   watch(afterSeq: number, remainingMs: number, onClose?: (error: EngineError) => void): EventReader {
     if (this.closed) throw new EngineError('session_not_active');
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > this.seq) throw new CoreError('not_resumable');
-    if (remainingMs <= 0) throw new CoreError('not_resumable');
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) throw new CoreError('not_resumable');
     if (this.watchers.size >= MAX_WATCHERS) throw new EngineError('limit');
     const queue: SessionEvent[] = [];
     let queuedBytes = 0;
@@ -85,21 +86,28 @@ export class SessionJournal {
       close: (error) => {
         if (closed) return;
         closed = true; failure = error; queue.length = 0; queuedBytes = 0;
-        if (timer) clearTimeout(timer);
+        if (timer) { clearTimeout(timer); timer = undefined; }
         this.watchers.delete(watcher); notify();
         if (!this.closed && this.watchers.size === 0) this.onNoWatchers();
         try { if (error) onClose?.(error); } catch { /* a broken transport must not interrupt runtime release */ }
       },
     };
     this.watchers.add(watcher);
-    timer = setTimeout(() => watcher.close(new EngineError('session_not_active')), remainingMs);
+    timer = setTimeout(() => watcher.close(new EngineError('session_not_active')), Math.min(Math.ceil(remainingMs), MAX_TIMER_MS));
     const first = this.events[0]?.event.seq ?? this.seq + 1;
-    if (afterSeq < first - 1) watcher.put({ epoch: this.epoch, seq: first - 1, kind: 'gap' });
-    // If backlog exceeds this reader's queue bound, explicitly drop it and restart from the live boundary.
+    const gapEvent: SessionEvent | undefined = afterSeq < first - 1
+      ? { epoch: this.epoch, seq: first - 1, kind: 'gap' }
+      : undefined;
+    const gapBytes = gapEvent ? Buffer.byteLength(JSON.stringify(gapEvent)) : 0;
+    // If backlog (plus any leading gap) exceeds this reader's queue bound, explicitly drop it and restart from the live boundary.
     const backlog = this.events.filter(({ event }) => event.seq > afterSeq);
     const replayBytes = backlog.reduce((n, item) => n + item.bytes, 0);
-    if (replayBytes > WATCH_BUFFER_BYTES) watcher.put({ epoch: this.epoch, seq: this.seq, kind: 'gap' });
-    else for (const { event } of backlog) watcher.put(event);
+    if (gapBytes + replayBytes > WATCH_BUFFER_BYTES) {
+      watcher.put({ epoch: this.epoch, seq: this.seq, kind: 'gap' });
+    } else {
+      if (gapEvent) watcher.put(gapEvent);
+      for (const { event } of backlog) watcher.put(event);
+    }
     return {
       close: watcher.close,
       async *[Symbol.asyncIterator]() {

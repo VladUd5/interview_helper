@@ -154,16 +154,23 @@ export function inspectHhPage(request, page = document, href = location.href) {
 
   if (request.kind === 'receipt') {
     if (!onVacancy && !onResponse) return loading();
+    if (page.querySelector('base[href], base[target]')) return blocked();
+    const untrustedReceiptContainer = (element) => Boolean(
+      element.closest('[data-qa="vacancy-description"], [data-qa="vacancy-company-description"], form, textarea, input, [contenteditable]'),
+    );
     const marker = uniqueVisible('[data-qa="vacancy-response-success"]');
-    if (marker && /^(?:Вы откликнулись|Отклик отправлен|Ваш отклик отправлен)[.!]?$/iu.test(text(marker) || '')) {
+    if (marker && !untrustedReceiptContainer(marker)
+      && /^(?:Вы откликнулись|Отклик отправлен|Ваш отклик отправлен)[.!]?$/iu.test(text(marker) || '')) {
       return ready();
     }
     if (!onVacancy) return loading();
     const main = uniqueVisible('main, [role="main"]');
     if (!main) return loading();
-    const buttons = [...main.querySelectorAll('button, [role="button"]')].map(text);
+    const buttons = [...main.querySelectorAll('button, [role="button"]')]
+      .filter((element) => !untrustedReceiptContainer(element) && !element.matches(':disabled, [aria-disabled="true"]'))
+      .map(text);
     const applied = [...main.querySelectorAll('span, div, p, [role="status"]')]
-      .some((element) => text(element) === 'Вы откликнулись');
+      .some((element) => !untrustedReceiptContainer(element) && text(element) === 'Вы откликнулись');
     return applied && buttons.includes('Отклик другим резюме') && buttons.includes('Чат') ? ready() : loading();
   }
   if (!['prepare', 'open-letter', 'submit'].includes(request.kind) || !onResponse
@@ -194,13 +201,50 @@ export function inspectHhPage(request, page = document, href = location.href) {
     const action = form.getAttribute('action');
     const resumeLabel = [...form.querySelectorAll('label, p, span, div')]
       .some((label) => text(label) === 'Резюме для отклика');
-    const simpleWidget = main && !request.letter.trim() && resumeLabel
+    const safeWidgetForm = main && resumeLabel
       && submitters.length === 1 && pickers.length === 1 && letterToggles.length <= 1
       && !submitter.matches(':disabled, [aria-disabled="true"]')
       && (!target || target === '_self') && (!action || responseUrl(action, vacancy.id, true))
-      && !form.querySelector('input:not([type="hidden"]), textarea, select, [contenteditable], [role="textbox"], [role="checkbox"], [role="radio"]')
+      && !form.querySelector('input:not([type="hidden"]), select, [contenteditable], [role="textbox"], [role="checkbox"], [role="radio"]')
       && !['formaction', 'formmethod', 'formtarget', 'formenctype', 'formnovalidate']
         .some((attribute) => submitter.hasAttribute(attribute));
+    if (request.kind === 'prepare' && request.fillOnly === true) {
+      if (!safeWidgetForm) return skip();
+      if (request.resumeTitle === undefined) return { status: 'verify-resume' };
+      if (typeof request.resumeTitle !== 'string' || !request.resumeTitle) return { status: 'resume-ambiguous' };
+      if (pickers[0].matches(':disabled, [aria-disabled="true"], [aria-expanded="true"]')
+        || text(pickers[0]) !== request.resumeTitle) {
+        return { status: 'resume-mismatch' };
+      }
+      const editors = [...form.querySelectorAll('textarea')].filter(visible);
+      const editor = editors[0];
+      const label = editor && [...editor.labels].map(text).join(' ');
+      const isLetterEditor = editor && (editor.name === 'letter' || /сопроводительное письмо/iu.test(label)
+        || /сопроводительное письмо/iu.test(editor.getAttribute('aria-label') || '')
+        || request.letterOpened === true);
+      if (!request.letter.length) {
+        if (editors.length > 1 || (editors.length === 1 && !isLetterEditor)) return skip();
+        return { status: 'prepared', resumeVerified: true, letterFilled: false };
+      }
+      if (editors.length === 1 && isLetterEditor && setLetter && !editor.matches(':disabled, [readonly]')) {
+        if (editor.maxLength >= 0 && request.letter.length > editor.maxLength) {
+          return { status: 'letter-too-long' };
+        }
+        setLetter.call(editor, request.letter);
+        editor.dispatchEvent(new view.Event('input', { bubbles: true }));
+        return editor.value === request.letter
+          ? { status: 'prepared', resumeVerified: true, letterFilled: true }
+          : { status: 'review', resumeVerified: true, letterFilled: false };
+      }
+      const toggles = [...form.querySelectorAll('button[type="button"]')].filter((button) =>
+        !button.matches(':disabled, [aria-disabled="true"]') && text(button) === 'Сопроводительное письмо Добавить');
+      if (editors.length === 0 && toggles.length === 1 && !request.letterOpened) {
+        return { status: 'letter-editor' };
+      }
+      if (request.letterOpened && editors.length === 0) return loading();
+      return skip();
+    }
+    const simpleWidget = safeWidgetForm && !request.letter.trim() && !form.querySelector('textarea');
     if (simpleWidget) {
       if (request.kind === 'prepare' && request.resumeTitle === undefined) return { status: 'verify-resume' };
       if (typeof request.resumeTitle === 'string' && request.resumeTitle
@@ -261,8 +305,11 @@ export function inspectHhPage(request, page = document, href = location.href) {
     || byName('letter').length !== 1 || letter.tagName !== 'TEXTAREA' || letter.disabled || letter.readOnly || !visible(letter)
     || letter.hasAttribute('dirname') || letter.getAttribute('wrap')?.toLowerCase() === 'hard') return skip();
   const option = [...resume.options].filter((candidate) => candidate.value === request.resumeId);
+  if (option.length > 1) return request.fillOnly === true ? { status: 'resume-ambiguous' } : skip();
   if (option.length !== 1 || option[0].disabled || option[0].hidden
-    || option[0].parentElement?.disabled || option[0].parentElement?.hidden) return skip();
+    || option[0].parentElement?.disabled || option[0].parentElement?.hidden) {
+    return request.fillOnly === true ? { status: 'resume-mismatch' } : skip();
+  }
   const submitters = controls.filter((control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
     && control.type === 'submit');
   const submitter = submitters[0];
@@ -280,7 +327,20 @@ export function inspectHhPage(request, page = document, href = location.href) {
     return skip();
   }
   if (submitter.getAttribute('name')) return skip();
-  if (request.kind === 'prepare') return ready();
+  if (request.kind === 'prepare') {
+    if (request.fillOnly !== true) return ready();
+    const setResume = Object.getOwnPropertyDescriptor(view.HTMLSelectElement.prototype, 'value')?.set;
+    if (!setResume || !setLetter) return skip();
+    if (letter.maxLength >= 0 && request.letter.length > letter.maxLength) {
+      return { status: 'letter-too-long' };
+    }
+    setResume.call(resume, request.resumeId);
+    resume.dispatchEvent(new view.Event('change', { bubbles: true }));
+    setLetter.call(letter, request.letter);
+    letter.dispatchEvent(new view.Event('input', { bubbles: true }));
+    if (resume.value !== request.resumeId || letter.value !== request.letter) return skip();
+    return { status: 'prepared', resumeVerified: true, letterFilled: request.letter.length > 0 };
+  }
 
   const setResume = Object.getOwnPropertyDescriptor(view.HTMLSelectElement.prototype, 'value')?.set;
   const dispatch = view.HTMLFormElement.prototype.requestSubmit;

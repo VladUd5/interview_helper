@@ -120,10 +120,11 @@ describe('desktop model settings: authenticated owner and safe catalog projectio
   });
 
   it('returns sanitized trusted route metrics from the authenticated read path, never client-supplied values', async () => {
+    const now = Date.now();
     database.latencyRows = [{ key: 'text-a', last: 410, p50: 430, p95: 600, n: 7,
-      measured_at: new Date('2026-12-07T10:00:00.000Z') }];
+      measured_at: new Date(now - 10_000) }];
     database.transportRows = [{ key: 'text-a', last: 90, p50: 95, p95: 120, n: 12,
-      measured_at: new Date('2026-12-07T10:01:00.000Z') }];
+      measured_at: new Date(now - 5_000) }];
     const response = await get();
     expect(response.statusCode).toBe(200);
     expect(response.json().latency.models['text-a'].ttft).toMatchObject({

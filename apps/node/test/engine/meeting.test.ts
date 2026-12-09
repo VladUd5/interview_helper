@@ -341,4 +341,36 @@ describe('дорожки', () => {
     expect(ends).toHaveLength(1); expect(ends[0]).toMatchObject({ code: 'session_not_active' });
     expect(fake.calls).toHaveLength(calls); expect(speech.streams('me')).toHaveLength(streams);
   });
+  it('дробит крупный ответ провайдера на последовательные чанки по несколько слов', async () => {
+    const fullText = 'Один два три четыре пять шесть семь восемь девять десять';
+    const singleChunkProvider = {
+      async *stream() { yield { type: 'delta' as const, text: fullText }; },
+    };
+    const desktopEvents: Array<{ kind: string; textDelta?: string; section?: string; partIndex?: number }> = [];
+    meeting.close();
+    speech = new FakeSpeech();
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => singleChunkProvider, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log: pino({ level: 'silent' }),
+    };
+    meeting = new Meeting({
+      snapshot, autoAnswer: true, deps,
+      desktop: { onEvent: (e) => desktopEvents.push(e as never), canServe: () => true },
+    });
+    const reader = meeting.ask('Расскажи подробно', []);
+    const chunks: string[] = [];
+    const readAll = (async () => { for await (const c of reader) chunks.push(c); })();
+    await vi.advanceTimersByTimeAsync(100);
+    await readAll;
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.join('')).toBe(fullText);
+    for (const chunk of chunks) {
+      const words = chunk.trim().split(/\s+/).filter(Boolean);
+      expect(words.length).toBeLessThanOrEqual(3);
+    }
+    const deltas = desktopEvents.filter((e) => e.kind === 'answerDelta' && e.section === 'detail');
+    expect(deltas.length).toBeGreaterThan(2);
+    expect(deltas.map((d) => d.partIndex)).toEqual(deltas.map((_, i) => i));
+    expect(deltas.map((d) => d.textDelta).join('')).toBe(fullText);
+  });
 });

@@ -234,6 +234,32 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
 }
 
 export const DUAL_SEPARATOR = '\n\n---\n\n';
+export const MAX_STREAM_DELTA_WORDS = 3;
+
+/** Splits any coarse provider delta into incremental 1–3 word chunks while preserving exact whitespace. */
+export function splitStreamingDelta(text: string, maxWords = MAX_STREAM_DELTA_WORDS): string[] {
+  if (!text) return [];
+  const limit = Math.max(1, Math.floor(maxWords));
+  const tokens = text.match(/^\s+|\S+\s*/g);
+  if (!tokens || tokens.length <= limit) return [text];
+  const chunks: string[] = [];
+  let current = '';
+  let words = 0;
+  for (const token of tokens) {
+    const isWord = /\S/.test(token);
+    if (isWord && words >= limit && current) {
+      chunks.push(current);
+      current = token;
+      words = 1;
+      continue;
+    }
+    current += token;
+    if (isWord) words++;
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
 const DESKTOP_HELD_DETAIL_LIMIT = 64 * 1024;
 
 interface DualArgs {

@@ -30,8 +30,8 @@ export class AccountApi {
     return this.request('GET', path, token, signal);
   }
 
-  post(path: string, token: string, signal: AbortSignal): Promise<unknown> {
-    return this.request('POST', path, token, signal);
+  post(path: string, token: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<unknown> {
+    return this.request('POST', path, token, signal, body);
   }
 
   delete(path: string, token: string, signal: AbortSignal): Promise<unknown> {
@@ -65,9 +65,20 @@ export class AccountApi {
         response.on('end', () => {
           const status = response.statusCode ?? 0;
           if (status < 200 || status >= 300) {
-            reject(new PublicError(status === 400 ? 'invalid' : status === 401 ? 'unauthorized' : status === 404 ? 'not_found' : status === 409 ? 'conflict' : 'unavailable',
-              status === 400 ? 'Проверьте данные запроса.' : status === 401 ? 'Сессия истекла. Войдите снова.' : status === 404 ? 'Запись не найдена.'
-                : status === 409 ? 'Состояние встречи изменилось.' : 'Не удалось выполнить запрос.'));
+            reject(new PublicError(
+              status === 400 ? 'invalid'
+                : status === 401 ? 'unauthorized'
+                  : status === 403 ? 'forbidden'
+                    : status === 404 ? 'not_found'
+                      : status === 409 ? 'conflict'
+                        : 'unavailable',
+              status === 400 ? 'Проверьте данные запроса.'
+                : status === 401 ? 'Сессия истекла. Войдите снова.'
+                  : status === 403 ? 'Нет доступа.'
+                    : status === 404 ? 'Запись не найдена.'
+                      : status === 409 ? 'Состояние встречи изменилось.'
+                        : 'Не удалось выполнить запрос.',
+            ));
             return;
           }
           try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }

@@ -9,7 +9,8 @@ import type { DesktopEvent } from './session.js';
 import type { EngineDeps } from './deps.js';
 import { EngineError, type AnswerReader, type AnswerReaderOptions, type ImageIn, type LaneHandle, type UtteranceOut } from './engine.js';
 import { checkImages, Saving } from './files.js';
-import { generate, generateDual } from './generation.js';
+import { DUAL_SEPARATOR, generate, generateDual, splitStreamingDelta } from './generation.js';
+import type { SpeechProvider } from '../providers/speech.js';
 import type { TextProvider } from '../providers/text.js';
 import { replay, warmProviders } from './history.js';
 import { AudioLane } from './lane.js';
@@ -26,13 +27,23 @@ export interface DesktopTurn {
   turnId: string; sourceQuestionId: string;
   attach(options?: AnswerReaderOptions): AnswerReader;
 }
+export interface AnswerLatencySnapshot {
+  turnId: string;
+  model: string;
+  fallbackIndex: number;
+  fallbackReason?: string;
+  ttftMs?: number;
+  answerAfterQuestionMs?: number;
+  boundary: 'node-monotonic-local';
+}
 interface FeedItem extends TranscriptItem { verdict: Verdict | null; id?: string }
 interface Stream { onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void }
 interface DesktopMeeting { canServe(): boolean; onEvent(event: DesktopEvent): void }
 interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
-  firstVisibleClock?: number; visibleCharacters?: number; fallbackReason?: string;
+  questionEndMono?: number; firstVisibleClock?: number; visibleCharacters?: number;
+  answerAfterQuestionMs?: number; fallbackReason?: string;
   kind: RequestKind; usage: { in: number; out: number } | null;
   /** False while the hidden turn is only a preparation: no request event yet, new words cancel it silently. */
   confirmed: boolean;
@@ -67,8 +78,9 @@ export class Meeting {
   private asks: number[] = [];
   private closed = false;
   private readonly desktop?: DesktopMeeting;
-  private desktopQuestion: { id: string; text: string } | null = null;
+  private desktopQuestion: { id: string; text: string; endedMono?: number } | null = null;
   private desktopLastAnswer: Run | null = null;
+  private lastMetrics: AnswerLatencySnapshot | null = null;
 
   constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[]; desktop?: DesktopMeeting }) {
     this.desktop = a.desktop;
@@ -97,7 +109,27 @@ export class Meeting {
 
   warmSpeech(): void {
     if (!this.deps.speech.authoritativeTurns || this.closed) return;
-    for (const lane of ['me', 'them'] as const) if (!this.lanes.has(lane)) this.lanes.set(lane, this.openLane(lane));
+    const missing = (['me', 'them'] as const).filter((lane) => !this.lanes.has(lane));
+    if (missing.length === 0) return;
+    const capacityAware = this.deps.speech as SpeechProvider & { canOpenLanes?(count: number): boolean };
+    if (capacityAware.canOpenLanes && !capacityAware.canOpenLanes(missing.length)) {
+      throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
+    }
+    const opened: Lane[] = [];
+    let openError: unknown;
+    for (const lane of missing) {
+      const rec = this.openLane(lane, (error) => { openError ??= error; });
+      if (openError !== undefined) {
+        rec.audio.close();
+        for (const prev of opened) {
+          this.lanes.get(prev)?.audio.close();
+          this.lanes.delete(prev);
+        }
+        throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
+      }
+      this.lanes.set(lane, rec);
+      opened.push(lane);
+    }
   }
 
   attachLane(lane: Lane, onUtterance: (u: UtteranceOut) => void, onEnd: (err?: EngineError) => void): LaneHandle {
@@ -125,7 +157,10 @@ export class Meeting {
   }
 
   get desktopAutoAnswer(): boolean { return this.autoAnswer; }
-  get lastDesktopQuestion(): Readonly<{ id: string; text: string }> | null { return this.desktopQuestion; }
+  get lastDesktopQuestion(): Readonly<{ id: string; text: string }> | null {
+    return this.desktopQuestion ? { id: this.desktopQuestion.id, text: this.desktopQuestion.text } : null;
+  }
+  get lastAnswerMetrics(): Readonly<AnswerLatencySnapshot> | null { return this.lastMetrics; }
 
   setDesktopAutoAnswer(on: boolean): void {
     if (!this.desktop || this.closed) throw new EngineError('session_not_active');
@@ -141,7 +176,7 @@ export class Meeting {
     if (!question || question.id !== expectedQuestionId) throw new CoreError('not_resumable');
     const previous = this.desktopLastAnswer;
     if (previous?.sourceQuestionId === question.id) return this.desktopHandle(previous);
-    const run = this.startDesktop('ask', question.text, [], question.id);
+    const run = this.startDesktop('ask', question.text, [], question.id, question.endedMono);
     this.desktopLastAnswer = run;
     return this.desktopHandle(run);
   }
@@ -166,13 +201,14 @@ export class Meeting {
     if (this.asks.length >= this.deps.config.asksPerMinute) throw new EngineError('limit', 'Слишком много запросов (limit)');
   }
 
-  private startDesktop(kind: 'ask' | 'text' | 'screenshot', question: string, images: ImageIn[], sourceQuestionId: string): Run {
+  private startDesktop(kind: 'ask' | 'text' | 'screenshot', question: string, images: ImageIn[], sourceQuestionId: string,
+    questionEndMono?: number): Run {
     const now = Date.now();
     this.checkAskLimit(now); this.asks.push(now);
     this.prep.cancel('ask');
     if (this.prep.hidden) this.displaceHidden('superseded');
     const run = this.newRun(kind, question, 'streaming');
-    run.sourceQuestionId = sourceQuestionId; run.turn.marks.decision = now;
+    run.sourceQuestionId = sourceQuestionId; run.questionEndMono = questionEndMono; run.turn.marks.decision = now;
     const previous = this.visible; this.visible = run;
     if (previous) this.finish(previous, 'superseded');
     // Deliberately bypass Saving: native screenshots never reach files, disk, or event payloads.
@@ -218,10 +254,19 @@ export class Meeting {
     try { s.onEnd(err); } catch { /* a broken client stream must not stop the close */ }
   }
 
-  private openLane(lane: Lane): LaneRec {
+  private openLane(lane: Lane, onOpenError?: (error: unknown) => void): LaneRec {
     const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null };
+    const provider: SpeechProvider = onOpenError
+      ? {
+          ...(this.deps.speech.authoritativeTurns ? { authoritativeTurns: true as const } : {}),
+          open: (o) => {
+            try { return this.deps.speech.open(o); }
+            catch (error) { onOpenError(error); throw error; }
+          },
+        }
+      : this.deps.speech;
     rec.audio = new AudioLane({
-      lane, provider: this.deps.speech, model: this.snapshot.models.speech, language: this.snapshot.language,
+      lane, provider, model: this.snapshot.models.speech, language: this.snapshot.language,
       terms: this.snapshot.context.terms, config: this.deps.config, onBytesDropped: (n) => this.deps.metrics?.bytesDropped(n),
       canServe: this.desktop?.canServe,
       events: {
@@ -283,6 +328,7 @@ export class Meeting {
   private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
     if (this.desktop && !this.desktop.canServe()) return;
     const decision = Date.now();
+    const questionEndMono = performance.now();
     const prep = lane === 'them' ? this.prep.take(u.text, this.autoAnswer) : null;
     let verdict: Verdict | null = null;
     let questionConfidence = 0;
@@ -295,12 +341,12 @@ export class Meeting {
     this.emit({ type: 'utterance', lane, text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict,
       ...(this.desktop && lane === 'them' && verdict === 'question' ? { questionId: sourceId } : {}) });
     capped(this.feed, { id: sourceId, lane, text: u.text, verdict });
-    if (lane === 'them' && verdict === 'question') this.desktopQuestion = { id: sourceId, text: u.text };
+    if (lane === 'them' && verdict === 'question') this.desktopQuestion = { id: sourceId, text: u.text, endedMono: questionEndMono };
     this.desktop?.onEvent({ kind: 'utterance', questionId: lane === 'them' && verdict === 'question' ? sourceId : '',
       questionText: u.text, lane, verdict: verdict ?? '' });
     const auto = prep !== null || (lane === 'them' && this.autoAnswer && verdict === 'question');
     if (prep) this.confirm(prep);
-    else if (auto) this.startAuto(u.text, { speechEnd: u.speechEndAt, pause: pauseAt ?? undefined, decision });
+    else if (auto) this.startAuto(u.text, { speechEnd: u.speechEndAt, pause: pauseAt ?? undefined, decision }, false, questionEndMono);
     rec.stream?.onUtterance({
       id: sourceId, meetingId: this.id, lane, text: u.text, confidence: u.confidence, startSec: u.startSec,
       endSec: u.endSec, verdict, questionConfidence, autoTriggered: auto });
@@ -324,12 +370,14 @@ export class Meeting {
     return { async *[Symbol.asyncIterator]() { if (!closed) yield text; }, close() { closed = true; } };
   }
 
-  private startAuto(question: string, marks: { speechEnd: number; pause?: number; decision: number }, early = false): void {
+  private startAuto(question: string, marks: { speechEnd: number; pause?: number; decision: number }, early = false,
+    questionEndMono?: number): void {
     if (this.desktop) {
       const source = this.desktopQuestion;
       if (early || !source || source.text !== question) return;
+      if (this.desktopLastAnswer?.sourceQuestionId === source.id) return;
       const run = this.newRun('auto', question, 'streaming');
-      run.sourceQuestionId = source.id; run.confirmed = true;
+      run.sourceQuestionId = source.id; run.questionEndMono = questionEndMono ?? source.endedMono; run.confirmed = true;
       Object.assign(run.turn.marks, marks);
       const previous = this.visible; this.visible = run; this.desktopLastAnswer = run;
       if (previous) this.finish(previous, 'superseded');
@@ -338,6 +386,7 @@ export class Meeting {
     }
     if (this.prep.hidden) this.displaceHidden('cancelled');
     const run = this.newRun('auto', question, 'preparing');
+    run.questionEndMono = questionEndMono;
     Object.assign(run.turn.marks, marks);
     this.prep.hidden = run;
     if (!early) this.confirm(run);
@@ -454,7 +503,9 @@ export class Meeting {
       }
       void searchDesktopDocumentsWithinBudget(search, this.userId, this.id, query, run.ac.signal, this.deps.config.documentSearchMs)
         .then(({ fragments, available }) => {
-          if (!run.ac.signal.aborted) this.generateAnswer(run, images, undefined, fragments, available ? 'no_match' : 'unavailable');
+          if (!this.closed && !run.ac.signal.aborted) {
+            this.generateAnswer(run, images, undefined, fragments, available ? 'no_match' : 'unavailable');
+          }
         });
       return;
     }
@@ -502,18 +553,35 @@ export class Meeting {
         run.firstVisibleClock = performance.now();
         run.visibleCharacters = 0;
         if (dispatch[i] !== undefined && m.provider !== 'fake' && m.provider !== 'codex-local') {
-          turn.marks.firstTokenMs = Math.round(performance.now() - dispatch[i]!);
+          turn.marks.firstTokenMs = Math.max(0, Math.round(run.firstVisibleClock - dispatch[i]!));
         }
+        if (run.questionEndMono !== undefined && m.provider !== 'fake' && m.provider !== 'codex-local') {
+          run.answerAfterQuestionMs = Math.max(0, Math.round(run.firstVisibleClock - run.questionEndMono));
+        }
+        const fallbackReason = i > 0 ? run.fallbackReason ?? 'deadline' : undefined;
+        this.lastMetrics = {
+          turnId: turn.id,
+          model: m.key,
+          fallbackIndex: i,
+          ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+          ...(turn.marks.firstTokenMs !== undefined ? { ttftMs: turn.marks.firstTokenMs } : {}),
+          ...(run.answerAfterQuestionMs !== undefined ? { answerAfterQuestionMs: run.answerAfterQuestionMs } : {}),
+          boundary: 'node-monotonic-local',
+        };
         if (run.desktopStarted) this.desktop?.onEvent({ kind: 'answerRoute', turnId: turn.id,
           sourceQuestionId: run.sourceQuestionId, model: m.key, fallbackIndex: i, ttftMs: turn.marks.firstTokenMs,
-          fallbackReason: i > 0 ? run.fallbackReason ?? 'deadline' : undefined });
+          fallbackReason });
       },
       onDelta: (t: string, section?: AnswerSectionName): void => {
         if (turn.state === 'finished' || (desktop && !desktop.canServe())) return;
-        if (section === 'detail' && run.visibleCharacters !== undefined) run.visibleCharacters += Array.from(t).length;
-        const partIndex = turn.push(t, section);
-        if (run.desktopStarted && section && t) this.desktop?.onEvent({ kind: 'answerDelta', turnId: turn.id,
-          sourceQuestionId: run.sourceQuestionId, textDelta: t, section, partIndex });
+        const parts = t === DUAL_SEPARATOR ? [t] : splitStreamingDelta(t);
+        for (const part of parts) {
+          if (desktop && !desktop.canServe()) return;
+          if (section === 'detail' && run.visibleCharacters !== undefined) run.visibleCharacters += Array.from(part).length;
+          const partIndex = turn.push(part, section);
+          if (run.desktopStarted && section && part) this.desktop?.onEvent({ kind: 'answerDelta', turnId: turn.id,
+            sourceQuestionId: run.sourceQuestionId, textDelta: part, section, partIndex });
+        }
       },
       onSectionEnd: (section: AnswerSectionName, outcome: 'done' | 'cut'): void => { this.endSection(run, section, outcome); },
       onFailure: (m: TextModel, i: number, err: unknown): void => {

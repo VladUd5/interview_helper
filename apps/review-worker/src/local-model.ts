@@ -6,6 +6,8 @@ import { PermanentReviewError } from './worker.js';
 const MAX_OUTPUT_TOKENS = 8192;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const UNAVAILABLE = 'Local review model unavailable';
+const REJECTED = 'Local review model rejected request';
+const INVALID_RESPONSE = 'Invalid local review model response';
 
 const completion = z.object({
   choices: z.tuple([z.object({
@@ -16,6 +18,21 @@ const completion = z.object({
     }),
   })]).rest(z.unknown()),
 });
+
+/** Classify known sanitized review model/generator errors for heartbeat reporting without leaking details. */
+export function classifyReviewModelError(error: unknown): string {
+  if (error instanceof PermanentReviewError) {
+    if (error.message === REJECTED) return 'model_rejected';
+    if (error.message === INVALID_RESPONSE) return 'model_invalid_response';
+    if (error.message === 'Invalid structured review result') return 'invalid_structured_output';
+    return 'model_permanent_error';
+  }
+  if (error instanceof Error) {
+    if (error.message === UNAVAILABLE) return 'model_unavailable';
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return 'model_timeout';
+  }
+  return 'model_unavailable';
+}
 
 /** Only a literal numeric loopback HTTP origin, without a path, query or fragment. */
 export function validateReviewLoopbackOrigin(url: string): string {
@@ -76,7 +93,7 @@ function decodeResponse(buffer: Buffer | null): unknown {
       // Never retain parser diagnostics containing the model's response.
     }
   }
-  throw new PermanentReviewError('Invalid local review model response');
+  throw new PermanentReviewError(INVALID_RESPONSE);
 }
 
 function createOpenAiReviewModel(options: {
@@ -128,7 +145,7 @@ function createOpenAiReviewModel(options: {
       if (response.status === 408 || response.status === 429 || response.status >= 500) {
         throw new Error(UNAVAILABLE);
       }
-      throw new PermanentReviewError('Local review model rejected request');
+      throw new PermanentReviewError(REJECTED);
     }
 
     let buffer: Buffer | null;

@@ -3,57 +3,130 @@
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--rail);
   font-size: 13px;
 }
-.focus-guide-offer p { margin: 0 0 8px; }
-.focus-guide-dialog {
-  width: min(520px, calc(100% - 24px));
-  max-height: calc(100% - 24px);
-  padding: 0;
-  overflow: auto;
+.focus-guide-offer p { margin: 0 0 8px; font-weight: 500; }
+.focus-guide-offer button { font-size: 13px; white-space: normal; }
+
+.focus-guide-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  pointer-events: auto;
+}
+.focus-guide-overlay[hidden] { display: none !important; }
+
+.guide-spotlight-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+}
+
+.guide-spotlight-ring {
+  position: fixed;
+  border-radius: var(--radius-md);
+  border: 2px solid var(--accent);
+  box-shadow:
+    0 0 0 9999px var(--backdrop),
+    0 0 0 4px var(--accent-soft);
+  pointer-events: none;
+  transition: top 200ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              left 200ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              width 200ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              height 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.guide-spotlight-card {
+  position: fixed;
+  z-index: 9001;
+  padding: 16px 18px 14px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
-  color: var(--ink);
   background: var(--surface);
+  color: var(--ink);
   box-shadow: var(--elevated-shadow);
-  font-size: 13px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
+  transition: top 200ms cubic-bezier(0.2, 0.8, 0.2, 1),
+              left 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-.focus-guide-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(4px); }
-.focus-guide-heading {
+
+.guide-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--glass-chrome-bg);
+  margin-bottom: 8px;
 }
-.focus-guide-heading h2 { font-size: 15px; font-weight: 650; margin: 0; }
-.focus-guide-body { padding: 4px 16px 14px; }
-.focus-guide-body section {
-  margin-top: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+
+.guide-step-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.guide-step-counter {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.guide-spotlight-card h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
+.guide-spotlight-card p {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.guide-progress {
+  height: 3px;
+  border-radius: 999px;
   background: var(--rail);
+  overflow: hidden;
+  margin-bottom: 12px;
 }
-.focus-guide-body h3 { font-size: 13.5px; font-weight: 600; margin: 0 0 6px; }
-.focus-guide-body .row { gap: 6px; }
-.focus-guide-dialog button, .focus-guide-offer button { font-size: 13px; white-space: normal; }
-.focus-guide-signal { padding: 8px 0; }
-.focus-guide-signal meter { width: min(170px, 100%); }
-.focus-guide-signal p { margin: 3px 0 0; }
-.focus-guide-signal[data-state="lost"] { color: var(--warn); }
-.focus-guide-question { color: var(--accent); font-weight: 500; }
-.focus-guide-answer { border-top: 1px solid var(--line); padding-top: 8px; }
-.focus-guide-answer h4 { color: var(--muted); font-size: 12px; font-weight: 600; margin: 0; }
-.focus-guide-answer p { margin: 4px 0 10px; }
-.focus-guide-actions { padding: 12px 16px; border-top: 1px solid var(--line); background: var(--glass-footer-bg); }
-.focus-guide-dialog :focus-visible, .focus-guide-offer :focus-visible {
+.guide-progress i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 200ms ease;
+}
+
+.guide-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.guide-card-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.guide-spotlight-card button {
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+}
+
+.focus-guide-overlay :focus-visible, .focus-guide-offer :focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }

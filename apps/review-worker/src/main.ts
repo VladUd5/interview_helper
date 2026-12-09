@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { ReviewWorkerClient } from './client.js';
 import { createDirectReviewTransport } from './direct-http.js';
 import { createLocalReviewModel, createRemoteReviewModel, validateReviewLoopbackOrigin } from './local-model.js';
-import { createReviewGenerator } from './model-generator.js';
-import { EvidenceReviewWorker } from './worker.js';
+import { createReviewGenerator, createReviewV2Generator } from './model-generator.js';
+import { EvidenceReviewWorker, createReviewWorker } from './worker.js';
 
 const stop = new AbortController();
 const stopWorker = () => stop.abort();
@@ -18,6 +19,18 @@ try {
   const idlePollMs = pollRaw ? Number(pollRaw) : undefined;
   if (pollRaw && (!Number.isInteger(idlePollMs) || idlePollMs! < 100 || idlePollMs! > 60_000)) {
     throw new Error('Invalid REVIEW_POLL_MS');
+  }
+
+  const protocolRaw = process.env.REVIEW_PROTOCOL_VERSION?.trim();
+  const protocolVersion = protocolRaw === '1' ? 1 : !protocolRaw || protocolRaw === '2' ? 2 : null;
+  if (protocolVersion === null) {
+    throw new Error('Invalid REVIEW_PROTOCOL_VERSION');
+  }
+
+  const workerIdRaw = process.env.REVIEW_WORKER_ID?.trim();
+  const workerId = workerIdRaw || `review-worker-${process.pid}-${randomUUID().slice(0, 8)}`;
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(workerId)) {
+    throw new Error('Invalid REVIEW_WORKER_ID');
   }
 
   const coreUrl = validateReviewLoopbackOrigin(process.env.REVIEW_CORE_URL ?? '');
@@ -39,11 +52,19 @@ try {
       });
     }
     const client = new ReviewWorkerClient({ coreUrl, secret: process.env.REVIEW_WORKER_SECRET ?? '', fetch: transport.fetch });
-    await new EvidenceReviewWorker({
-      client,
-      generate: createReviewGenerator(model),
-      ...(idlePollMs !== undefined ? { idlePollMs } : {}),
-    }).run(stop.signal);
+    const worker = protocolVersion === 2
+      ? createReviewWorker({
+        client,
+        generateV2: createReviewV2Generator(model),
+        workerId,
+        ...(idlePollMs !== undefined ? { idlePollMs } : {}),
+      })
+      : new EvidenceReviewWorker({
+        client,
+        generate: createReviewGenerator(model),
+        ...(idlePollMs !== undefined ? { idlePollMs } : {}),
+      });
+    await worker.run(stop.signal);
   } finally {
     await transport.close();
   }

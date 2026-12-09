@@ -1,4 +1,4 @@
-const guidePreferenceKey = "replika.focus.guide.v1";
+const guidePreferenceKey = "replika.focus.guide.v2";
 let dismissedForRun = false;
 
 function wasDismissed(): boolean {
@@ -9,130 +9,281 @@ function wasDismissed(): boolean {
 function rememberDismissal(): void {
   dismissedForRun = true;
   try { localStorage.setItem(guidePreferenceKey, "true"); }
-  catch { /* Keep this non-sensitive preference in memory when storage is unavailable. */ }
+  catch { /* Keep non-sensitive preference in memory when storage is unavailable. */ }
 }
 
-/** A local demonstration only. The caller supplies labels of registered shortcuts. */
+interface TourStep {
+  selectors: string[];
+  title: string;
+  body: string;
+  badge: string;
+}
+
+function buildSteps(shortcuts: string[]): TourStep[] {
+  const shortcutHint = shortcuts.length
+    ? ` Активные сочетания: ${shortcuts.join(" · ")}.`
+    : " Сочетание сквозных кликов: Ctrl+Shift+X.";
+  return [
+    {
+      selectors: [".focus-meeting-actions", "#context-picker-row", ".focus-heading"],
+      badge: "Старт",
+      title: "Контекст и запуск встречи",
+      body: "Выберите нужный контекст (резюме, вакансия, заметки) и нажмите «Начать встречу». После старта откроются звук и живые подсказки.",
+    },
+    {
+      selectors: ["#audio-controls", "#auto", ".focus-toolbar"],
+      badge: "Звук и автоответ",
+      title: "Микрофон, системный звук и автоответы",
+      body: "Микрофон слышит вас, а «Системный звук» — собеседника. Кнопка с молнией включает автоответы на вопросы собеседника без дополнительных нейросетей.",
+    },
+    {
+      selectors: [".protection-indicator"],
+      badge: "Приватность",
+      title: "Защита от захвата экрана",
+      body: "Индикатор проверяет сокрытие окна на уровне X11 каждые 250 мс. Пока он активен, окно не видно на записи и при демонстрации экрана.",
+    },
+    {
+      selectors: ["#open-settings"],
+      badge: "Настройки",
+      title: "Модели, оформление и сквозные клики",
+      body: `В настройках выбираются модели ответов, прозрачность фона, размер текста и сквозные клики.${shortcutHint}`,
+    },
+    {
+      selectors: ["#window-actions"],
+      badge: "Окно",
+      title: "Меню действий окна",
+      body: "Здесь можно развернуть окно, завершить текущую встречу или закрыть приложение.",
+    },
+    {
+      selectors: [".focus-footer", "#turn", ".focus-scroll"],
+      badge: "Ответы",
+      title: "Живые ответы и ручной запрос",
+      body: "Задавайте вопросы текстом или по снимку экрана — ответы приходят по словам в реальном времени и сохраняются в «Истории».",
+    },
+  ];
+}
+
+function findVisibleTarget(selectors: string[]): HTMLElement | null {
+  for (const selector of selectors) {
+    const el = document.querySelector<HTMLElement>(selector);
+    if (!el || el.hidden) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 4 && rect.height > 4) return el;
+  }
+  return null;
+}
+
+let activeGuideCleanup: (() => void) | undefined;
+let activeGuideAutoOpen: (() => void) | undefined;
+
+export function closeActiveFocusGuide(): void {
+  activeGuideCleanup?.();
+  activeGuideCleanup = undefined;
+  activeGuideAutoOpen = undefined;
+}
+
+export function maybeAutoOpenFocusGuide(): void {
+  activeGuideAutoOpen?.();
+}
+
+/** Interactive first-run spotlight tour + replay from Settings. */
 export function bindFocusGuide(
   offer: HTMLElement,
   replay: HTMLElement,
   getShortcuts: () => string[],
   returnFocus: () => HTMLElement,
 ): void {
+  closeActiveFocusGuide();
   offer.classList.add("focus-guide-offer");
   offer.innerHTML = `
-    <p>Короткий гайд по работе с «Фокусом»</p>
+    <p>Короткий интерактивный гид по «Фокусу»</p>
     <div class="row">
-      <button id="open-focus-guide" type="button">Открыть гайд</button>
+      <button id="open-focus-guide" class="primary" type="button">Показать подсказки</button>
       <button id="skip-focus-guide" class="quiet" type="button">Пропустить</button>
     </div>`;
   offer.hidden = wasDismissed();
 
-  const dialog = document.createElement("dialog");
-  dialog.id = "focus-guide-dialog";
-  dialog.className = "focus-guide-dialog";
-  dialog.setAttribute("aria-labelledby", "focus-guide-title");
-  dialog.setAttribute("aria-describedby", "focus-guide-description");
-  dialog.innerHTML = `
-    <header class="focus-guide-heading">
-      <h2 id="focus-guide-title">Знакомство с «Фокусом»</h2>
-      <button id="close-focus-guide" class="quiet" type="button">Закрыть</button>
-    </header>
-    <div class="focus-guide-body">
-      <p id="focus-guide-description" class="muted">Учебный пример: встреча не создаётся, микрофон и захват экрана не включаются.</p>
-      <section aria-labelledby="guide-signal-heading">
-        <h3 id="guide-signal-heading">1. Различайте состояния звука</h3>
-        <p>Переключите пример и сравните состояния. Это не проверка вашего устройства.</p>
-        <div class="row" role="group" aria-label="Учебные состояния звука">
-          <button id="guide-silence" type="button" aria-pressed="true">Тишина</button>
-          <button id="guide-signal-toggle" type="button" aria-pressed="false">Показать пример сигнала</button>
-          <button id="guide-source-lost" type="button" aria-pressed="false">Потеря источника</button>
-        </div>
-        <div class="focus-guide-signal" data-state="silence">
-          <meter id="guide-signal-level" min="0" max="1" value="0" aria-label="Учебный уровень звука"></meter>
-          <p id="guide-signal-status" role="status">Тишина — источник доступен, сигнала сейчас нет.</p>
-        </div>
-      </section>
-      <section aria-labelledby="guide-answer-heading">
-        <h3 id="guide-answer-heading">2. Найдите короткий и полный ответы</h3>
-        <p class="focus-guide-question">Пример вопроса: «Как вы нашли причину задержки?»</p>
-        <div class="focus-guide-answer">
-          <h4>Короткий ответ</h4>
-          <p>Сначала измерили время на каждом шаге, затем проверили самый медленный.</p>
-        </div>
-        <div class="focus-guide-answer">
-          <h4>Полный ответ</h4>
-          <p>Разделите путь запроса на этапы: сеть, обработка и обращение к данным. Сравните замеры обычного и медленного запроса. Проверьте гипотезу на самом долгом этапе и повторите замер после изменения.</p>
-        </div>
-        <p class="muted">Одна мысль для быстрого ответа — сверху, объяснение — сразу под ней. Ничего раскрывать не нужно.</p>
-      </section>
-      <section aria-labelledby="guide-shortcuts-heading">
-        <h3 id="guide-shortcuts-heading">3. Подсказки сочетаний</h3>
-        <ul id="guide-shortcuts"></ul>
-        <p id="guide-shortcuts-empty" class="muted" hidden>Сейчас нет зарегистрированных сочетаний. Пользуйтесь кнопками интерфейса.</p>
-        <p class="muted">Tab и Shift+Tab перемещают фокус, Enter или пробел нажимают кнопку. Esc закрывает гайд без завершения.</p>
-      </section>
-    </div>
-    <footer class="focus-guide-actions row">
-      <button id="complete-focus-guide" class="primary" type="button">Завершить гайд</button>
-      <button id="skip-guide-dialog" class="quiet" type="button">Пропустить</button>
-    </footer>`;
-  // Keep replay available even when the first-run offer (or its slot) is hidden.
-  (offer.closest(".focus") ?? offer.parentElement)?.append(dialog);
+  const existing = document.getElementById("focus-guide-overlay");
+  existing?.remove();
 
-  const find = <T extends HTMLElement>(id: string) => dialog.querySelector<T>(`#${id}`)!;
-  const signalButtons = ["guide-silence", "guide-signal-toggle", "guide-source-lost"];
-  const signalStates = ["silence", "signal", "lost"];
-  const signalLabels = [
-    "Тишина — источник доступен, сигнала сейчас нет.",
-    "Есть сигнал — учебный уровень звука показан на шкале.",
-    "Источник потерян — это не тишина. Во встрече выберите другой источник звука.",
-  ];
-  function showSignal(index: number): void {
-    signalButtons.forEach((id, current) => find(id).setAttribute("aria-pressed", String(index === current)));
-    find<HTMLMeterElement>("guide-signal-level").value = index === 1 ? 0.65 : 0;
-    find("guide-signal-status").textContent = signalLabels[index];
-    dialog.querySelector<HTMLElement>(".focus-guide-signal")!.dataset.state = signalStates[index];
-  }
-  signalButtons.forEach((id, index) => find(id).addEventListener("click", () => showSignal(index)));
+  const overlay = document.createElement("div");
+  overlay.id = "focus-guide-overlay";
+  overlay.className = "focus-guide-overlay";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-labelledby", "guide-step-title");
+  overlay.hidden = true;
+  overlay.innerHTML = `
+    <div class="guide-spotlight-backdrop" aria-hidden="true"></div>
+    <div class="guide-spotlight-ring" aria-hidden="true"></div>
+    <div class="guide-spotlight-card">
+      <div class="guide-card-top">
+        <span id="guide-step-badge" class="guide-step-badge"></span>
+        <span id="guide-step-counter" class="guide-step-counter"></span>
+      </div>
+      <h2 id="guide-step-title"></h2>
+      <p id="guide-step-body"></p>
+      <div class="guide-progress" aria-hidden="true"><i id="guide-progress-fill"></i></div>
+      <div class="guide-card-actions">
+        <button id="guide-skip" class="quiet" type="button">Пропустить</button>
+        <div class="guide-card-nav">
+          <button id="guide-prev" class="quiet" type="button">Назад</button>
+          <button id="guide-next" class="primary" type="button">Далее</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.append(overlay);
 
+  const ring = overlay.querySelector<HTMLElement>(".guide-spotlight-ring")!;
+  const backdrop = overlay.querySelector<HTMLElement>(".guide-spotlight-backdrop")!;
+  const card = overlay.querySelector<HTMLElement>(".guide-spotlight-card")!;
+  const badgeEl = overlay.querySelector<HTMLElement>("#guide-step-badge")!;
+  const counterEl = overlay.querySelector<HTMLElement>("#guide-step-counter")!;
+  const titleEl = overlay.querySelector<HTMLElement>("#guide-step-title")!;
+  const bodyEl = overlay.querySelector<HTMLElement>("#guide-step-body")!;
+  const progressFill = overlay.querySelector<HTMLElement>("#guide-progress-fill")!;
+  const prevBtn = overlay.querySelector<HTMLButtonElement>("#guide-prev")!;
+  const nextBtn = overlay.querySelector<HTMLButtonElement>("#guide-next")!;
+  const skipBtn = overlay.querySelector<HTMLButtonElement>("#guide-skip")!;
+
+  let activeSteps: { step: TourStep; target: HTMLElement | null }[] = [];
+  let index = 0;
+  let openState = false;
   let opener: HTMLElement | undefined;
-  function open(source: HTMLElement): void {
-    if (dialog.open) return;
+
+  function positionStep(): void {
+    const current = activeSteps[index];
+    if (!current) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const target = current.target?.isConnected ? current.target : findVisibleTarget(current.step.selectors);
+    if (target) {
+      const r = target.getBoundingClientRect();
+      const pad = 6;
+      const left = Math.max(4, r.left - pad);
+      const top = Math.max(4, r.top - pad);
+      const width = Math.min(vw - left - 4, r.width + pad * 2);
+      const height = Math.min(vh - top - 4, r.height + pad * 2);
+      ring.hidden = false;
+      backdrop.hidden = true;
+      ring.style.left = `${left}px`;
+      ring.style.top = `${top}px`;
+      ring.style.width = `${width}px`;
+      ring.style.height = `${height}px`;
+
+      const cardWidth = Math.min(340, vw - 24);
+      card.style.width = `${cardWidth}px`;
+      const cardRect = card.getBoundingClientRect();
+      const cardHeight = cardRect.height || 185;
+      const spaceBelow = vh - (top + height) - 12;
+      const placeBelow = spaceBelow >= cardHeight || top < cardHeight + 12;
+      const cardTop = placeBelow
+        ? Math.min(vh - cardHeight - 12, top + height + 10)
+        : Math.max(12, top - cardHeight - 10);
+      const cardLeft = Math.max(12, Math.min(vw - cardWidth - 12, left));
+      card.style.top = `${cardTop}px`;
+      card.style.left = `${cardLeft}px`;
+    } else {
+      ring.hidden = true;
+      backdrop.hidden = false;
+      const cardWidth = Math.min(340, vw - 24);
+      card.style.width = `${cardWidth}px`;
+      card.style.left = `${Math.max(12, (vw - cardWidth) / 2)}px`;
+      card.style.top = `${Math.max(24, (vh - 200) / 2)}px`;
+    }
+  }
+
+  function renderStep(): void {
+    const current = activeSteps[index];
+    if (!current) { close(true); return; }
+    badgeEl.textContent = current.step.badge;
+    counterEl.textContent = `${index + 1} / ${activeSteps.length}`;
+    titleEl.textContent = current.step.title;
+    bodyEl.textContent = current.step.body;
+    progressFill.style.width = `${Math.round(((index + 1) / activeSteps.length) * 100)}%`;
+    prevBtn.hidden = index === 0;
+    nextBtn.textContent = index === activeSteps.length - 1 ? "Готово" : "Далее";
+    positionStep();
+  }
+
+  const onResize = () => { if (openState) positionStep(); };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!openState) return;
+    if (event.key === "Escape") { event.preventDefault(); close(true); }
+    else if (event.key === "ArrowRight") { event.preventDefault(); advance(); }
+    else if (event.key === "ArrowLeft" && index > 0) { event.preventDefault(); index--; renderStep(); }
+  };
+
+  function open(source?: HTMLElement): void {
+    if (openState) return;
+    // Close Settings dialog if replaying from Settings so the spotlight can highlight the main workspace.
+    const settingsDialog = document.getElementById("focus-settings") as HTMLDialogElement | null;
+    if (settingsDialog?.open) settingsDialog.close();
     opener = source;
-    showSignal(0);
-    const shortcuts = getShortcuts();
-    find("guide-shortcuts").replaceChildren(...shortcuts.map(label => {
-      const item = document.createElement("li");
-      item.textContent = label;
-      return item;
-    }));
-    find("guide-shortcuts").hidden = shortcuts.length === 0;
-    find("guide-shortcuts-empty").hidden = shortcuts.length !== 0;
-    dialog.showModal();
-    find("guide-signal-toggle").focus();
+    const steps = buildSteps(getShortcuts());
+    const resolved = steps
+      .map(step => ({ step, target: findVisibleTarget(step.selectors) }))
+      .filter(item => item.target !== null);
+    activeSteps = resolved.length ? resolved : steps.map(step => ({ step, target: null }));
+    index = 0;
+    openState = true;
+    overlay.hidden = false;
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown, true);
+    renderStep();
+    nextBtn.focus();
   }
-  function dismiss(): void {
-    rememberDismissal();
-    offer.hidden = true;
-    if (dialog.open) dialog.close();
-    else returnFocus().focus();
-  }
-  dialog.addEventListener("close", () => {
-    if (!dialog.isConnected) return;
-    // A replay is stacked over Settings; return there without closing it.
+
+  function close(markDone: boolean): void {
+    if (!openState && !markDone) return;
+    openState = false;
+    overlay.hidden = true;
+    window.removeEventListener("resize", onResize);
+    window.removeEventListener("keydown", onKeyDown, true);
+    if (markDone) {
+      rememberDismissal();
+      offer.hidden = true;
+    }
     const target = opener?.isConnected && opener.getClientRects().length > 0 ? opener : returnFocus();
-    target.focus();
-  });
-  find("close-focus-guide").addEventListener("click", () => dialog.close());
-  find("complete-focus-guide").addEventListener("click", dismiss);
-  find("skip-guide-dialog").addEventListener("click", dismiss);
+    target?.focus();
+  }
+
+  function advance(): void {
+    if (index < activeSteps.length - 1) { index++; renderStep(); }
+    else close(true);
+  }
+
+  prevBtn.addEventListener("click", () => { if (index > 0) { index--; renderStep(); } });
+  nextBtn.addEventListener("click", advance);
+  skipBtn.addEventListener("click", () => close(true));
   offer.querySelector<HTMLElement>("#open-focus-guide")!.addEventListener("click", event => {
     open(event.currentTarget as HTMLElement);
   });
-  offer.querySelector("#skip-focus-guide")!.addEventListener("click", dismiss);
+  offer.querySelector<HTMLElement>("#skip-focus-guide")!.addEventListener("click", () => close(true));
   replay.addEventListener("click", event => {
     event.preventDefault();
     open(replay);
   });
+
+  let disposed = false;
+  let autoTriggered = false;
+  activeGuideCleanup = () => {
+    disposed = true;
+    openState = false;
+    window.removeEventListener("resize", onResize);
+    window.removeEventListener("keydown", onKeyDown, true);
+    overlay.remove();
+  };
+
+  activeGuideAutoOpen = () => {
+    if (autoTriggered || disposed || wasDismissed()) return;
+    if (!offer.isConnected || offer.closest("[hidden]") || document.querySelector("dialog[open]")) return;
+    autoTriggered = true;
+    requestAnimationFrame(() => {
+      if (!disposed && !wasDismissed() && offer.isConnected && !offer.closest("[hidden]") && !document.querySelector("dialog[open]")) {
+        open();
+      }
+    });
+  };
+  activeGuideAutoOpen();
 }

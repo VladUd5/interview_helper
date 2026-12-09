@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AnswerMarks, AnswerOutcome, AnswerSection, AnswerSectionName, RequestKind } from '@ia/shared';
 import type { EngineConfig } from '../config.js';
 import { EngineError, type AnswerChunkMetadata, type AnswerReader, type AnswerReaderOptions } from './engine.js';
+import { splitStreamingDelta } from './generation.js';
 
 export type TurnState = 'preparing' | 'announced' | 'streaming' | 'finished';
 
@@ -87,7 +88,9 @@ export class Turn {
         if (chunk.text) this.deliver(reader, chunk.text, false, chunk.metadata);
         else reader.put('', false, chunk.metadata);
       }
-    } else this.deliver(reader, this.text);
+    } else {
+      for (const part of splitStreamingDelta(this.text)) this.deliver(reader, part);
+    }
     if (this.state === 'finished') {
       // a finished answer reaches the reader in one piece: delivery ends no earlier than it began
       const first = this.marks.clientFirst;

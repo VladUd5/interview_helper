@@ -149,18 +149,79 @@ async function main() {
       finally { await lock.close(); await unlink(lockPath); }
     }
   }
-  const report = { source: options.live ? 'live-benchmark' : 'offline-fixture', measuredAt: new Date().toISOString(),
-    timingBoundary: options.live ? 'benchmark-process PCM dispatch → STT (including close drain) → visible LLM content; not desktop' : 'no latency simulated',
-    speechDelayMs: 80, fixtureProvenance: 'Synthetic eSpeak NG speech; no human recordings. Not representative of natural accents.',
-    externalInvoiceCap: false, blocker, billing, samples, aggregate: summarize(samples) };
-  const headings = 'Group | Samples | Failures | TTFT p50/p95 (ms) | STT first word / stable p50 (ms) | WER p50 | Notes';
-  const md = ['# Model benchmark', '', `Source: ${report.source}. ${report.timingBoundary}. ${report.fixtureProvenance}`,
-    '', headings, '--- | ---: | ---: | --- | --- | --- | ---',
-    ...report.aggregate.map((row) => [row.group, row.n, row.errors,
+  const summarized = summarize(samples).map((row) => {
+    const successCount = row.n - row.errors;
+    const exploratory = successCount < 30;
+    const qToAnswer = row.metrics.answerAfterQuestionMs;
+    const sloStatus = !options.live || !qToAnswer || qToAnswer.n === 0
+      ? 'not_measured'
+      : exploratory
+        ? 'exploratory'
+        : (qToAnswer.p50 !== null && qToAnswer.p50 <= 1500 && qToAnswer.p95 !== null && qToAnswer.p95 <= 3000)
+          ? 'met'
+          : 'unmet';
+    return {
+      ...row,
+      totalAttempts: row.n,
+      successCount,
+      failureCount: row.errors,
+      successRate: row.n > 0 ? Number((successCount / row.n).toFixed(4)) : 0,
+      exploratory,
+      sloTargets: {
+        answerAfterQuestionMs: { p50Ms: 1500, p95Ms: 3000, status: sloStatus },
+      },
+    };
+  });
+  const report = {
+    source: options.live ? 'live-benchmark' : 'offline-fixture',
+    measuredAt: new Date().toISOString(),
+    timingBoundary: options.live
+      ? 'benchmark-process PCM dispatch → STT (including close drain) → first visible LLM content; not desktop'
+      : 'no latency simulated',
+    metricBoundaries: {
+      providerRttMs: 'local monotonic WebSocket ping/pong or HTTP /models round-trip',
+      firstWordMs: 'local monotonic PCM dispatch → first nonempty STT transcript',
+      stableMs: 'local monotonic speech end → authoritative turn.end (CLI includes close drain)',
+      ttftMs: 'local monotonic LLM request dispatch → first nonempty visible content token (reasoning-only tokens excluded)',
+      answerAfterQuestionMs: 'local monotonic question speech end → first nonempty visible LLM content token',
+      configuredSpeechDelayMs: 'protocol parameter delay_ms=80, never treated as measured latency',
+    },
+    speechDelayMs: 80,
+    configuredSpeechDelayMs: 80,
+    configuredDelayIsMeasuredLatency: false,
+    reasoningTokensCountedAsVisible: false,
+    fixtureProvenance: 'Synthetic eSpeak NG speech; no human recordings. Not representative of natural accents.',
+    externalInvoiceCap: false,
+    blocker,
+    billing,
+    samples,
+    aggregate: summarized,
+  };
+  const headings = 'Group | Success / Total | Failures | TTFT p50/p95 (ms) | Q→Answer p50/p95 (ms) | STT first word / stable p50 (ms) | WER p50 | Notes';
+  const md = [
+    '# Model benchmark',
+    '',
+    `Measured at: ${report.measuredAt}. Source: ${report.source}.`,
+    `Timing boundary: ${report.timingBoundary}.`,
+    `Configured speech delay: 80 ms (protocol parameter, not measured latency). Reasoning-only tokens are never counted as visible answer.`,
+    `Fixtures: ${report.fixtureProvenance}`,
+    '',
+    headings,
+    '--- | ---: | ---: | --- | --- | --- | ---: | ---',
+    ...report.aggregate.map((row) => [
+      row.group,
+      `${row.successCount} / ${row.totalAttempts}`,
+      row.failureCount,
       `${row.metrics.ttftMs?.p50 ?? '—'} / ${row.metrics.ttftMs?.p95 ?? '—'}`,
+      `${row.metrics.answerAfterQuestionMs?.p50 ?? '—'} / ${row.metrics.answerAfterQuestionMs?.p95 ?? '—'}`,
       `${row.metrics.firstWordMs?.p50 ?? '—'} / ${row.metrics.stableMs?.p50 ?? '—'}`,
-      row.metrics.wer?.p50 ?? '—', 'p95 exploratory where N < 30'].join(' | ')),
-    '', 'See JSON for full metric counts, latency boundaries, and RUB estimates. External billing may differ.', ''].join('\n');
+      row.metrics.wer?.p50 ?? '—',
+      row.exploratory ? 'exploratory (N < 30)' : `SLO: ${row.sloTargets.answerAfterQuestionMs.status}`,
+    ].join(' | ')),
+    '',
+    'See JSON for full metric counts, latency boundaries, failure fractions, and RUB estimates. External billing may differ.',
+    '',
+  ].join('\n');
   await mkdir(outputDir, { recursive: true, mode: 0o700 });
   const name = report.measuredAt.replace(/[:.]/g, '-') + '-' + process.pid;
   await writeFile(resolve(outputDir, name + '.json'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });

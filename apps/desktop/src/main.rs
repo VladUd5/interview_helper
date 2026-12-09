@@ -376,7 +376,7 @@ async fn operate(
                 (inner.clear_media(), None)
             }
             Err(error)
-                if matches!(error.code.as_str(), "runtime-unavailable" | "unauthorized")
+                if matches!(error.code.as_str(), "runtime-unavailable" | "unauthorized" | "forbidden")
                     && inner
                         .runtime
                         .as_ref()

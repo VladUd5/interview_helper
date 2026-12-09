@@ -1,12 +1,19 @@
-# Explicit MODELS-02 target overlay; compose with deploy/compose.yml and
-# deploy/beta/compose.yml only after authenticated Nexara readiness is verified.
+# Explicit MODELS-02 / FINAL-02 Nexara target overlay; compose with deploy/compose.yml
+# and deploy/beta/compose.yml only after authenticated Nexara readiness is verified.
 services:
   node:
     environment:
       SPEECH_PROVIDER: nexara
+      DEEPGRAM_API_KEY: ""
+      FAKE_SPEECH_SCRIPT: ""
+      REPLIKA_CODEX_BIN: ""
       NEXARA_API_KEY: ${NEXARA_API_KEY:?NEXARA_API_KEY is required for the MODELS-02 target}
-      NEXARA_DELAY_MS: "80"
+      NEXARA_DELAY_MS: ${NEXARA_DELAY_MS:-80}
       NEXARA_MAX_STREAMS: ${NEXARA_MAX_STREAMS:-8}
       LLM_FIRST_TOKEN_HARD_MS: ${LLM_FIRST_TOKEN_HARD_MS:-5000}
       LLM_FIRST_TOKEN_SOFT_MS: ${LLM_FIRST_TOKEN_SOFT_MS:-1500}
       RACE_ON_DEADLINE: "0"
+  core:
+    environment:
+      EXPECTED_SPEECH_PROVIDER: nexara
+      TARGET_CATALOG_FILE: config/catalog.nexara.yaml

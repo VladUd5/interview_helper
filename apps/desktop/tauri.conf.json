@@ -1,10 +1,10 @@
 {
   "productName": "Replika",
   "mainBinaryName": "replika",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "identifier": "local.replika.desktop",
   "build": {
-    "beforeBuildCommand": "bash packaging/prepare.sh",
+    "beforeBuildCommand": "if [ -f packaging/prepare.sh ]; then bash packaging/prepare.sh; elif [ -f desktop/packaging/prepare.sh ]; then bash desktop/packaging/prepare.sh; else bash apps/desktop/packaging/prepare.sh; fi",
     "frontendDist": "web-build"
   },
   "app": {

@@ -16,12 +16,16 @@ JWT_PRIVATE_KEY=fixture
 NODE_ENV=development
 DEBUG_TEXT=1
 DEV_FIXED_CODE=000000
+FAKE_SPEECH_SCRIPT=/tmp/fake.json
+REPLIKA_CODEX_BIN=/usr/local/bin/codex
+DEEPGRAM_API_KEY=fixture-deepgram
 PROVIDER_OPENROUTER_KEY=fixture-openrouter
 PROVIDER_GETAPI_KEY=fixture-getapi
 PROVIDER_POLZA_KEY=fixture-polza
 PROVIDER_GETAPI_RU_KEY=fixture-getapi-ru
 NEXARA_API_KEY=fixture-nexara
 REVIEW_WORKER_SECRET=fixture-review
+RAG_EMBEDDING_API_KEY=fixture-rag-embed
 MAX_MEETINGS=40
 ENV
 compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-file "$work/env")
@@ -42,7 +46,11 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   }
   assert.equal(services.node.environment.MAX_MEETINGS, "5");
   assert.equal(services.node.environment.DEBUG_TEXT, "0");
+  assert.equal(services.node.environment.FAKE_SPEECH_SCRIPT, "");
+  assert.equal(services.node.environment.REPLIKA_CODEX_BIN, "");
   assert.equal(services.core.environment.NODE_ENV, "production");
+  assert.equal(services.core.environment.RAG_EMBEDDING_ENABLED, "false");
+  assert.equal(services.core.environment.RAG_EMBEDDING_API_KEY, "fixture-rag-embed");
   assert.equal(services.node.environment.PROVIDER_OPENROUTER_URL, "https://openrouter.ai/api/v1");
   assert.equal(services.node.environment.PROVIDER_OPENROUTER_KEY, "fixture-openrouter");
   assert.ok(!Object.hasOwn(services.core.environment, "PROVIDER_OPENROUTER_KEY"));
@@ -53,21 +61,27 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.equal(services.node.environment.PROVIDER_GETAPI_RU_URL, "https://api.getapi.ru/v1");
   assert.equal(services.node.environment.PROVIDER_GETAPI_RU_KEY, "fixture-getapi-ru");
   assert.equal(services.node.environment.SPEECH_PROVIDER, "deepgram");
-  assert.equal(services.node.environment.DEEPGRAM_API_KEY, "");
+  assert.equal(services.node.environment.DEEPGRAM_API_KEY, "fixture-deepgram");
   for (const service of [services.core, services.db, services.proxy]) {
-    for (const key of ["PROVIDER_GETAPI_KEY", "PROVIDER_POLZA_KEY", "PROVIDER_GETAPI_RU_KEY", "NEXARA_API_KEY"]) {
+    for (const key of ["PROVIDER_GETAPI_KEY", "PROVIDER_POLZA_KEY", "PROVIDER_GETAPI_RU_KEY", "NEXARA_API_KEY", "DEEPGRAM_API_KEY"]) {
+      assert.ok(!Object.hasOwn(service.environment ?? {}, key));
+    }
+  }
+  for (const service of [services.node, services["review-worker"], services.db, services.proxy]) {
+    for (const key of ["RAG_EMBEDDING_API_KEY", "RAG_EMBEDDING_ENABLED", "RAG_EMBEDDING_URL"]) {
       assert.ok(!Object.hasOwn(service.environment ?? {}, key));
     }
   }
   assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
   assert.equal(services["review-worker"].network_mode, "service:core");
+  assert.equal(services["review-worker"].depends_on?.core?.condition, "service_healthy");
   assert.equal(services["review-worker"].environment.REVIEW_CORE_URL, "http://127.0.0.1:8090");
   assert.equal(services["review-worker"].environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.equal(services["review-worker"].environment.REVIEW_CONCURRENCY, "1");
   assert.equal(services["review-worker"].environment.REVIEW_MODEL_URL, "https://api.getapi.trade/v1");
   assert.equal(services["review-worker"].environment.REVIEW_MODEL_API_KEY, "fixture-getapi");
-  for (const forbidden of ["DATABASE_URL", "NODE_SECRET", "JWT_PRIVATE_KEY", "NEXARA_API_KEY"]) {
+  for (const forbidden of ["DATABASE_URL", "NODE_SECRET", "JWT_PRIVATE_KEY", "NEXARA_API_KEY", "RAG_EMBEDDING_API_KEY"]) {
     assert.ok(!Object.hasOwn(services["review-worker"].environment ?? {}, forbidden));
   }
   assert.ok(!Object.hasOwn(services.core.environment, "REVIEW_MODEL_API_KEY"));
@@ -83,13 +97,23 @@ target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml 
   const { services } = JSON.parse(readFileSync(0, "utf8"));
   const env = services.node.environment;
   assert.equal(env.SPEECH_PROVIDER, "nexara");
+  assert.equal(env.DEEPGRAM_API_KEY, "");
+  assert.equal(env.FAKE_SPEECH_SCRIPT, "");
+  assert.equal(env.REPLIKA_CODEX_BIN, "");
   assert.equal(env.NEXARA_API_KEY, "fixture-nexara");
   assert.equal(env.NEXARA_DELAY_MS, "80");
   assert.equal(env.LLM_FIRST_TOKEN_HARD_MS, "5000");
   assert.equal(env.LLM_FIRST_TOKEN_SOFT_MS, "1500");
   assert.equal(env.RACE_ON_DEADLINE, "0");
-  for (const service of [services.core, services.db, services.proxy]) {
+  assert.equal(services.core.environment.EXPECTED_SPEECH_PROVIDER, "nexara");
+  assert.equal(services.core.environment.TARGET_CATALOG_FILE, "config/catalog.nexara.yaml");
+  assert.equal(services.core.environment.RAG_EMBEDDING_ENABLED, "false");
+  assert.equal(services.core.environment.RAG_EMBEDDING_API_KEY, "fixture-rag-embed");
+  for (const service of [services.core, services.db, services.proxy, services["review-worker"]]) {
     assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEY"));
+  }
+  for (const service of [services.node, services["review-worker"], services.db, services.proxy]) {
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "RAG_EMBEDDING_API_KEY"));
   }
 '
 if NEXARA_API_KEY='' "${target_compose[@]}" config --quiet 2> "$work/nexara-error"; then
@@ -97,6 +121,58 @@ if NEXARA_API_KEY='' "${target_compose[@]}" config --quiet 2> "$work/nexara-erro
   exit 1
 fi
 rg -q 'NEXARA_API_KEY' "$work/nexara-error"
+# Verify Caddy routing does not widen to internal/health/metrics or DB endpoints.
+if rg -q '/internal|/healthz|/metrics|5432' deploy/beta/Caddyfile; then
+  printf '%s\n' 'Caddyfile exposed an internal endpoint.' >&2
+  exit 1
+fi
+# Offline catalog preflight via Admin CLI (no DB, no secrets).
+env -i PATH="$PATH" HOME="$HOME" \
+  node --conditions=development --import tsx apps/core/src/cli.ts \
+  catalog sync config/catalog.nexara.yaml --dry-run --offline --target-nexara --delay-ms 80 --speech-provider nexara \
+  > "$work/catalog-preflight.out"
+rg -q 'nexara-realtime \(nexara, 80 мс\)' "$work/catalog-preflight.out"
+if env -i PATH="$PATH" HOME="$HOME" \
+  node --conditions=development --import tsx apps/core/src/cli.ts \
+  catalog sync config/catalog.nexara.yaml --dry-run --offline --target-nexara --delay-ms 120 --speech-provider nexara \
+  2> "$work/catalog-delay.err"; then
+  printf '%s\n' 'Catalog preflight accepted non-80 Nexara delay.' >&2
+  exit 1
+fi
+if env -i PATH="$PATH" HOME="$HOME" \
+  node --conditions=development --import tsx apps/core/src/cli.ts \
+  catalog sync config/catalog.dev.yaml --dry-run --offline --target-nexara \
+  2> "$work/catalog-dev.err"; then
+  printf '%s\n' 'Catalog preflight accepted fake dev catalog for Nexara target.' >&2
+  exit 1
+fi
+
+# Offline deploy-remote.sh --dry-run validation (stub ssh/scp to prove VPS is never touched).
+mkdir -p "$work/no-ssh-bin"
+cat > "$work/no-ssh-bin/ssh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' 'ERROR: ssh must never be called in --dry-run mode' >&2
+exit 99
+SH
+cp "$work/no-ssh-bin/ssh" "$work/no-ssh-bin/scp"
+chmod +x "$work/no-ssh-bin/ssh" "$work/no-ssh-bin/scp"
+PATH="$work/no-ssh-bin:$PATH" \
+  NEXARA_API_KEY="SENTINEL_SECRET_DO_NOT_LEAK" \
+  RAG_EMBEDDING_API_KEY="SENTINEL_RAG_SECRET_DO_NOT_LEAK" \
+  DRY_RUN=1 \
+  deploy/beta/deploy-remote.sh all --sync-catalog > "$work/deploy-dryrun.out" 2>&1
+rg -q 'tarball audit ok' "$work/deploy-dryrun.out"
+rg -q 'DRY RUN complete' "$work/deploy-dryrun.out"
+if rg -q 'SENTINEL_SECRET_DO_NOT_LEAK|SENTINEL_RAG_SECRET_DO_NOT_LEAK' "$work/deploy-dryrun.out"; then
+  printf '%s\n' 'deploy-remote.sh --dry-run leaked secrets to output.' >&2
+  exit 1
+fi
+if PATH="$work/no-ssh-bin:$PATH" NEXARA_DELAY_MS=120 DRY_RUN=1 deploy/beta/deploy-remote.sh all --sync-catalog > "$work/deploy-delay.out" 2>&1; then
+  printf '%s\n' 'deploy-remote.sh accepted non-80 NEXARA_DELAY_MS.' >&2
+  exit 1
+fi
+PATH="$work/no-ssh-bin:$PATH" deploy/beta/deploy-remote.sh rollback --dry-run > "$work/deploy-rollback-dryrun.out" 2>&1
+rg -q 'DRY RUN complete' "$work/deploy-rollback-dryrun.out"
 BETA_CADDYFILE=./beta/Caddyfile.bootstrap "${compose[@]}" config | rg -q 'source: .*/beta/Caddyfile.bootstrap$'
 if BETA_NODE_SHA256='' "${compose[@]}" config --quiet 2> "$work/config-error"; then
   printf '%s\n' 'Missing image digest was accepted.' >&2

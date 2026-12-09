@@ -1,3 +1,6 @@
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { NativeClient, NativeRequestError, type NativeConnectionOptions, type NativeMeetingRef,
   type NativeSessionScope, type NativeSessionAnswer } from '../../../tools/testclient/src/native.js';
 import { linuxAvailableSources, linuxAudioLevel, streamLinuxAudio } from '../../../tools/testclient/src/linux-capture.js';
@@ -18,6 +21,16 @@ const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const INPUT_MAX_BYTES = 8 * 1024 * 1024;
 const ANSWER_REPLAY_MAX_CHARS = 256 * 1024;
 const ANSWER_REPLAY_MAX_FRAMES = 4096;
+const SESSION_TTL_MS = 10 * 86_400_000;
+type SavedSession = { email: string; token: string; expiresAt: number };
+
+function resolveSessionPath(env: NodeJS.ProcessEnv): string | null {
+  if (env.REPLIKA_DISABLE_SESSION_STORE === '1') return null;
+  if (env.REPLIKA_SESSION_PATH?.trim()) return env.REPLIKA_SESSION_PATH.trim();
+  if (env.VITEST || env.NODE_ENV === 'test') return null;
+  const base = env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config');
+  return join(base, 'replika', 'session.json');
+}
 function channel(value: unknown): AudioChannel {
   if (value !== 'microphone' && value !== 'system') throw new PublicError('invalid', 'Выберите аудиоканал.');
   return value;
@@ -94,8 +107,10 @@ export class DesktopRuntime {
   private readonly levels = new Map<AudioChannel, { stop: AbortController; task: Promise<{ rms: number; peak: number }> }>();
   private readonly api: AccountApi;
   private readonly connection: NativeConnectionOptions;
+  private readonly sessionPath: string | null;
 
   constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
+    this.sessionPath = resolveSessionPath(env);
     if (betaHost) {
       this.connection = { addr: `${betaHost}:443`, secure: true };
       this.api = new AccountApi(`https://${betaHost}`);
@@ -126,6 +141,43 @@ export class DesktopRuntime {
       this.emit({ id: request.id, event: 'error', value: publicFailure(
         pending.stop.signal.aborted || pending.generation !== this.generation ? new PublicError('cancelled', 'Операция отменена.') : error) });
     } finally { this.pending.delete(request.id); }
+  }
+
+  private async readSavedSession(): Promise<SavedSession | null> {
+    if (!this.sessionPath) return null;
+    try {
+      const raw = JSON.parse(await readFile(this.sessionPath, 'utf8')) as Partial<SavedSession>;
+      if (typeof raw.token !== 'string' || !raw.token || typeof raw.email !== 'string'
+        || typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt) || raw.expiresAt <= Date.now()) {
+        await this.clearSavedSession();
+        return null;
+      }
+      return { email: raw.email, token: raw.token, expiresAt: raw.expiresAt };
+    } catch { return null; }
+  }
+
+  private async saveSession(email: string, token: string, generation: number): Promise<void> {
+    if (!this.sessionPath) return;
+    const tmpPath = `${this.sessionPath}.${process.pid}.${generation}.tmp`;
+    try {
+      await mkdir(dirname(this.sessionPath), { recursive: true, mode: 0o700 });
+      const payload: SavedSession = { email, token, expiresAt: Date.now() + SESSION_TTL_MS };
+      await writeFile(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+      await chmod(tmpPath, 0o600);
+      if (!this.signedIn || this.stopped || generation !== this.generation) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        return;
+      }
+      await rename(tmpPath, this.sessionPath);
+    } catch {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      /* Never block login if local disk is read-only. */
+    }
+  }
+
+  private async clearSavedSession(): Promise<void> {
+    if (!this.sessionPath) return;
+    try { await rm(this.sessionPath, { force: true }); } catch { /* Ignore cleanup failure. */ }
   }
 
   private authenticate(): NativeClient {
@@ -177,9 +229,55 @@ export class DesktopRuntime {
       this.signedIn = false;
       this.client?.close(); this.client = undefined;
       await this.stopMedia();
+      if (op === 'sign-out') await this.clearSavedSession();
       if (op === 'shutdown') this.stopped = true;
       // Local sign-out deliberately does not mutate or close a server meeting.
       return { signedIn: false };
+    }
+    if (op === 'restore-session') {
+      if (this.signedIn) return { restored: true };
+      if (this.transition) return { restored: false };
+      this.transition = true;
+      try {
+        const saved = await this.readSavedSession();
+        if (!saved) return { restored: false };
+        const client = this.client ??= new NativeClient(this.connection);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await this.api.get('/desktop/v1/models', saved.token, pending.stop.signal);
+            this.check(pending);
+            client.restoreToken(saved.token);
+            this.signedIn = true;
+            return { restored: true, email: saved.email };
+          } catch (error) {
+            if (this.signedIn || pending.stop.signal.aborted || pending.generation !== this.generation) {
+              return { restored: false };
+            }
+            const authRejected = error instanceof PublicError && (error.code === 'unauthorized' || error.code === 'forbidden');
+            if (authRejected) {
+              client.close();
+              if (this.client === client) this.client = undefined;
+              await this.clearSavedSession();
+              return { restored: false };
+            }
+            if (attempt === 0) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, 1_500);
+                pending.stop.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+              });
+              if (!pending.stop.signal.aborted && !this.signedIn && pending.generation === this.generation) continue;
+            }
+            if (!this.signedIn && pending.generation === this.generation) {
+              client.close();
+              if (this.client === client) this.client = undefined;
+            }
+            return { restored: false };
+          }
+        }
+        return { restored: false };
+      } finally {
+        this.transition = false;
+      }
     }
     if (op === 'request-code' || op === 'confirm-code' || op === 'start' || op === 'end' || op === 'resume') {
       if (this.transition || (op === 'start' && this.modelWrite)) throw new PublicError('busy', 'Дождитесь завершения операции.');
@@ -200,6 +298,7 @@ export class DesktopRuntime {
             throw error;
           }
           this.signedIn = true;
+          await this.saveSession(email, client.getAccessToken(), pending.generation);
           return { signedIn: true };
         }
         const client = this.authenticate();
@@ -272,9 +371,20 @@ export class DesktopRuntime {
     if (op === 'history-summary') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + '/summary', client.getAccessToken(), pending.stop.signal);
     if (op === 'history-review' || op === 'history-review-request') {
       const path = '/desktop/v1/history/' + encodeHistoryId(args.meetingId) + '/review';
-      return op === 'history-review'
-        ? await this.api.get(path, client.getAccessToken(), pending.stop.signal)
-        : await this.api.post(path, client.getAccessToken(), pending.stop.signal);
+      if (op === 'history-review') {
+        return await this.api.get(path, client.getAccessToken(), pending.stop.signal);
+      }
+      const reviewBody: Record<string, unknown> = {};
+      if (typeof args.continuePartial === 'boolean') reviewBody.continuePartial = args.continuePartial;
+      if (typeof args.additionalChunks === 'number' && Number.isInteger(args.additionalChunks) && args.additionalChunks > 0) {
+        reviewBody.additionalChunks = args.additionalChunks;
+      }
+      return await this.api.post(
+        path,
+        client.getAccessToken(),
+        pending.stop.signal,
+        Object.keys(reviewBody).length > 0 ? reviewBody : undefined,
+      );
     }
     if (op === 'history-event') return await this.api.get('/desktop/v1/history/' + encodeHistoryId(args.meetingId)
       + '/events/' + encodeHistoryId(args.eventId), client.getAccessToken(), pending.stop.signal);
@@ -394,7 +504,7 @@ export class DesktopRuntime {
     const task = streamLinuxAudio({ sources: track === 'microphone' ? [sourceId, ''] : ['', sourceId],
       tracks: [track === 'microphone' ? AudioTrack.MICROPHONE : AudioTrack.SYSTEM],
       client: { openAudio: (_id, lane, onUtterance, abort) => client.openSessionAudio(session, lane, onUtterance, abort) },
-      meetingId: meeting.meetingId, signal, reconnect: false,
+      meetingId: meeting.meetingId, signal, reconnect: true,
       ready: () => emit({ kind: 'audio-ready', track }),
       level: (_lane, peak) => emit({ kind: 'audio-signal', track, peak }),
       utterance: ({ text }) => emit({ kind: 'utterance', text, track }),

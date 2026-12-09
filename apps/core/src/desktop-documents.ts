@@ -1,46 +1,48 @@
 import { CoreError, type DesktopDocumentFragment } from '@ia/shared';
 import type { Db } from './db.js';
+import {
+  type RetrievalMode,
+  type RetrievalOptions,
+  MAX_FRAGMENT_CHARS,
+  searchDesktopPinnedHybrid,
+} from './document-retrieval.js';
 
-const MAX_QUERY_TOKENS = 40;
-const MAX_FRAGMENTS = 4;
-const MAX_FRAGMENT_CHARS = 1200;
+export interface DesktopDocumentSearchResult {
+  fragments: DesktopDocumentFragment[];
+  mode: RetrievalMode;
+}
 
-/** Local lexical lookup, not a semantic/model search. Never reads mutable live fragment text.
- * Deletion is checked at retrieval time; content already sent to a provider cannot be recalled.
+/**
+ * Shared pinned hybrid lookup for desktop live meetings.
+ * Restricts candidate scope strictly to active owned meeting's pinned session_snapshot->'documents',
+ * verifies live document existence/digest/consent/model_key and exact pinned fragment text before using
+ * any 256-dim vector, and degrades cleanly to lexical within budget on timeout or missing semantic index.
+ * Never reads mutable live fragment text or newly uploaded unpinned documents.
  */
-export async function findDesktopDocumentFragments(db: Db, input: {
-  userId: string; meetingId: string; query: string;
-}): Promise<DesktopDocumentFragment[]> {
-  const tokens = [...new Set(input.query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])]
-    .filter((token) => token.length > 1).slice(0, MAX_QUERY_TOKENS);
-  if (tokens.length === 0) return [];
-  const client = await db.connect();
-  try {
-    await client.query('begin');
-    await client.query("set local statement_timeout = '100ms'");
-    const { rows } = await client.query<{ document_id: string; document_name: string; digest: string; ordinal: string; text: string }>(
-      `select d.id as document_id, left(coalesce(nullif(pinned->>'name', ''), 'Материал'), 200) as document_name,
-         d.digest, fragment->>'ordinal' as ordinal, left(fragment->>'text', $4) as text
-       from meetings m
-       cross join lateral jsonb_array_elements(coalesce(m.session_snapshot->'documents', '[]'::jsonb)) pinned
-       join documents d on d.id::text = pinned->>'id' and d.user_id = m.user_id
-         and d.digest = pinned->>'digest' and d.state = 'ready'
-       cross join lateral jsonb_array_elements(coalesce(pinned->'fragments', '[]'::jsonb)) fragment
-       cross join lateral (select count(*) as matches from unnest($3::text[]) as keywords(keyword)
-                           where strpos(lower(left(fragment->>'text', $4)), keywords.keyword) > 0) relevance
-       where m.id = $1 and m.user_id = $2 and m.state = 'active' and m.session_epoch is not null
-         and pinned->>'state' = 'ready' and length(fragment->>'text') > 0
-         and fragment->>'ordinal' ~ '^\\d+$' and relevance.matches > 0
-       order by relevance.matches desc, d.id, (fragment->>'ordinal')::integer limit $5`,
-      [input.meetingId, input.userId, tokens, MAX_FRAGMENT_CHARS, MAX_FRAGMENTS]);
-    await client.query('commit');
-    return rows.map((row) => ({ documentId: row.document_id, documentName: row.document_name,
-      documentVersion: row.digest, fragmentId: `${row.document_id}:${row.ordinal}`,
-      label: 'Передано модели', text: row.text }));
-  } catch (error) {
-    await client.query('rollback').catch(() => undefined);
-    throw error;
-  } finally { client.release(); }
+export async function searchDesktopDocuments(
+  db: Db,
+  input: { userId: string; meetingId: string; query: string },
+  options?: RetrievalOptions,
+): Promise<DesktopDocumentSearchResult> {
+  const { mode, candidates } = await searchDesktopPinnedHybrid(db, input, options);
+  const fragments: DesktopDocumentFragment[] = candidates.map((item) => ({
+    documentId: item.documentId,
+    documentName: item.documentName,
+    documentVersion: item.documentVersion ?? '',
+    fragmentId: `${item.documentId}:${item.ordinal}`,
+    label: 'Передано модели',
+    text: item.text,
+  }));
+  return { fragments, mode };
+}
+
+/** Backward-compatible desktop retrieval returning attributed pinned fragments only. */
+export async function findDesktopDocumentFragments(
+  db: Db,
+  input: { userId: string; meetingId: string; query: string },
+  options?: RetrievalOptions,
+): Promise<DesktopDocumentFragment[]> {
+  return (await searchDesktopDocuments(db, input, options)).fragments;
 }
 
 /** Read only an attributed fragment of this answer, while that exact revision is still available. */

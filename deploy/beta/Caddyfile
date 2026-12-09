@@ -27,6 +27,16 @@
 	handle @cabinet {
 		reverse_proxy core:8090
 	}
+	handle_path /downloads/* {
+		root * /var/www/downloads
+		header Content-Disposition "attachment"
+		header X-Content-Type-Options "nosniff"
+		file_server
+	}
+	@site path / /pricing /download /site/* /assets/* /api/public/status
+	handle @site {
+		reverse_proxy core:8090
+	}
 	handle {
 		respond 404
 	}

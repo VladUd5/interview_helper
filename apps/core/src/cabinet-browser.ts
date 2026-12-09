@@ -16,6 +16,7 @@ let contextBaseline = '';
 let reviewPollTimer = 0;
 let reviewPollCount = 0;
 let documentRows = [];
+let semanticSettings = { enabled: false, providerEnabled: false, modelKey: null, updatedAt: null };
 let documentPollCount = 0;
 let viewVersion = 0;
 let sessionVersion = 0;
@@ -39,7 +40,7 @@ function view(name) {
   }
   if (name !== 'documents' && documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (name !== 'detail' && reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
-  for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications']) byId(id).hidden = id !== name;
+  for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications', 'billing']) byId(id).hidden = id !== name;
 }
 
 function signedOut(message) {
@@ -57,6 +58,10 @@ function signedOut(message) {
   byId('meeting-date').textContent = '';
   byId('meeting-state').textContent = '';
   byId('review-coverage').textContent = '';
+  byId('review-progress').textContent = '';
+  byId('continue-review').hidden = true;
+  for (const id of ['review-question-coverage', 'review-observed-gaps', 'review-practice-topics']) byId(id).replaceChildren();
+  for (const id of ['review-question-coverage-block', 'review-observed-gaps-block', 'review-practice-topics-block']) byId(id).hidden = true;
   clearReviewSource();
   renderDemoReview();
   byId('delete-meeting').hidden = true;
@@ -72,11 +77,19 @@ function signedOut(message) {
   byId('context-create').hidden = false;
   contextRows = []; editingContextId = null; contextBaseline = '';
   documentRows = [];
+  semanticSettings = { enabled: false, providerEnabled: false, modelKey: null, updatedAt: null };
+  byId('model-reconciliation-notice').textContent = '';
+  byId('model-reconciliation-notice').hidden = true;
   byId('model-forms').replaceChildren();
   byId('model-latency-list').replaceChildren();
   byId('model-latency-status').textContent = '';
+  byId('billing-models-summary').replaceChildren();
   byId('upload-form').reset();
   byId('search-form').reset();
+  byId('search-mode').textContent = '';
+  byId('semantic-status').textContent = '';
+  byId('semantic-enable').hidden = false;
+  byId('semantic-revoke').hidden = true;
   for (const id of ['document-list', 'search-results', 'review-status', 'review-questions']) byId(id).replaceChildren();
   byId('documents-empty').hidden = true;
   cursor = null;
@@ -163,38 +176,163 @@ function renderEventRow(event) {
   }
   return row;
 }
-const reviewLabels = { pending: 'Разбор готовится', ready: 'Разбор готов', failed: 'Разбор не удался — можно повторить', unavailable: 'Разбор недоступен', missing: 'Разбор ещё не запрошен', outdated: 'Данные изменились — нужен повторный разбор', empty: 'Нет событий для разбора', not_applicable: 'Разбор доступен после завершения встречи' };
+const reviewLabels = {
+  pending: 'Разбор готовится',
+  ready: 'Разбор готов',
+  partial: 'Частичный разбор готов',
+  failed: 'Разбор не удался — можно повторить',
+  unavailable: 'Разбор недоступен',
+  worker_unavailable: 'Воркер разбора сейчас недоступен — попробуйте позже',
+  rate_limited: 'Слишком много запросов на разбор — подождите немного',
+  missing: 'Разбор ещё не запрошен',
+  outdated: 'Данные изменились — нужен повторный разбор',
+  empty: 'Нет событий для разбора',
+  not_applicable: 'Разбор доступен после завершения встречи',
+};
+const reviewStageLabels = {
+  queued: 'В очереди',
+  chunking: 'Анализ фрагментов',
+  synthesizing: 'Сборка итогового разбора',
+  partial: 'Частичный результат',
+  ready: 'Готово',
+  failed: 'Ошибка',
+  legacy: 'Прежняя версия v1',
+};
+const reviewItemKinds = { topic: 'Тема', observation: 'Наблюдение', recommendation: 'Рекомендация' };
+const questionStatusLabels = {
+  answered: 'Отвечен',
+  partial: 'Частично',
+  interrupted: 'Прерван',
+  unanswered_in_recording: 'Нет ответа в записи',
+  unclear_attribution: 'Неясный спикер',
+};
+const priorityLabels = { high: 'Высокий приоритет', medium: 'Средний приоритет', low: 'Низкий приоритет' };
+function appendEvidenceLinks(li, evidenceList) {
+  for (const evidence of evidenceList ?? []) {
+    const quote = document.createElement('blockquote');
+    quote.textContent = '«' + evidence.quote + '»';
+    li.append(quote);
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'secondary';
+    link.textContent = 'К источнику';
+    link.onclick = () => run(() => loadSource(evidence.eventId), link);
+    li.append(link);
+  }
+}
 function renderReview(result) {
-  byId('review-status').textContent = reviewLabels[result.state] || 'Статус разбора неизвестен';
-  const items = result.state === 'ready' ? result.items : [];
+  const isV1Legacy = result.state === 'ready' && (result.legacy === true || result.reviewVersion === 1);
+  let statusMessage = reviewLabels[result.state] || 'Статус разбора неизвестен';
+  if (result.state === 'pending' && result.reviewVersion === 2) {
+    const stage = reviewStageLabels[result.processingStage] || 'Обработка';
+    statusMessage = 'Разбор готовится · ' + stage + (result.workerOnline === false ? ' (воркер временно недоступен — задача ждёт восстановления)' : '');
+  } else if (result.state === 'rate_limited' && Number.isFinite(result.retryAfterSeconds)) {
+    statusMessage = 'Слишком много запросов на разбор — повторите через ' + Math.ceil(result.retryAfterSeconds) + ' с';
+  } else if (isV1Legacy) {
+    statusMessage = 'Прежний частичный разбор (v1) — можно запустить полный разбор v2';
+  }
+  byId('review-status').textContent = statusMessage;
+
+  const progress = result.progress;
+  const progressParts = [];
+  if (progress) {
+    progressParts.push('Чанки: ' + progress.completedChunks + '/' + progress.plannedChunks);
+    progressParts.push('События: ' + progress.coveredEvents + '/' + progress.totalEligibleEvents);
+    if (result.state === 'pending' && result.reviewVersion === 2) {
+      progressParts.push(result.workerOnline ? (result.modelReady ? 'Воркер и модель готовы' : 'Воркер в сети (модель: ' + (result.modelStatus || 'unknown') + ')') : 'Воркер не в сети');
+    }
+  }
+  if (result.state === 'failed' && result.failureCode) {
+    progressParts.push('Код ошибки: ' + result.failureCode);
+  }
+  byId('review-progress').textContent = progressParts.join(' · ');
+
+  const canContinue = result.state === 'partial' && result.canContinue === true;
+  byId('continue-review').hidden = !canContinue;
+  const hasFindings = result.state === 'ready' || result.state === 'partial';
+  const items = hasFindings ? (result.items ?? []) : [];
   byId('review-questions').replaceChildren(...items.map((item) => {
     const li = document.createElement('li');
-    const title = document.createElement('strong'); title.textContent = item.kind; li.append(title);
-    const summary = document.createElement('p'); summary.textContent = item.text; li.append(summary);
-    for (const evidence of item.evidence ?? []) {
-      const quote = document.createElement('blockquote'); quote.textContent = '«' + evidence.quote + '»'; li.append(quote);
-      const link = document.createElement('button'); link.type = 'button'; link.className = 'secondary';
-      link.textContent = 'К источнику';
-      link.onclick = () => run(() => loadSource(evidence.eventId), link);
-      li.append(link);
-    }
+    const title = document.createElement('strong');
+    title.textContent = reviewItemKinds[item.kind] || item.kind;
+    li.append(title);
+    const summary = document.createElement('p');
+    summary.textContent = item.text;
+    li.append(summary);
+    appendEvidenceLinks(li, item.evidence);
     return li;
   }));
-  const coverage = result.state === 'ready' && result.coverage;
-  byId('review-coverage').textContent = coverage
-    ? 'Охват: включено ' + coverage.includedEvents + ' из как минимум ' + coverage.storedEventsAtLeast + ' событий' + (coverage.truncated ? ' (часть истории не вошла)' : '') + '. Это анализ сохранённых данных, не доказательство произнесённого ответа.'
-    : '';
+
+  const questionCoverage = hasFindings && Array.isArray(result.questionCoverage) ? result.questionCoverage : [];
+  byId('review-question-coverage-block').hidden = !questionCoverage.length;
+  byId('review-question-coverage').replaceChildren(...questionCoverage.map((entry) => {
+    const li = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = (questionStatusLabels[entry.status] || entry.status) + ' · ' + entry.question;
+    const summary = document.createElement('p');
+    summary.textContent = entry.summary;
+    li.append(heading, summary);
+    appendEvidenceLinks(li, entry.evidence);
+    return li;
+  }));
+
+  const observedGaps = hasFindings && Array.isArray(result.observedGaps) ? result.observedGaps : [];
+  byId('review-observed-gaps-block').hidden = !observedGaps.length;
+  byId('review-observed-gaps').replaceChildren(...observedGaps.map((entry) => {
+    const li = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = entry.topic;
+    const detail = document.createElement('p');
+    detail.textContent = entry.gap;
+    li.append(heading, detail);
+    appendEvidenceLinks(li, entry.evidence);
+    return li;
+  }));
+
+  const practiceTopics = hasFindings && Array.isArray(result.practiceTopics) ? result.practiceTopics : [];
+  byId('review-practice-topics-block').hidden = !practiceTopics.length;
+  byId('review-practice-topics').replaceChildren(...practiceTopics.map((entry) => {
+    const li = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = entry.topic + ' · ' + (priorityLabels[entry.priority] || entry.priority);
+    const recommendation = document.createElement('p');
+    recommendation.textContent = entry.recommendation;
+    li.append(heading, recommendation);
+    appendEvidenceLinks(li, entry.evidence);
+    return li;
+  }));
+
+  const coverage = hasFindings && result.coverage;
+  if (coverage && result.reviewVersion === 2) {
+    byId('review-coverage').textContent =
+      'Охват v2: ' + coverage.coveredEvents + ' из ' + coverage.totalEligibleEvents + ' событий · чанки ' +
+      coverage.completedChunks + '/' + coverage.plannedChunks +
+      (coverage.excludedEvents ? ' (исключено служебных/пустых: ' + coverage.excludedEvents + ')' : '') +
+      (coverage.partial ? ' · частичный охват (достигнут лимит чанков, можно продолжить)' : ' · полный охват сохранённой истории') +
+      '. Полнота доставки событий не подтверждена (deliveryConfirmed: false).';
+  } else if (coverage) {
+    byId('review-coverage').textContent =
+      'Охват (устаревший v1): включено ' + coverage.includedEvents + ' из как минимум ' + coverage.storedEventsAtLeast + ' событий' +
+      (coverage.truncated ? ' (часть истории не вошла)' : '') +
+      '. Это анализ сохранённых данных, не доказательство произнесённого ответа.';
+  } else {
+    byId('review-coverage').textContent = '';
+  }
 }
 async function loadReview(poll = false) {
   const meetingId = currentMeetingId;
   const renderVersion = viewVersion;
+  const requestSession = sessionVersion;
   const result = await api('/meetings/' + encodeURIComponent(meetingId) + '/review');
-  if (meetingId !== currentMeetingId || renderVersion !== viewVersion || byId('detail').hidden) return result;
+  if (meetingId !== currentMeetingId || renderVersion !== viewVersion || requestSession !== sessionVersion || byId('detail').hidden) return result;
   renderReview(result);
   if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
   if (result.state === 'pending' && reviewPollCount < 5) {
     reviewPollCount++;
-    reviewPollTimer = window.setTimeout(() => run(() => loadReview(true)), 2500);
+    reviewPollTimer = window.setTimeout(() => {
+      if (requestSession !== sessionVersion || renderVersion !== viewVersion || byId('detail').hidden) return;
+      run(() => loadReview(true));
+    }, 2500);
   } else if (!poll) reviewPollCount = 0;
   return result;
 }
@@ -246,7 +384,11 @@ async function loadDetail(id) {
   byId('meeting-date').textContent = '';
   byId('meeting-state').textContent = '';
   byId('review-coverage').textContent = '';
+  byId('review-progress').textContent = '';
+  byId('continue-review').hidden = true;
   byId('review-questions').replaceChildren();
+  for (const id of ['review-question-coverage', 'review-observed-gaps', 'review-practice-topics']) byId(id).replaceChildren();
+  for (const id of ['review-question-coverage-block', 'review-observed-gaps-block', 'review-practice-topics-block']) byId(id).hidden = true;
   byId('review-status').textContent = '';
   byId('request-review').disabled = true;
   byId('delete-meeting').hidden = true;
@@ -293,6 +435,7 @@ byId('email-form').onsubmit = (event) => {
 };
 
 function showProfile(user) {
+  email = user.email;
   byId('identity').textContent = user.email;
   byId('logout').hidden = false;
   emailStep();
@@ -326,8 +469,17 @@ byId('request-review').onclick = () => run(async () => {
   if (renderVersion !== viewVersion || meetingId !== currentMeetingId) return;
   renderReview(result);
   reviewPollCount = 0;
-  await loadReview();
+  if (result.state === 'pending') await loadReview();
 }, byId('request-review'));
+byId('continue-review').onclick = () => run(async () => {
+  const meetingId = currentMeetingId;
+  const renderVersion = viewVersion;
+  const result = await api('/meetings/' + encodeURIComponent(meetingId) + '/review', 'POST', { continuePartial: true });
+  if (renderVersion !== viewVersion || meetingId !== currentMeetingId) return;
+  renderReview(result);
+  reviewPollCount = 0;
+  if (result.state === 'pending') await loadReview();
+}, byId('continue-review'));
 byId('refresh-review').onclick = () => run(() => loadReview(), byId('refresh-review'));
 byId('events-more').onclick = () => run(async () => {
   if (!eventCursor) return;
@@ -358,56 +510,96 @@ byId('settings-back').onclick = () => {
 };
 
 const modelLabels = { speech: 'Распознавание речи', text: 'Текстовые ответы', vision: 'Ответы по скриншотам' };
-function latencyLabel(metric, label) {
-  if (!metric) return label + ': Нет замеров';
-  if (metric.status === 'unavailable') return label + ': Недоступна';
-  if (metric.status === 'unchecked') return label + ': Не проверено';
-  if (metric.stale || metric.status === 'stale') return label + ': Устарело';
-  const p50 = metric.p50Ms, p95 = metric.p95Ms;
-  const valid = (value) => value !== null && value !== undefined && Number.isFinite(value) && value >= 0;
-  if (!valid(p50) && !valid(metric.lastMs)) return label + ': Нет замеров';
-  const value = valid(p50) ? 'p50 ' + Math.round(p50) + ' мс' + (valid(p95) ? ' / p95 ' + Math.round(p95) + ' мс' : '') : 'последнее ' + Math.round(metric.lastMs) + ' мс';
-  const source = metric.source === 'live-traffic' ? 'живой трафик' : metric.source === 'live-benchmark' ? 'бенчмарк' : metric.source === 'transport-probe' ? 'API RTT' : 'offline fixture';
-  const measuredAt = metric.measuredAt ? ' · ' + new Date(metric.measuredAt).toLocaleString('ru-RU') : '';
-  return label + ': ' + value + ' · ' + metric.sampleCount + ' зам. · ' + source + ' · ' + metric.boundary + '; ' + metric.mode +
-    (metric.sampleCount < 30 ? ' · p95 предварительный' : '') + measuredAt;
+function cleanModelName(model) {
+  if (!model) return 'Модель не настроена';
+  const raw = typeof model === 'string' ? model : (model.title || model.key || 'Модель не настроена');
+  const cleaned = String(raw)
+    .replace(/\s*[·|—-]\s*(getapi|openrouter|polza|nexara|deepgram|openai|anthropic)\b(\s*\([^)]*\))?/gi, '')
+    .replace(/\s*\((?:getapi|openrouter|polza|nexara)\)/gi, '')
+    .replace(/\s*·\s*80\s*ms\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s*[·|—-]\s*$/, '')
+    .trim();
+  return cleaned || raw;
+}
+function extractLatencyMs(metric) {
+  if (!metric || metric.status === 'unavailable' || metric.status === 'unchecked' || metric.stale || metric.status === 'stale') return null;
+  if (metric.p50Ms !== null && metric.p50Ms !== undefined && Number.isFinite(metric.p50Ms) && metric.p50Ms >= 0) return Math.round(metric.p50Ms);
+  if (metric.lastMs !== null && metric.lastMs !== undefined && Number.isFinite(metric.lastMs) && metric.lastMs >= 0) return Math.round(metric.lastMs);
+  return null;
+}
+function resolveActiveModel(settings, kind) {
+  const models = (settings.models || []).filter((model) => model.kind === kind);
+  const chosenKey = settings.choices && settings.choices[kind];
+  const defaultKey = settings.defaults && settings.defaults[kind];
+  return models.find((model) => model.key === chosenKey && model.enabled !== false)
+    || models.find((model) => model.key === defaultKey && model.enabled !== false)
+    || models.find((model) => model.enabled !== false)
+    || models[0]
+    || null;
+}
+function evaluateModelStatus(kind, model, metrics) {
+  if (!model || model.enabled === false) {
+    return { level: 'red', badge: '🔴 Не работает — переключите', latencyText: '—' };
+  }
+  if (kind === 'speech') {
+    const speech = (metrics && metrics.speech) || {};
+    const ms = extractLatencyMs(speech.firstWord) ?? extractLatencyMs(speech.silenceToFinal);
+    const unavailable = speech.connection === 'unavailable' || speech.connection === 'Недоступна'
+      || (speech.firstWord && speech.firstWord.status === 'unavailable');
+    if (unavailable) return { level: 'red', badge: '🔴 Не работает — переключите', latencyText: '—' };
+    if (ms !== null && ms > 3000) return { level: 'red', badge: '🔴 Не работает — переключите', latencyText: ms + ' мс' };
+    if (ms !== null && ms >= 1200) return { level: 'yellow', badge: '🟡 Задержка', latencyText: ms + ' мс' };
+    return { level: 'green', badge: '🟢 Работает', latencyText: ms !== null ? ms + ' мс' : '—' };
+  }
+  const perModel = (metrics && metrics.models && metrics.models[model.key]) || {};
+  const ttftMs = extractLatencyMs(perModel.ttft);
+  const rttMs = extractLatencyMs(perModel.apiRtt);
+  const ms = ttftMs ?? rttMs;
+  const unavailable = (perModel.ttft && perModel.ttft.status === 'unavailable')
+    || (perModel.apiRtt && perModel.apiRtt.status === 'unavailable');
+  if (unavailable) return { level: 'red', badge: '🔴 Не работает — переключите', latencyText: '—' };
+  if (ms !== null && ms > 10000) return { level: 'red', badge: '🔴 Не работает — переключите', latencyText: ms + ' мс' };
+  if (ms !== null && ms >= 4500) return { level: 'yellow', badge: '🟡 Задержка', latencyText: ms + ' мс' };
+  return { level: 'green', badge: '🟢 Работает', latencyText: ms !== null ? ms + ' мс' : '—' };
 }
 function renderModelLatency(settings) {
   const root = byId('model-latency-list');
   root.replaceChildren();
   const metrics = settings.latency || {};
-  const speech = document.createElement('p');
-  const speechModel = (settings.models || []).find((model) => model.kind === 'speech' && (model.features || []).includes('realtime')) ||
-    (settings.models || []).find((model) => model.kind === 'speech');
-  const fixedDelay = speechModel && (speechModel.features || []).includes('fixed-delay-80ms');
-  speech.textContent = (speechModel ? speechModel.title : 'Модель не настроена') + (fixedDelay ? ' · фиксированная задержка модели 80 мс' : '') + ' · ' +
-    'Соединение: ' + ((metrics.speech && metrics.speech.connection) || 'Не проверено') + ' · ' +
-    latencyLabel(metrics.speech && metrics.speech.firstWord, 'Первое слово') + ' · ' +
-    latencyLabel(metrics.speech && metrics.speech.silenceToFinal, 'Сигнал тишины → финал');
-  root.append(speech);
-  for (const kind of ['text', 'vision']) {
-    const heading = document.createElement('h3');
-    heading.textContent = modelLabels[kind];
-    root.append(heading);
-    const entries = (settings.models || []).filter((model) => model.kind === kind).slice().sort((a, b) => {
-      const left = metrics.models && metrics.models[a.key] && metrics.models[a.key].ttft;
-      const right = metrics.models && metrics.models[b.key] && metrics.models[b.key].ttft;
-      const lv = left && !left.stale && left.status !== 'stale' && Number.isFinite(left.p50Ms) ? left.p50Ms : null;
-      const rv = right && !right.stale && right.status !== 'stale' && Number.isFinite(right.p50Ms) ? right.p50Ms : null;
-      if (lv === null && rv !== null) return 1;
-      if (rv === null && lv !== null) return -1;
-      return lv === null ? a.title.localeCompare(b.title, 'ru') : lv - rv;
-    });
-    for (const model of entries) {
-      const row = document.createElement('p');
-      const perModel = metrics.models && metrics.models[model.key] || {};
-      const saved = (settings.choices && settings.choices[kind]) || (settings.defaults && settings.defaults[kind]);
-      row.textContent = model.title + ' · ' + model.provider + (model.enabled === false ? ' · Недоступна (отключена)' : ' · Доступна') +
-        (saved === model.key ? ' · Для следующих встреч' : '') + ' · ' + latencyLabel(perModel.apiRtt, 'API RTT') + ' · ' + latencyLabel(perModel.ttft, 'TTFT');
-      root.append(row);
-    }
+  for (const kind of ['speech', 'text', 'vision']) {
+    const activeModel = resolveActiveModel(settings, kind);
+    const status = evaluateModelStatus(kind, activeModel, metrics);
+    const card = document.createElement('div');
+    card.className = 'status-card';
+    card.dataset.status = status.level;
+    const title = document.createElement('h3');
+    title.className = 'status-card-title';
+    title.textContent = modelLabels[kind];
+    const rows = document.createElement('dl');
+    rows.className = 'status-rows';
+    const addRow = (labelText, valueNode) => {
+      const row = document.createElement('div');
+      row.className = 'status-row';
+      const dt = document.createElement('dt');
+      dt.textContent = labelText;
+      const dd = document.createElement('dd');
+      if (typeof valueNode === 'string') dd.textContent = valueNode;
+      else dd.append(valueNode);
+      row.append(dt, dd);
+      rows.append(row);
+    };
+    const pill = document.createElement('span');
+    pill.className = 'status-pill status-' + status.level;
+    pill.textContent = status.badge;
+    addRow('Сервер', 'Европа');
+    addRow('Светофор', pill);
+    addRow('Задержка', status.latencyText);
+    addRow('Модель', cleanModelName(activeModel));
+    card.append(title, rows);
+    root.append(card);
   }
-  byId('model-latency-status').textContent = metrics.updatedAt ? 'Обновлено: ' + new Date(metrics.updatedAt).toLocaleTimeString('ru-RU') : 'Нет актуальных замеров';
+  byId('model-latency-status').textContent = metrics.updatedAt ? 'Обновлено: ' + new Date(metrics.updatedAt).toLocaleTimeString('ru-RU') : 'Статус проверен';
 }
 function scheduleLatencyPoll() {
   if (latencyPollTimer) clearTimeout(latencyPollTimer);
@@ -456,11 +648,25 @@ async function loadSettings() {
   view('settings');
   const renderVersion = viewVersion;
   const [settingsSnapshot, { contexts }] = await Promise.all([api('/settings'), api('/settings/contexts')]);
-  const { choices, defaults = {}, models } = settingsSnapshot;
+  const { choices, defaults = {}, models, reconciliationNotices = [] } = settingsSnapshot;
   if (renderVersion !== viewVersion || byId('settings').hidden) return;
   contextRows = contexts;
   // The same authenticated settings response carries only sanitized aggregate metrics.
   renderModelLatency(settingsSnapshot);
+  const reconcileBanner = byId('model-reconciliation-notice');
+  if (Array.isArray(reconciliationNotices) && reconciliationNotices.length) {
+    const parts = reconciliationNotices.map((item) => {
+      const kindTitle = modelLabels[item.kind] || item.kind;
+      const fallbackModel = models.find((m) => m.key === item.fallbackKey);
+      const fallbackTitle = fallbackModel ? cleanModelName(fallbackModel) : (item.fallbackKey || 'не задана');
+      return kindTitle + ': прежний выбор стал недоступен — для следующих встреч действует профиль по умолчанию (' + fallbackTitle + ')';
+    });
+    reconcileBanner.textContent = parts.join('. ') + '. Текущая встреча не меняется.';
+    reconcileBanner.hidden = false;
+  } else {
+    reconcileBanner.textContent = '';
+    reconcileBanner.hidden = true;
+  }
   renderContextList();
   const forms = Object.entries(modelLabels).map(([kind, title]) => {
     const form = document.createElement('form');
@@ -486,21 +692,17 @@ async function loadSettings() {
     const status = document.createElement('p');
     const showSelection = (key, explicit) => {
       const model = options.find((option) => option.key === key);
-      const fallbacks = (model?.fallbacks ?? []).map((fallback) => options.find((option) => option.key === fallback)?.title).filter(Boolean);
       const prefix = choices[kind] && !available && !explicit ? 'Прежний выбор недоступен. ' : '';
       status.textContent = prefix + (model
-        ? (explicit ? 'Выбрана: ' : 'По умолчанию: ') + model.title : 'Модель по умолчанию недоступна')
-        + (kind === 'speech' && model && (model.features || []).includes('fixed-delay-80ms') ? '. Nexara и задержка 80 мс зафиксированы.' : '')
-        + (fallbacks.length ? '. Резерв в каталоге: ' + fallbacks.join(', ') : '');
+        ? (explicit ? 'Выбрана: ' : 'По умолчанию: ') + cleanModelName(model) : 'Модель по умолчанию недоступна');
     };
     select.add(new Option('Выберите модель', ''));
     select.options[0].disabled = true;
     for (const model of options) {
       const perModel = settingsSnapshot.latency && settingsSnapshot.latency.models && settingsSnapshot.latency.models[model.key] || {};
-      const suffix = ' · ' + latencyLabel(perModel.ttft, 'TTFT') + ' · ' + latencyLabel(perModel.apiRtt, 'API RTT');
-      const profile = model.reasoning ? ' · ' + model.reasoning : '';
-      const provider = model.provider ? ' · ' + model.provider : '';
-      const option = new Option(model.title + provider + profile + suffix + (model.enabled === false ? ' · Недоступна (отключена)' : ''), model.key);
+      const ms = extractLatencyMs(perModel.ttft) ?? extractLatencyMs(perModel.apiRtt);
+      const latencySuffix = ms !== null ? ' · ' + ms + ' мс' : '';
+      const option = new Option(cleanModelName(model) + latencySuffix + (model.enabled === false ? ' · Недоступна' : ''), model.key);
       option.disabled = model.enabled === false;
       select.add(option);
     }
@@ -520,6 +722,8 @@ async function loadSettings() {
       run(async () => {
         await api('/settings/model', 'PUT', { kind, key });
         if (renderVersion !== viewVersion || byId('settings').hidden) return;
+        settingsSnapshot.choices = { ...(settingsSnapshot.choices || {}), [kind]: key };
+        renderModelLatency(settingsSnapshot);
         showSelection(key, true);
         reset.hidden = lockedSpeech || kind === 'speech';
         notice('Модель сохранена для следующих встреч.');
@@ -534,6 +738,8 @@ async function loadSettings() {
       run(async () => {
         await api('/settings/model', 'PUT', { kind, key: null });
         if (renderVersion !== viewVersion || byId('settings').hidden) return;
+        settingsSnapshot.choices = { ...(settingsSnapshot.choices || {}), [kind]: null };
+        renderModelLatency(settingsSnapshot);
         select.value = defaultModel?.key ?? '';
         reset.hidden = true;
         showSelection(select.value, false);
@@ -632,40 +838,143 @@ byId('context-cancel').onclick = () => {
 };
 
 const documentLabels = { pending: 'Индексируется', ready: 'Готов к поиску', failed: 'Не удалось извлечь текст' };
+const semanticStateLabels = {
+  not_requested: 'Семантика: не запрошена',
+  pending: 'Семантика: в очереди',
+  processing: 'Семантика: индексируется',
+  ready: 'Семантика: готова',
+  failed: 'Семантика: ошибка',
+};
+const semanticErrorLabels = {
+  embedding_disabled: 'провайдер отключён',
+  embedding_budget_exceeded: 'исчерпан дневной лимит',
+  embedding_timeout: 'истёк таймаут запроса',
+  embedding_auth_failed: 'ошибка авторизации провайдера',
+  embedding_rate_limited: 'превышен лимит запросов провайдера',
+  embedding_invalid_response: 'некорректный ответ провайдера',
+  embedding_transient: 'временная ошибка провайдера',
+  lease_expired: 'прервано по таймауту обработки',
+  incomplete_embeddings: 'не все фрагменты проиндексированы',
+  no_fragments: 'нет фрагментов для индексации',
+};
+const searchModeLabels = {
+  semantic: 'Режим поиска: семантический',
+  hybrid: 'Режим поиска: гибридный (семантика + текст)',
+  lexical: 'Режим поиска: только текстовый (лексический)',
+};
 let documentPollTimer = 0;
+function renderSemanticSettings() {
+  const status = byId('semantic-status');
+  const enableBtn = byId('semantic-enable');
+  const revokeBtn = byId('semantic-revoke');
+  if (!semanticSettings.providerEnabled) {
+    status.textContent = 'Серверный провайдер эмбеддингов отключён — используется только текстовый (лексический) поиск. Согласие пользователя: ' +
+      (semanticSettings.enabled ? 'включено' : 'выключено') + '.';
+  } else if (semanticSettings.enabled) {
+    status.textContent = 'Семантический поиск включён' + (semanticSettings.modelKey ? ' · модель: ' + semanticSettings.modelKey : '') +
+      '. Готовые документы ставятся в очередь семантической индексации.';
+  } else {
+    status.textContent = 'Семантический поиск выключен — используется текстовый (лексический) поиск. Включите согласие, чтобы индексировать документы для семантического поиска.';
+  }
+  enableBtn.hidden = semanticSettings.enabled;
+  revokeBtn.hidden = !semanticSettings.enabled;
+}
 async function loadDocuments(poll = false) {
   if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (!poll) documentPollCount = 0;
   view('documents');
   const renderVersion = viewVersion;
-  const { documents } = await api('/documents');
-  if (renderVersion !== viewVersion || byId('documents').hidden) return;
+  const requestSession = sessionVersion;
+  const payload = await api('/documents');
+  if (renderVersion !== viewVersion || requestSession !== sessionVersion || byId('documents').hidden) return;
+  const documents = payload.documents || [];
+  if (payload.semantic) semanticSettings = payload.semantic;
+  renderSemanticSettings();
   documentRows = documents;
   const rows = documents.map((doc) => {
     const item = document.createElement('li');
+    const state = document.createElement('span');
+    const semanticLabel = semanticStateLabels[doc.semanticState || 'not_requested'] || 'Семантика: неизвестно';
+    const modelNote = doc.semanticModelKey ? ' (' + doc.semanticModelKey + ')' : '';
+    const errorNote = doc.semanticState === 'failed' && doc.semanticError
+      ? ' — ' + (semanticErrorLabels[doc.semanticError] || 'ошибка индексации')
+      : '';
+    state.textContent = doc.name + ' · Извлечение: ' + (documentLabels[doc.state] || 'Статус неизвестен') +
+      (doc.state === 'failed' ? ' — удалите и загрузите файл ещё раз' : '') +
+      ' · ' + semanticLabel + modelNote + errorNote;
+    item.append(state);
+    if (doc.state === 'ready' && semanticSettings.enabled && semanticSettings.providerEnabled && doc.semanticState !== 'processing') {
+      const reindex = document.createElement('button');
+      reindex.type = 'button';
+      reindex.className = 'secondary';
+      reindex.textContent = doc.semanticState === 'failed' ? 'Повторить семантику' : 'Переиндексировать';
+      reindex.onclick = () => run(async () => {
+        const currentView = viewVersion;
+        await api('/documents/' + encodeURIComponent(doc.id) + '/reindex', 'POST', {});
+        if (currentView !== viewVersion || byId('documents').hidden) return;
+        notice('Документ поставлен в очередь семантической индексации.');
+        await loadDocuments();
+      }, reindex);
+      item.append(reindex);
+    }
     const remove = document.createElement('button');
     remove.textContent = 'Удалить «' + doc.name + '»';
     remove.onclick = () => run(async () => {
       if (!window.confirm('Удалить документ «' + doc.name + '»?')) return;
-      const renderVersion = viewVersion;
+      const currentView = viewVersion;
       await api('/documents/' + encodeURIComponent(doc.id), 'DELETE');
-      if (renderVersion !== viewVersion || byId('documents').hidden) return;
+      if (currentView !== viewVersion || byId('documents').hidden) return;
       byId('search-results').replaceChildren();
+      byId('search-mode').textContent = '';
       await loadDocuments();
     }, remove);
-    const state = document.createElement('span');
-    state.textContent = doc.name + ' · ' + (documentLabels[doc.state] || 'Статус неизвестен') + (doc.state === 'failed' ? ' — удалите и загрузите файл ещё раз' : '');
-    item.append(state, remove);
+    item.append(remove);
     return item;
   });
   byId('document-list').replaceChildren(...rows);
-  const indexing = documents.some((doc) => doc.state === 'pending');
+  const indexing = documents.some((doc) => doc.state === 'pending' || doc.semanticState === 'pending' || doc.semanticState === 'processing');
   byId('documents-empty').hidden = documents.some((doc) => doc.state === 'ready');
   if (indexing && documentPollCount < 5) {
     documentPollCount++;
-    documentPollTimer = window.setTimeout(() => run(() => loadDocuments(true)), 2500);
+    documentPollTimer = window.setTimeout(() => {
+      if (requestSession !== sessionVersion || renderVersion !== viewVersion || byId('documents').hidden) return;
+      run(() => loadDocuments(true));
+    }, 2500);
   }
 }
+
+byId('semantic-enable').onclick = () => run(async () => {
+  const renderVersion = viewVersion;
+  const result = await api('/documents/semantic-settings', 'POST', { enabled: true, enqueueExisting: true });
+  if (renderVersion !== viewVersion || byId('documents').hidden) return;
+  semanticSettings = {
+    enabled: Boolean(result.enabled),
+    providerEnabled: Boolean(result.providerEnabled),
+    modelKey: result.modelKey ?? null,
+    updatedAt: result.updatedAt ?? null,
+  };
+  renderSemanticSettings();
+  notice('Согласие на семантический поиск сохранено.' + (result.queuedDocuments ? ' В очередь поставлено документов: ' + result.queuedDocuments + '.' : ''));
+  await loadDocuments();
+}, byId('semantic-enable'));
+
+byId('semantic-revoke').onclick = () => run(async () => {
+  if (!window.confirm('Отозвать согласие и удалить сохранённые семантические векторы? Уже переданные ранее внешнему провайдеру фрагменты отозвать невозможно.')) return;
+  const renderVersion = viewVersion;
+  const result = await api('/documents/semantic-settings', 'POST', { enabled: false });
+  if (renderVersion !== viewVersion || byId('documents').hidden) return;
+  semanticSettings = {
+    enabled: Boolean(result.enabled),
+    providerEnabled: Boolean(result.providerEnabled),
+    modelKey: result.modelKey ?? null,
+    updatedAt: result.updatedAt ?? null,
+  };
+  renderSemanticSettings();
+  byId('search-results').replaceChildren();
+  byId('search-mode').textContent = '';
+  notice('Согласие отозвано; сохранённые векторы и кэш удалены. Уже отправленные ранее данные нельзя отозвать у внешнего провайдера.');
+  await loadDocuments();
+}, byId('semantic-revoke'));
 
 byId('open-documents').onclick = () => run(loadDocuments, byId('open-documents'));
 byId('refresh-documents').onclick = () => run(loadDocuments, byId('refresh-documents'));
@@ -701,10 +1010,12 @@ byId('search-form').onsubmit = (event) => {
   const query = byId('document-query').value.trim();
   if (!query || pending) return;
   byId('search-results').replaceChildren();
+  byId('search-mode').textContent = '';
   const renderVersion = viewVersion;
   run(async () => {
-    const { fragments, results } = await api('/documents/search', 'POST', { query });
+    const { fragments, results, mode } = await api('/documents/search', 'POST', { query });
     if (renderVersion !== viewVersion || byId('documents').hidden) return;
+    byId('search-mode').textContent = searchModeLabels[mode] || searchModeLabels.lexical;
     const ready = documentRows.some((doc) => doc.state === 'ready');
     const matches = Array.isArray(results) ? results : fragments.map((text) => ({ text }));
     const rows = (matches.length ? matches : [ready ? { text: 'Совпадений нет.' } : { text: 'Нет документов, готовых к поиску. Загрузите документ и дождитесь индексации.' }]).map((fragment) => {
@@ -757,6 +1068,9 @@ function resetApplications() {
     'application-events', 'application-receipt', 'hh-campaign-status',
   ]) byId(id).replaceChildren();
   byId('application-demo').hidden = true;
+  byId('application-demo-disabled').hidden = true;
+  byId('open-application-demo').hidden = false;
+  byId('open-application-demo').disabled = false;
   byId('open-application-demo').setAttribute('aria-expanded', 'false');
   resetCampaignPreview();
   byId('application-detail').hidden = true;
@@ -808,7 +1122,7 @@ async function loadApplicationList(reset) {
     const row = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = item.vacancy.title + ' · ' + applicationStatusLabels[item.status];
+    button.textContent = '[Демо] ' + item.vacancy.title + ' · ' + applicationStatusLabels[item.status];
     button.onclick = () => run(() => loadApplicationDetail(item.id), button);
     row.append(button);
     list.append(row);
@@ -826,14 +1140,27 @@ function openApplications() {
 
 async function openApplicationDemo() {
   openApplications();
-  byId('application-demo').hidden = false;
-  byId('open-application-demo').setAttribute('aria-expanded', 'true');
-  const { accounts } = await api(applicationsPath + '/accounts');
-  setApplicationOptions('application-account', accounts, (account) => account.title, 'Нет аккаунта');
-  // These functions render on success. Do not leave one rendering after the
-  // other has rejected with 401 and run() has cleared this session's UI.
-  await loadApplicationList(true);
-  await loadApplicationCatalog();
+  try {
+    const { accounts } = await api(applicationsPath + '/accounts');
+    byId('application-demo-disabled').hidden = true;
+    byId('application-demo').hidden = false;
+    byId('open-application-demo').setAttribute('aria-expanded', 'true');
+    setApplicationOptions('application-account', accounts, (account) => account.title, 'Нет аккаунта');
+    // These functions render on success. Do not leave one rendering after the
+    // other has rejected with 401 and run() has cleared this session's UI.
+    await loadApplicationList(true);
+    await loadApplicationCatalog();
+  } catch (error) {
+    if (error.status === 403 && error.code === 'demo_disabled') {
+      byId('application-demo').hidden = true;
+      byId('open-application-demo').setAttribute('aria-expanded', 'false');
+      byId('open-application-demo').hidden = true;
+      byId('application-demo-disabled').hidden = false;
+      byId('application-demo-disabled').textContent = error.message || 'Демо-стенд откликов отключён в рабочем режиме. Для ручных откликов на hh.ru используйте расширение браузера выше.';
+      return;
+    }
+    throw error;
+  }
 }
 
 function showApplicationEditor(editing) {
@@ -1073,10 +1400,38 @@ byId('application-refresh').onclick = () => run(
   () => loadApplicationDetail(activeApplication.id, false), byId('application-refresh'),
 );
 
+async function openBilling() {
+  view('billing');
+  const renderVersion = viewVersion;
+  const root = byId('billing-models-summary');
+  const loading = document.createElement('p');
+  loading.className = 'billing-muted';
+  loading.textContent = 'Загружаем активные модели…';
+  root.replaceChildren(loading);
+  const settings = await api('/settings');
+  if (renderVersion !== viewVersion || byId('billing').hidden) return;
+  const rows = ['speech', 'text', 'vision'].map((kind) => {
+    const activeModel = resolveActiveModel(settings, kind);
+    const row = document.createElement('div');
+    row.className = 'billing-model-row';
+    const label = document.createElement('span');
+    label.textContent = modelLabels[kind];
+    const value = document.createElement('strong');
+    value.textContent = cleanModelName(activeModel);
+    row.append(label, value);
+    return row;
+  });
+  root.replaceChildren(...rows);
+}
+
+byId('open-billing').onclick = () => run(openBilling, byId('open-billing'));
+byId('billing-back').onclick = () => run(runHistory, byId('billing-back'));
+
 async function openInitialSection() {
   const section = window.location.hash.slice(1);
   if (section === 'settings') await loadSettings();
   else if (section === 'documents') await loadDocuments();
+  else if (section === 'billing') await openBilling();
   else await runHistory();
 }
 

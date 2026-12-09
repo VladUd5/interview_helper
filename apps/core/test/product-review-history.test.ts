@@ -44,24 +44,43 @@ describe('FINAL-01: кабинетная история и evidence review API',
     expect(page).toMatchObject({ meeting: { state: 'closed' }, events: [{ id: ids[0] }], nextCursor: expect.any(String) });
     expect(next).toMatchObject({ events: [{ id: ids[1] }], nextCursor: null });
     expect((await get(active, a.cookie)).json()).toMatchObject({ meeting: { id: meeting.meetingId }, events: [{ id: ids[0] }, { id: ids[1] }] });
-    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'pending' });
-    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'pending' });
-    const claim = () => core.app.inject({ method: 'POST', url: '/internal/review-worker/claim', headers: workerHeaders, payload: {} });
+    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'worker_unavailable' });
+    await core.app.inject({
+      method: 'POST', url: '/internal/review-worker/heartbeat', headers: workerHeaders,
+      payload: { workerId: 'product-review-worker-v2', protocolVersion: 2, modelStatus: 'verified' },
+    });
+    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'pending', reviewVersion: 2 });
+    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'pending', reviewVersion: 2 });
+    const claim = () => core.app.inject({ method: 'POST', url: '/internal/review-worker/v2/claim', headers: workerHeaders, payload: {} });
     const jobs = await Promise.all([claim(), claim()]);
     const leased = jobs.map(response => response.json().job).filter(Boolean);
     expect(leased).toHaveLength(1);
-    const finish = (token: string, output: object) => core.app.inject({
-      method: 'POST', url: '/internal/review-worker/finish', headers: workerHeaders,
-      payload: { meetingId: meeting.meetingId, token, ...output },
+    const finishChunk = (job: { closureId: string; inputRevision: string; ordinal: number; token: string }, output: object) => core.app.inject({
+      method: 'POST', url: '/internal/review-worker/v2/finish-chunk', headers: workerHeaders,
+      payload: {
+        meetingId: meeting.meetingId, closureId: job.closureId, inputRevision: job.inputRevision,
+        ordinal: job.ordinal, token: job.token, ...output,
+      },
     });
-    expect((await finish(leased[0].token, { outcome: 'failed' })).json()).toEqual({ accepted: true });
-    expect((await get(active + '/review', a.cookie)).json()).toEqual({ state: 'failed' });
-    expect((await write('POST', active + '/review', a.cookie)).json()).toEqual({ state: 'pending' });
+    const finishSynth = (job: { closureId: string; inputRevision: string; token: string }, output: object) => core.app.inject({
+      method: 'POST', url: '/internal/review-worker/v2/finish-synthesis', headers: workerHeaders,
+      payload: {
+        meetingId: meeting.meetingId, closureId: job.closureId, inputRevision: job.inputRevision,
+        token: job.token, ...output,
+      },
+    });
+    expect((await finishChunk(leased[0], { outcome: 'failed' })).json()).toEqual({ accepted: true });
+    expect((await get(active + '/review', a.cookie)).json()).toMatchObject({ state: 'failed', reviewVersion: 2 });
+    expect((await write('POST', active + '/review', a.cookie)).json()).toMatchObject({ state: 'pending', reviewVersion: 2 });
     const retry = (await claim()).json().job;
     const item = { kind: 'topic', text: 'Fixture analysis', evidence: [{ eventId: event.id, quote }] };
-    expect((await finish(retry.token, { outcome: 'completed', items: [item] })).json()).toEqual({ accepted: true });
-    expect((await get(active + '/review', a.cookie)).json()).toMatchObject({ state: 'ready',
-      items: [item], coverage: { includedEvents: 2, deliveryConfirmed: false } });
+    const v2Output = { items: [item], questionCoverage: [], observedGaps: [], practiceTopics: [] };
+    expect((await finishChunk(retry, { outcome: 'completed', output: v2Output })).json()).toEqual({ accepted: true });
+    const synth = (await claim()).json().job;
+    expect(synth.stage).toBe('synthesis');
+    expect((await finishSynth(synth, { outcome: 'completed', output: v2Output })).json()).toEqual({ accepted: true });
+    expect((await get(active + '/review', a.cookie)).json()).toMatchObject({ state: 'ready', reviewVersion: 2,
+      items: [item], coverage: { includedEvents: 2, totalEligibleEvents: 2, coveredEvents: 2, deliveryConfirmed: false } });
     await ingestEvents(core.db, [utter(meeting.meetingId, +T0 + 20, 'Late evidence')], T0);
     expect((await get(active + '/review', a.cookie)).json()).toEqual({ state: 'outdated' });
     expect((await get(active + '/review', b.cookie)).statusCode).toBe(404);

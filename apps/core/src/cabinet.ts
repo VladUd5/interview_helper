@@ -12,11 +12,33 @@ import { getModelChoices, setModel } from './settings.js';
 import { readModelLatency, readSpeechLatency } from './latency.js';
 import { listCatalog } from './catalog.js';
 import { stripNul } from './nul.js';
-import { deleteDocument, documentBytes, findDocumentSearchResults, listDocuments, MAX_DOCUMENT_BASE64, uploadDocument } from './documents.js';
+import {
+  deleteDocument,
+  documentBytes,
+  getSemanticConsent,
+  listDocuments,
+  MAX_DOCUMENT_BASE64,
+  requestDocumentReindex,
+  searchCabinetDocuments,
+  setSemanticConsent,
+  uploadDocument,
+} from './documents.js';
+import type { EmbeddingProvider } from './embedding-provider.js';
 
 import { applicationRoutes } from './applications/routes.js';
-import { deleteDesktopHistory, readDesktopHistory, readDesktopHistoryEvent } from './desktop-account.js';
-import { readEvidenceReview, requestEvidenceReview } from './evidence-review-jobs.js';
+import {
+  deleteDesktopHistory,
+  readDesktopHistory,
+  readDesktopHistoryEvent,
+  type ModelReconciliationNotice,
+} from './desktop-account.js';
+import {
+  MAX_CHUNKS_BUDGET_LIMIT,
+  continueEvidenceReview,
+  readEvidenceReview,
+  readEvidenceReviewChunks,
+  requestEvidenceReviewV2,
+} from './evidence-review-jobs.js';
 
 export const CABINET_PREFIX = '/cabinet/api';
 const COOKIE_NAME = 'cabinet_session';
@@ -30,7 +52,27 @@ interface CabinetOptions {
   mailer: Mailer;
   config: CoreConfig;
   evidenceReviewEnabled: boolean;
+  embeddingProvider?: EmbeddingProvider;
+  reviewWorkerHeartbeatTtlSeconds?: number;
+  onInvalidateActiveSession?: (userId?: string) => void;
 }
+
+const reviewRequestBody = z.object({
+  continuePartial: z.boolean().optional(),
+  maxChunksBudget: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+  additionalChunks: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+}).strict();
+const continueReviewBody = z.object({
+  additionalChunks: z.number().int().min(1).max(MAX_CHUNKS_BUDGET_LIMIT).optional(),
+}).strict();
+const chunksQuery = z.object({
+  offset: z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(0).max(5000)).optional(),
+  limit: z.string().regex(/^\d{1,2}$/).transform(Number).pipe(z.number().int().min(1).max(50)).optional(),
+}).strict();
+const semanticSettingsBody = z.object({
+  enabled: z.boolean(),
+  enqueueExisting: z.boolean().optional(),
+}).strict();
 
 // The cookie contains the existing signed token, never returned in JSON or read by JS.
 function cookie(value: string, config: CoreConfig, clear = false): string {
@@ -46,7 +88,10 @@ function sessionToken(header: string | undefined): string | undefined {
   return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) ? value : undefined;
 }
 
-export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { db, signer, mailer, config, evidenceReviewEnabled }) => {
+export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
+  app,
+  { db, signer, mailer, config, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession },
+) => {
   app.addHook('onRequest', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     // No CORS: a cross-origin browser cannot send this non-safelisted header.
@@ -93,7 +138,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
   };
   const unauthorized = { error: 'unauthorized', message: 'Войдите в кабинет' };
 
-  void app.register(applicationRoutes, { prefix: '/applications', db, currentUser });
+  void app.register(applicationRoutes, { prefix: '/applications', db, currentUser, nodeEnv: config.nodeEnv });
 
   app.get('/me', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
@@ -135,21 +180,58 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
     if (!isUuid(req.params.id)) throw new CoreError('not_found');
-    return readEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled);
+    return readEvidenceReview(
+      db,
+      { userId: user.id, meetingId: req.params.id },
+      evidenceReviewEnabled,
+      { heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds },
+    );
   });
 
   app.post<{ Params: { id: string } }>('/meetings/:id/review', { bodyLimit: 1024 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
     if (!isUuid(req.params.id)) throw new CoreError('not_found');
-    return requestEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled);
+    const body = req.body === undefined || req.body === null ? {} : reviewRequestBody.parse(req.body);
+    const scope = { userId: user.id, meetingId: req.params.id };
+    if (body.continuePartial) {
+      return continueEvidenceReview(db, scope, evidenceReviewEnabled, {
+        additionalChunks: body.additionalChunks,
+        heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+      });
+    }
+    return requestEvidenceReviewV2(db, scope, evidenceReviewEnabled, {
+      maxChunksBudget: body.maxChunksBudget,
+      heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+    });
+  });
+
+  app.post<{ Params: { id: string } }>('/meetings/:id/review/continue', { bodyLimit: 1024 }, async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    const body = req.body === undefined || req.body === null ? {} : continueReviewBody.parse(req.body);
+    return continueEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled, {
+      additionalChunks: body.additionalChunks,
+      heartbeatTtlSeconds: reviewWorkerHeartbeatTtlSeconds,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/meetings/:id/review/chunks', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    if (!isUuid(req.params.id)) throw new CoreError('not_found');
+    const { offset, limit } = chunksQuery.parse(req.query);
+    return readEvidenceReviewChunks(db, { userId: user.id, meetingId: req.params.id }, { offset, limit });
   });
 
   app.delete<{ Params: { id: string } }>('/meetings/:id', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
     if (!isUuid(req.params.id)) throw new CoreError('not_found');
-    return deleteDesktopHistory(db, user.id, req.params.id);
+    const deleted = await deleteDesktopHistory(db, user.id, req.params.id);
+    onInvalidateActiveSession?.(user.id);
+    return deleted;
   });
 
   app.get('/settings', async (req, reply) => {
@@ -167,7 +249,19 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     const choices = { speech: applicable('speech', rawChoices.speech), text: applicable('text', rawChoices.text), vision: applicable('vision', rawChoices.vision) };
     const defaultChoices = Object.fromEntries(defaults.rows.map(({ name, model_key }) => [name,
       applicable(name === 'fast' ? 'text' : name as 'speech' | 'text' | 'vision', model_key)]));
+    const unavailable = (['speech', 'text', 'vision'] as const).filter((kind) => rawChoices[kind] && !choices[kind]);
+    const reconciliationNotices: ModelReconciliationNotice[] = unavailable.map((kind) => {
+      const previousKey = rawChoices[kind]!;
+      const entry = models.find((model) => model.key === previousKey);
+      const reason: ModelReconciliationNotice['reason'] = !entry
+        ? 'missing'
+        : entry.kind !== kind
+          ? 'wrong_kind'
+          : 'disabled';
+      return { kind, previousKey, fallbackKey: defaultChoices[kind] ?? null, reason };
+    });
     return { context, choices,
+      ...(unavailable.length ? { unavailable, reconciliationNotices } : {}),
       defaults: defaultChoices,
       models: models.filter((model) => nexaraCatalog || model.enabled).map(({ key, kind, title, provider, reasoning, fallbacks, medianFirstTokenMs, enabled, features }) => ({
       key, kind, title, provider, reasoning, enabled, features,
@@ -237,7 +331,50 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
   app.get('/documents', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
-    return { documents: await listDocuments(db, user.id) };
+    const [documents, consent] = await Promise.all([
+      listDocuments(db, user.id),
+      getSemanticConsent(db, user.id),
+    ]);
+    return {
+      documents,
+      semantic: {
+        enabled: consent.enabled,
+        updatedAt: consent.updatedAt?.toISOString() ?? null,
+        providerEnabled: Boolean(embeddingProvider?.enabled),
+        modelKey: embeddingProvider?.enabled ? embeddingProvider.modelKey : null,
+      },
+    };
+  });
+
+  app.get('/documents/semantic-settings', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    const consent = await getSemanticConsent(db, user.id);
+    return {
+      enabled: consent.enabled,
+      updatedAt: consent.updatedAt?.toISOString() ?? null,
+      providerEnabled: Boolean(embeddingProvider?.enabled),
+      modelKey: embeddingProvider?.enabled ? embeddingProvider.modelKey : null,
+    };
+  });
+
+  app.post('/documents/semantic-settings', { bodyLimit: 1024 }, async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    const { enabled, enqueueExisting } = semanticSettingsBody.parse(req.body);
+    const modelKey = embeddingProvider?.enabled ? embeddingProvider.modelKey : undefined;
+    const result = await setSemanticConsent(db, user.id, enabled, {
+      modelKey,
+      enqueueExisting: enabled ? Boolean(enqueueExisting) : false,
+    });
+    return {
+      enabled: result.enabled,
+      updatedAt: result.updatedAt.toISOString(),
+      queuedDocuments: result.queuedDocuments,
+      deletedVectors: result.deletedVectors,
+      providerEnabled: Boolean(embeddingProvider?.enabled),
+      modelKey: modelKey ?? null,
+    };
   });
 
   app.post('/documents', { bodyLimit: MAX_DOCUMENT_BASE64 + 4096 }, async (req, reply) => {
@@ -248,6 +385,18 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
       format: z.enum(['txt', 'md', 'pdf']), content: z.string().min(1).max(MAX_DOCUMENT_BASE64),
     }).strict().parse(req.body);
     return { document: await uploadDocument(db, user.id, { name, format, bytes: documentBytes(content) }) };
+  });
+
+  app.post<{ Params: { id: string } }>('/documents/:id/reindex', { bodyLimit: 512 }, async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    const { id } = req.params;
+    if (!isUuid(id)) throw new CoreError('not_found');
+    if (!embeddingProvider?.enabled) {
+      throw new CoreError('invalid', 'Семантическая индексация не включена на сервере');
+    }
+    const result = await requestDocumentReindex(db, user.id, id, { modelKey: embeddingProvider.modelKey });
+    return { ...result, modelKey: embeddingProvider.modelKey };
   });
 
   app.delete<{ Params: { id: string } }>('/documents/:id', async (req, reply) => {
@@ -262,13 +411,14 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (app, { d
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
     const { query } = z.object({ query: z.string().trim().min(1).max(2_000) }).strict().parse(req.body);
-    const results = await findDocumentSearchResults(db, user.id, query);
-    return { fragments: results.map(({ text }) => text), results };
+    const { results, mode } = await searchCabinetDocuments(db, user.id, query, { embeddingProvider });
+    return { fragments: results.map(({ text }) => text), results, mode };
   });
 
   app.post('/auth/logout', async (_req, reply) => {
     // Client-side logout only: a copied token remains valid until its expiry.
     reply.header('Set-Cookie', cookie('', config, true));
+    onInvalidateActiveSession?.();
     return { ok: true };
   });
 };

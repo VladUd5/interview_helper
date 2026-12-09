@@ -16,6 +16,19 @@ const ANSWER_BUFFER_BYTES = 256 * 1024;
 type UnaryCall = grpc.ServerUnaryCall<any, any>;
 type StreamCall = grpc.ServerWritableStream<any, { textDelta: string; turnId?: string; sourceQuestionId?: string }>;
 
+const TRUSTED_GRPC_MESSAGES: ReadonlyMap<grpc.status, ReadonlySet<string>> = new Map([
+  [grpc.status.UNAUTHENTICATED, new Set(['Unauthenticated'])],
+  [grpc.status.PERMISSION_DENIED, new Set(['Access denied'])],
+  [grpc.status.NOT_FOUND, new Set(['Meeting not found'])],
+  [grpc.status.FAILED_PRECONDITION, new Set(['Meeting state changed'])],
+  [grpc.status.INVALID_ARGUMENT, new Set(['Invalid request'])],
+  [grpc.status.RESOURCE_EXHAUSTED, new Set(['Resource limit reached'])],
+  [grpc.status.UNIMPLEMENTED, new Set(['Safe lifecycle unavailable'])],
+  [grpc.status.UNAVAILABLE, new Set(['Service unavailable', 'Answer interrupted'])],
+  [grpc.status.ABORTED, new Set(['Audio stream replaced'])],
+  [grpc.status.INTERNAL, new Set(['Internal error'])],
+]);
+
 /** Only fixed public messages; no raw exception, metadata or request content is logged. */
 export function failure(error: unknown): grpc.ServiceError {
   if (error instanceof EngineError) {
@@ -36,8 +49,18 @@ export function failure(error: unknown): grpc.ServiceError {
     if (error.code === 'access_denied' || error.code === 'not_allowed') return grpcError(grpc.status.PERMISSION_DENIED, 'Access denied');
   }
   const grpcErr = error as { code?: unknown; details?: unknown } | null;
-  if (grpcErr && typeof grpcErr.code === 'number' && typeof grpcErr.details === 'string' && error instanceof Error) {
-    return error as grpc.ServiceError;
+  if (
+    error instanceof Error
+    && grpcErr
+    && typeof grpcErr.code === 'number'
+    && Number.isInteger(grpcErr.code)
+    && typeof grpcErr.details === 'string'
+  ) {
+    const allowed = TRUSTED_GRPC_MESSAGES.get(grpcErr.code as grpc.status);
+    if (allowed?.has(grpcErr.details)) {
+      // Return a fresh error with empty Metadata so arbitrary attached trailers/headers never leak.
+      return grpcError(grpcErr.code as grpc.status, grpcErr.details);
+    }
   }
   return grpcError(grpc.status.INTERNAL, 'Internal error');
 }
@@ -80,7 +103,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
     (call, callback) => {
       authenticate(call, verifier).then(
         (user) => { if (!call.cancelled) void Promise.resolve().then(() => run(user.userId, call.request)).then((r) => callback(null, r), (e) => callback(failure(e))); },
-        (e) => callback(e),
+        (e) => callback(failure(e)),
       );
     };
   const sessionStream = (run: (userId: string, request: any, options: {
@@ -103,7 +126,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
     });
     void (async () => {
       let user: AuthUser;
-      try { user = await authenticate(call, verifier); } catch (e) { fail(e as grpc.ServiceError); return; }
+      try { user = await authenticate(call, verifier); } catch (e) { fail(failure(e)); return; }
       if (stopped || call.cancelled) return;
       const result = await run(user.userId, call.request, {
         maxBufferedBytes: ANSWER_BUFFER_BYTES,
@@ -215,7 +238,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
       });
       void (async () => {
         let user: AuthUser;
-        try { user = await authenticate(call, verifier); } catch (e) { fail(e as grpc.ServiceError); return; }
+        try { user = await authenticate(call, verifier); } catch (e) { fail(failure(e)); return; }
         if (stopped || call.cancelled) return;
         const id = meetingId(call.request.meetingId);
         const text = textField(call.request.text, TEXT_LIMIT);

@@ -48,6 +48,35 @@ export class NexaraSpeech implements SpeechProvider {
     this.maxStreams = a.maxStreams ?? 8;
   }
 
+  get capacity(): { active: number; max: number; available: number } {
+    return {
+      active: this.activeStreams,
+      max: this.maxStreams,
+      available: Math.max(0, this.maxStreams - this.activeStreams),
+    };
+  }
+
+  canOpenLanes(count: number): boolean {
+    if (!Number.isSafeInteger(count) || count < 0) return false;
+    if (!this.a.apiKey) return true;
+    return this.activeStreams + count <= this.maxStreams;
+  }
+
+  /** Atomically reserves both independent lanes (`me` and `them`) or fails without leaking a single stream. */
+  openPair(first: SpeechOpen, second: SpeechOpen): [SpeechStream, SpeechStream] {
+    if (this.a.apiKey && this.activeStreams + 2 > this.maxStreams) {
+      throw new Error('Nexara stream capacity is exhausted: 2 independent lanes are required');
+    }
+    const streamA = this.open(first);
+    try {
+      const streamB = this.open(second);
+      return [streamA, streamB];
+    } catch (error) {
+      streamA.close();
+      throw error;
+    }
+  }
+
   open(o: SpeechOpen): SpeechStream {
     if (!this.a.apiKey) {
       o.onSignal({ kind: 'status', state: 'unavailable' });
@@ -89,6 +118,7 @@ class NexaraStream implements SpeechStream {
   private sentAudioBytes = 0;
   private confirmedAudioBytes = 0;
   private lastCompletedTurn = -1;
+  private lastTurnSignature: string | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
   private keepalive: NodeJS.Timeout;
   private drainTimer: NodeJS.Timeout | undefined;
@@ -129,6 +159,8 @@ class NexaraStream implements SpeechStream {
     this.closing = true;
     clearInterval(this.keepalive);
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.readinessTimer);
+    this.clearPing();
     if (!this.ready || this.ws.readyState !== WebSocket.OPEN) {
       if (this.ws.readyState === WebSocket.CONNECTING) this.ws.terminate();
       else this.ws.close();
@@ -178,8 +210,14 @@ class NexaraStream implements SpeechStream {
     });
     ws.on('message', (data, isBinary) => { if (generation === this.generation && !isBinary) this.onMessage(data.toString(), generation); });
     ws.on('pong', (data) => { if (generation === this.generation) this.onPong(data); });
-    ws.on('error', (error) => this.socketFailure(generation, this.safeError(error), undefined));
-    ws.on('close', (code) => this.socketFailure(generation, new Error(`Nexara connection closed (${code})`), code));
+    ws.on('error', (error) => {
+      if (this.closing && !this.done && generation === this.generation) { this.finish(this.safeError(error)); return; }
+      this.socketFailure(generation, this.safeError(error), undefined);
+    });
+    ws.on('close', (code) => {
+      if (this.closing && !this.done && generation === this.generation) { this.finish(); return; }
+      this.socketFailure(generation, new Error(`Nexara connection closed (${code})`), code);
+    });
   }
 
   private enqueue(pcm: Buffer): void {
@@ -251,6 +289,7 @@ class NexaraStream implements SpeechStream {
       this.sentAudioBytes = 0;
       this.confirmedAudioBytes = 0;
       this.lastCompletedTurn = -1;
+      this.lastTurnSignature = undefined;
       this.currentTurn.clear();
       this.provisionallyEndedTurns.clear();
       this.speechOnsets.clear();
@@ -314,8 +353,12 @@ class NexaraStream implements SpeechStream {
       const tracked = event.turn === undefined ? undefined : this.currentTurn.get(event.turn);
       const start = [words[0]?.start, event.start, tracked?.start].find(validOffset) ?? 0;
       const end = [words.at(-1)?.end, event.end, tracked?.end].find(validOffset) ?? start;
+      const text = typeof event.text === 'string' ? event.text : '';
+      const signature = `${start}:${end}:${text.trim()}`;
+      if (event.turn === undefined && signature === this.lastTurnSignature) return;
+      this.lastTurnSignature = signature;
       this.confirmedAudioBytes = Math.max(this.confirmedAudioBytes, Math.floor(end * BYTES_PER_SEC / 1000));
-      this.o.onSignal({ kind: 'turn_end', text: typeof event.text === 'string' ? event.text : '', startSec: start / 1000, endSec: end / 1000,
+      this.o.onSignal({ kind: 'turn_end', text, startSec: start / 1000, endSec: end / 1000,
         ...(event.turn !== undefined ? { turn: event.turn } : {}),
         ...(typeof event.confidence === 'number' && Number.isFinite(event.confidence) ? { confidence: event.confidence } : {}) });
       if (event.turn !== undefined) {
@@ -343,12 +386,21 @@ class NexaraStream implements SpeechStream {
   private socketFailure(generation: number, error: Error, closeCode: number | undefined, httpStatus?: number, additionalLostBytes = 0): void {
     if (this.done || this.closing || generation !== this.generation) return;
     this.generation++;
+    clearTimeout(this.readinessTimer);
     this.clearPing();
     this.connection?.finish(true);
     this.connection = undefined;
-    const lostAudioBytes = Math.max(0, this.sentAudioBytes - this.confirmedAudioBytes) + this.queuedBytes + this.partial.length + additionalLostBytes;
+    const unconfirmed = Math.max(0, this.sentAudioBytes - this.confirmedAudioBytes);
+    const lostAudioBytes = unconfirmed + this.queuedBytes + this.partial.length + additionalLostBytes;
+    const reconnectLostBytes = unconfirmed + this.partial.length + additionalLostBytes;
+    this.sentAudioBytes = 0;
+    this.confirmedAudioBytes = 0;
+    this.partial = Buffer.alloc(0);
     this.ready = false;
     this.currentTurn.clear();
+    this.provisionallyEndedTurns.clear();
+    this.speechOnsets.clear();
+    this.dispatch.length = 0;
     if (this.sessionStartedAt > 0 && performance.now() - this.sessionStartedAt >= RETRY_RESET_AFTER_MS) this.retryAttempts = 0;
     this.sessionStartedAt = 0;
     const terminalCodes = new Set([4000, 4003, 4004, 4009, 4402]);
@@ -356,7 +408,7 @@ class NexaraStream implements SpeechStream {
       && ![401, 402, 429].includes(httpStatus ?? -1)
       && !error.message.includes('protocol error');
     if (retryable && this.retryAttempts < this.maxReconnects) {
-      this.emitStatus('reconnecting', undefined, Math.max(0, this.sentAudioBytes - this.confirmedAudioBytes) + additionalLostBytes);
+      this.emitStatus('reconnecting', undefined, reconnectLostBytes);
       const wait = RECONNECT_DELAYS_MS[this.retryAttempts++]!;
       this.ws.terminate();
       this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connect(); }, wait);
@@ -383,11 +435,12 @@ class NexaraStream implements SpeechStream {
 
   private sendKeepalive(): void {
     if (!this.ready || this.closing || this.done || this.ws.readyState !== WebSocket.OPEN) return;
-    if (Date.now() - this.lastAudioAt < KEEPALIVE_MS) return;
     const generation = this.generation;
-    this.ws.send(JSON.stringify({ type: 'keepalive' }), (error) => {
-      if (error) this.socketFailure(generation, new Error('Nexara keepalive send failed'), undefined);
-    });
+    if (Date.now() - this.lastAudioAt >= KEEPALIVE_MS) {
+      this.ws.send(JSON.stringify({ type: 'keepalive' }), (error) => {
+        if (error) this.socketFailure(generation, new Error('Nexara keepalive send failed'), undefined);
+      });
+    }
     if (this.pingPayload !== undefined) return;
     const payload = Buffer.from(String(++this.pingSequence));
     const sentAt = performance.now();
@@ -446,6 +499,8 @@ class NexaraStream implements SpeechStream {
     clearTimeout(this.readinessTimer);
     clearTimeout(this.reconnectTimer);
     this.clearPing();
+    this.ws.removeAllListeners();
+    this.ws.on('error', () => {});
     if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) this.ws.terminate();
     this.onFinished();
     this.resolveDone();

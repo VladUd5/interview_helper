@@ -20,6 +20,11 @@
     <input id="campaign-file" type="file" accept=".json,application/json">
     <label for="cover-letter">Сопроводительное письмо</label>
     <textarea id="cover-letter" rows="5"></textarea>
+    <p id="letter-meta"></p>
+    <div class="actions">
+      <button id="copy-letter" type="button" disabled>Скопировать письмо</button>
+    </div>
+    <p id="resume-identity" hidden></p>
     <p id="summary" hidden></p>
     <div class="actions">
       <button id="preview" type="button" disabled>Проверить подборку</button>
@@ -31,9 +36,11 @@
     <p id="selection" hidden></p>
     <div class="actions">
       <button id="start" type="button" disabled>Открыть вакансию на HH</button>
+      <button id="prepare" type="button" disabled>Подготовить форму на HH (без отправки)</button>
       <button id="stop" type="button" disabled>Остановить</button>
     </div>
     <p id="status" role="status">Отклики отправляются только вами на hh.ru.</p>
+    <p id="handoff-instructions" hidden></p>
     <section id="manual-history-section" hidden>
       <h2>Локальная история проверки</h2>
       <ul id="manual-history"></ul>

@@ -1,6 +1,6 @@
 import { DEFAULT_APPEARANCE, normalizeAppearance, normalizeVisibility } from "./appearance.js";
-import { bindFocusGuide } from "./guide.js";
-import { mountHistoryReview, type HistoryReview, type ReviewSource } from "./history-review.js";
+import { bindFocusGuide, closeActiveFocusGuide, maybeAutoOpenFocusGuide } from "./guide.js";
+import { mountHistoryReview, type HistoryReview, type ReviewHandle, type ReviewSource } from "./history-review.js";
 
 type Privacy = { status: "checking" | "verified" | "unsupported" | "lost"; generation: number };
 type InputState = { clickThrough: boolean; clickThroughAvailable: boolean; modeShortcut: string; clickThroughShortcut: string; modeShortcutRegistered: boolean;
@@ -15,10 +15,14 @@ type LatencyMetric = {
   measuredAt: string | null; source: "live-traffic" | "live-benchmark" | "transport-probe" | "offline-fixture";
   boundary: string; mode: string; stale?: boolean; status?: string;
 };
+type ModelReconciliationNotice = {
+  kind: ModelKind; previousKey: string; fallbackKey: string | null; reason: "disabled" | "missing" | "wrong_kind";
+};
 type ModelProfiles = {
   choices: Record<ModelKind, string | null>;
   defaults: Record<ModelKind, string | null>;
   unavailable?: ModelKind[];
+  reconciliationNotices?: ModelReconciliationNotice[];
   models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high";
     enabled?: boolean; features?: string[]; medianFirstTokenMs?: number; fallbacks?: string[] }[];
   latency?: { models?: Record<string, { apiRtt?: LatencyMetric | null; ttft?: LatencyMetric | null }>;
@@ -59,7 +63,7 @@ type DesktopEvent = Materials & {
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
 type Preview = { id: number; dataUrl: string | null };
-type Operation = "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
+type Operation = "restore-session" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
   "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
@@ -122,9 +126,15 @@ let currentAnswerModel = "";
 let currentFallbackIndex: number | undefined;
 let currentAnswerTTFT: number | undefined;
 let latestAnswerSpeed: number | undefined;
-let speechConnections: Record<string, { status: string; apiRttMs?: number }> = {};
+let clientNodeRttMs: number | undefined;
+let questionEndToAnswerMs: number | undefined;
+let activeTurnOriginPerfMs: number | undefined;
+let activeTurnFirstVisibleRecorded = false;
+const questionPerfById = new Map<string, number>();
+let speechConnections: Record<string, { status: string; rawStatus: string; apiRttMs?: number; lostAudioBytes?: number }> = {};
 let lastSpeechRecognition: { lane: string; metric: string; ms: number } | undefined;
 let currentFallbackReason: string | undefined;
+let activeReviewHandle: ReviewHandle | undefined;
 let liveOutcome: string | undefined;
 let incompleteSectionOutcome: string | undefined;
 const previousTurns: PreviousTurn[] = [];
@@ -174,7 +184,26 @@ const fitBatchMs = 200;
 const questionIdleMs = 650;
 const fitStepPx = 24;
 
+function disposeActiveReview(): void {
+  activeReviewHandle?.dispose();
+  activeReviewHandle = undefined;
+}
+
+function clearLiveTelemetry(preserveClientRtt = false): void {
+  currentAnswerModel = "";
+  currentFallbackIndex = currentAnswerTTFT = latestAnswerSpeed = undefined;
+  if (!preserveClientRtt) clientNodeRttMs = undefined;
+  questionEndToAnswerMs = activeTurnOriginPerfMs = undefined;
+  activeTurnFirstVisibleRecorded = false;
+  questionPerfById.clear();
+  speechConnections = {};
+  lastSpeechRecognition = undefined;
+  currentFallbackReason = undefined;
+}
+
 function render(template: string): number {
+  closeActiveFocusGuide();
+  disposeActiveReview();
   stopFocusFit();
   focusTopbar.replaceChildren();
   windowActions.open = false;
@@ -353,6 +382,8 @@ function failure(error: unknown): { code?: string; message: string } {
 }
 
 function clearSession(): void {
+  closeActiveFocusGuide();
+  disposeActiveReview();
   stopModelRefresh();
   stopFocusFit();
   authenticated = false;
@@ -372,8 +403,7 @@ function clearSession(): void {
   modelsNotice = "";
   active = undefined;
   liveQuestion = liveAnswer = draft = "";
-  currentAnswerModel = ""; currentFallbackIndex = currentAnswerTTFT = latestAnswerSpeed = undefined;
-  speechConnections = {}; lastSpeechRecognition = undefined; currentFallbackReason = undefined;
+  clearLiveTelemetry();
   liveSections.clear();
   clearPreviousTurns();
   clearMaterials();
@@ -395,7 +425,7 @@ function onError(error: unknown): void {
   // The Focus stream status already reports this error and recovery action.
   if (error instanceof UnconfirmedAnswerError && selectedTab === "focus" && streamStatus === error.message) return;
   const info = failure(error);
-  if (["unauthenticated", "unauthorized", "session-expired", "runtime-unavailable"].includes(info.code ?? "")) {
+  if (["unauthenticated", "unauthorized", "forbidden", "session-expired", "runtime-unavailable"].includes(info.code ?? "")) {
     clearSession();
     showLogin();
   }
@@ -417,7 +447,10 @@ async function call<T>(op: Operation, args: Record<string, unknown> = {}, delta?
 }
 
 async function readActive(): Promise<Active> {
+  const startedAt = performance.now();
   const result = await call<Active>("active");
+  const rtt = performance.now() - startedAt;
+  if (Number.isFinite(rtt) && rtt >= 0) clientNodeRttMs = Math.round(rtt);
   return result.meeting?.state === "closed" ? { ...result, meeting: null } : result;
 }
 
@@ -469,11 +502,30 @@ function updatePrivacy(next: Privacy): void {
   if (next.generation <= privacy.generation) return;
   privacy = next;
   clearSession();
-  if (next.status === "verified") showLogin();
+  const endBtn = document.getElementById("end-meeting");
+  if (endBtn) endBtn.hidden = true;
+  if (next.status === "verified") void tryRestoreOrLogin(next.generation);
   else showNeutral();
 }
 
+async function tryRestoreOrLogin(generation: number): Promise<void> {
+  try {
+    const result = await call<{ restored?: boolean }>("restore-session");
+    if (generation !== privacy.generation || privacy.status !== "verified") return;
+    if (result?.restored) {
+      authenticated = true;
+      showFocus();
+      await refreshFocus();
+      return;
+    }
+  } catch { /* Fall back to manual email login when no saved session or offline. */ }
+  if (generation !== privacy.generation || privacy.status !== "verified") return;
+  showLogin();
+}
+
 function showLogin(): void {
+  const endBtn = document.getElementById("end-meeting");
+  if (endBtn) endBtn.hidden = true;
   const token = render("login");
   const email = byId<HTMLInputElement>("email");
   const code = byId<HTMLInputElement>("code");
@@ -559,6 +611,7 @@ function drawFocus(): void {
   byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending || contextBusy || !contextReady;
   byId<HTMLButtonElement>("confirm-replace").disabled = modelSavePending || contextBusy || !contextReady || !context;
   byId("focus-guide-slot").hidden = !active || Boolean(meeting);
+  if (active && !meeting) maybeAutoOpenFocusGuide();
   byId("resume-meeting").hidden = !meeting?.canResume || meeting.canContinue;
   byId("replace-meeting").hidden = !meeting || meeting.canContinue || !context;
   byId("open-ended-history").hidden = !lastEndedMeetingId || Boolean(meeting);
@@ -645,23 +698,36 @@ function drawLiveAnswer(): void {
   materials.hidden = !hasText || !materials.childElementCount;
 }
 
+function drawLiveLatencySummary(): void {
+  const summary = document.getElementById("live-latency-summary");
+  if (!summary) return;
+  const clientRtt = clientNodeRttMs !== undefined ? `${Math.round(clientNodeRttMs)} мс (client-monotonic)` : "нет данных";
+  const q2a = questionEndToAnswerMs !== undefined ? `${Math.round(questionEndToAnswerMs)} мс (client-monotonic)` : "нет данных";
+  const ttft = currentAnswerTTFT !== undefined ? `${Math.round(currentAnswerTTFT)} мс (node-monotonic)` : "нет данных";
+  summary.textContent = `Клиент→Node RTT: ${clientRtt} · Вопрос → первый ответ: ${q2a} · Последний TTFT: ${ttft}`;
+}
+
 function drawMeetingModelStatus(): void {
   const status = document.getElementById("meeting-model-status");
   if (!status) return;
   const speech = Object.entries(speechConnections).map(([lane, item]) =>
     `${lane === "me" || lane === "microphone" ? "Микрофон" : "Системный звук"}: ${item.status}` +
+    (item.lostAudioBytes ? ` · потеряно ${item.lostAudioBytes} байт` : "") +
     (item.apiRttMs !== undefined && Number.isFinite(item.apiRttMs) && item.apiRttMs >= 0 ? ` · WebSocket RTT ${Math.round(item.apiRttMs)} мс` : "")).join("; ");
   const recognized = lastSpeechRecognition ? `${lastSpeechRecognition.lane === "me" || lastSpeechRecognition.lane === "microphone" ? "Микрофон" : "Системный звук"}: ` +
     `${lastSpeechRecognition.metric === "silenceToFinal" ? "сигнал тишины → финал" : "первое слово"} ${Math.round(lastSpeechRecognition.ms)} мс (engine-only)` : "";
+  const clientRtt = clientNodeRttMs !== undefined ? `Клиент→Node RTT ${Math.round(clientNodeRttMs)} мс` : "";
   const displayModel = modelProfiles?.models.find((model) => model.key === currentAnswerModel)?.title ?? currentAnswerModel;
   const answer = displayModel ? `Ответ: ${displayModel}${currentFallbackIndex ? ` · резерв №${currentFallbackIndex + 1}` : ""}` : "";
   const fallbackLabels: Record<string, string> = { deadline: "истёк срок ожидания", cooldown: "таймаут резерва", empty: "пустой ответ", provider: "ошибка провайдера" };
   const fallback = currentFallbackReason ? `Причина резерва: ${fallbackLabels[currentFallbackReason] ?? "неизвестно"}` : "";
   const timing = currentAnswerTTFT !== undefined ? `TTFT ${Math.round(currentAnswerTTFT)} мс` : "";
+  const endToEnd = questionEndToAnswerMs !== undefined ? `Вопрос → первый ответ ${Math.round(questionEndToAnswerMs)} мс` : "";
   const speed = latestAnswerSpeed !== undefined ? `${Math.round(latestAnswerSpeed)} символов/с` : "";
-  status.textContent = [speech, recognized, answer, fallback, timing, speed].filter(Boolean).join(" · ");
+  status.textContent = [speech, recognized, clientRtt, answer, fallback, timing, endToEnd, speed].filter(Boolean).join(" · ");
   status.hidden = !status.textContent;
   drawSpeechMeasurements();
+  drawLiveLatencySummary();
 }
 
 function clearPreviousTurns(): void {
@@ -674,7 +740,7 @@ function clearPreviousTurns(): void {
   document.getElementById("previous-turn-detail")?.replaceChildren();
 }
 
-function beginLiveTurn(question: string, turnId = ""): void {
+function beginLiveTurn(question: string, turnId = "", originPerfMs?: number): void {
   if (liveQuestion) {
     const attribution = turnMaterials.get(liveTurn);
     previousTurns.push({ turnId: liveTurn, question: liveQuestion, answer: liveAnswer,
@@ -686,6 +752,9 @@ function beginLiveTurn(question: string, turnId = ""): void {
   liveTurn = turnId;
   currentAnswerModel = ""; currentFallbackIndex = currentAnswerTTFT = latestAnswerSpeed = undefined;
   currentFallbackReason = undefined;
+  questionEndToAnswerMs = undefined;
+  activeTurnOriginPerfMs = originPerfMs;
+  activeTurnFirstVisibleRecorded = false;
   if (turnId) observedTurns.add(turnId);
   liveAnswer = "";
   liveOutcome = undefined;
@@ -786,14 +855,29 @@ function bindPreviousTurns(): void {
     const list = byId("previous-turns-list");
     const buttons = list.querySelectorAll<HTMLButtonElement>("button");
     buttons.item(buttons.length - 1)?.click();
+    dialog.hidden = false;
     dialog.showModal();
     list.scrollTop = list.scrollHeight;
   };
-  dialog.onclose = () => trigger.focus({ preventScroll: true });
+  dialog.onclose = () => {
+    dialog.hidden = true;
+    refreshCompositor();
+    trigger.focus({ preventScroll: true });
+  };
 }
 
 function applyAnswerDelta(value: DesktopEvent): void {
   const text = value.textDelta ?? value.text ?? "";
+  if (!activeTurnFirstVisibleRecorded && text.trim().length > 0) {
+    activeTurnFirstVisibleRecorded = true;
+    if (activeTurnOriginPerfMs !== undefined) {
+      const elapsed = performance.now() - activeTurnOriginPerfMs;
+      if (Number.isFinite(elapsed) && elapsed >= 0) {
+        questionEndToAnswerMs = Math.round(elapsed);
+        drawMeetingModelStatus();
+      }
+    }
+  }
   const name = value.section;
   if (name !== "short" && name !== "detail") { liveAnswer += text; return; }
   const section = liveSections.get(name) ?? { section: name, text: "", next: 0 };
@@ -810,7 +894,7 @@ function renderMaterials(container: HTMLElement, attribution?: Materials, open?:
   const note = document.createElement("p");
   note.className = "muted";
   if (refs?.length) {
-    note.textContent = "Передано модели";
+    note.textContent = "Передано модели (фрагменты отправлены в запрос; это не подтверждает цитирование в ответе)";
     const list = document.createElement("ul");
     for (const ref of refs) {
       const row = document.createElement("li");
@@ -979,6 +1063,7 @@ function showFocus(): void {
     });
     if (!started) return;
     liveQuestion = liveAnswer = draft = "";
+    clearLiveTelemetry();
     liveSections.clear();
     clearPreviousTurns();
     clearMaterials();
@@ -1023,12 +1108,17 @@ function showFocus(): void {
   };
   const confirmEnd = byId("end-confirm");
   byId("end-meeting").onclick = () => {
+    const actions = document.getElementById("window-actions") as HTMLDetailsElement | null;
+    if (actions) actions.open = false;
     if (draft) {
       confirmEnd.hidden = false;
       confirmEnd.scrollIntoView({ block: "nearest" });
     }
     else void run(endMeeting, true);
   };
+  const clickThroughBtn = document.getElementById("click-through") as HTMLButtonElement | null;
+  if (clickThroughBtn) clickThroughBtn.onclick = () => void toggleClickThrough();
+  if (inputState) drawInputState(inputState);
   byId("confirm-end").onclick = () => void run(endMeeting, true);
   byId("cancel-end").onclick = () => { confirmEnd.hidden = true; };
 
@@ -1049,6 +1139,7 @@ function showFocus(): void {
     lastEndedMeetingId = meetingId;
     active = undefined;
     draft = liveAnswer = liveQuestion = "";
+    clearLiveTelemetry();
     liveSections.clear();
     clearPreviousTurns();
     clearMaterials();
@@ -1113,6 +1204,7 @@ function bindFocusSettings(): void {
   function openSettings(section?: HTMLElement): void {
     feedback("");
     byId("settings-feedback").textContent = "";
+    dialog.hidden = false;
     dialog.showModal();
     startModelRefresh();
     dialog.scrollTop = 0;
@@ -1125,6 +1217,10 @@ function bindFocusSettings(): void {
   byId("open-settings").onclick = () => openSettings();
   byId("open-meeting-models").onclick = () => openSettings(byId("models-heading"));
   dialog.addEventListener("close", stopModelRefresh);
+  dialog.addEventListener("close", () => {
+    dialog.hidden = true;
+    refreshCompositor();
+  });
   byId<HTMLButtonElement>("refresh-model-latency").onclick = () => void refreshModelLatency(true);
   for (const kind of ["speech", "text", "vision"] as const) {
     byId<HTMLSelectElement>(`${kind}-model`).onchange = () => drawModelSave(kind);
@@ -1190,15 +1286,18 @@ function drawModelSave(kind: ModelKind): void {
   const selected = modelProfiles?.models.find(model => model.kind === kind && model.key === select.value);
   const fallbacks = (selected?.fallbacks ?? []).map(key => modelProfiles?.models.find(model => model.key === key)?.title).filter(Boolean);
   const details = byId(`${kind}-model-status`);
-  const choiceStatus = modelProfiles?.unavailable?.includes(kind) ? "Прежний выбор недоступен. " : "";
-  const current = active?.meeting?.[`${kind}Model`] || undefined;
+  const reconciliation = modelProfiles?.reconciliationNotices?.find(item => item.kind === kind);
   const modelName = (key: string) => modelProfiles?.models.find((model) => model.key === key)?.title ?? key;
+  const choiceStatus = reconciliation
+    ? `Прежний выбор (${modelName(reconciliation.previousKey)}) стал недоступен — для следующей встречи выбран профиль по умолчанию. `
+    : modelProfiles?.unavailable?.includes(kind) ? "Прежний выбор недоступен. " : "";
+  const current = active?.meeting?.[`${kind}Model`] || undefined;
   const pinned = current ? ` Сейчас: ${modelName(current)}.` : "";
   const pending = current && effective && current !== effective ? ` Со следующей встречи: ${modelName(effective)}.` : "";
   details.textContent = modelProfiles ? choiceStatus + (modelProfiles.choices[kind] ? "Настроено в аккаунте." :
     modelProfiles.defaults[kind] ? "По умолчанию." : "Модель по умолчанию недоступна.")
     + (selected ? ` Провайдер: ${selected.provider}.` : "")
-    + (kind === "speech" && selected?.features?.includes("fixed-delay-80ms") ? " Модель и задержка зафиксированы: 80 мс." : "")
+    + (kind === "speech" && selected?.features?.includes("fixed-delay-80ms") ? " Конфигурация модели: 80 мс (фиксированная, не измеренная задержка)." : "")
     + (fallbacks.length ? ` Резерв в каталоге: ${fallbacks.join(", ")}.` : "") + pinned + pending : pinned;
   details.hidden = !details.textContent;
   byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || selected.enabled === false || select.value === effective;
@@ -1245,9 +1344,15 @@ function drawSpeechMeasurements(): void {
   const key = modelProfiles?.choices.speech ?? modelProfiles?.defaults.speech;
   const activeModel = modelProfiles?.models.find(model => model.key === key && model.kind === "speech");
   const fixed = activeModel?.features?.includes("fixed-delay-80ms");
-  const connections = Object.values(speechConnections).map(({ status }) => status).join(" / ");
+  const connections = Object.entries(speechConnections).map(([lane, item]) => {
+    const laneLabel = lane === "me" || lane === "microphone" ? "Микрофон" : "Системный звук";
+    const gap = item.lostAudioBytes ? ` (потеряно ${item.lostAudioBytes} байт)` : "";
+    const rtt = item.apiRttMs !== undefined && Number.isFinite(item.apiRttMs) && item.apiRttMs >= 0
+      ? ` · WS RTT ${Math.round(item.apiRttMs)} мс` : "";
+    return `${laneLabel}: ${item.status}${gap}${rtt}`;
+  }).join(" / ");
   const connection = connections || speech?.connection || "Не проверено";
-  panel.textContent = `${activeModel?.title ?? "Профиль речи не выбран"}${fixed ? " · задержка модели 80 мс (фиксированная)" : ""}. ` +
+  panel.textContent = `${activeModel?.title ?? "Профиль речи не выбран"}${fixed ? " · фиксированная задержка модели 80 мс (конфигурация, не замер)" : ""}. ` +
     `Соединение: ${connection}. ${formatMetric(speech?.firstWord, "Первое слово")} · ${formatMetric(speech?.silenceToFinal, "Сигнал тишины → финал")}`;
 }
 
@@ -1352,9 +1457,25 @@ function drawModelProfiles(): void {
     drawModelSave(kind);
   }
   byId("models-feedback").textContent = modelsNotice;
+  const reconcile = document.getElementById("models-reconciliation-notice");
+  if (reconcile) {
+    const notices = modelProfiles?.reconciliationNotices ?? [];
+    if (notices.length) {
+      const kindLabels: Record<ModelKind, string> = { speech: "Речь", text: "Текст", vision: "Снимок" };
+      reconcile.textContent = notices.map((item) => {
+        const fallbackTitle = modelProfiles?.models.find(model => model.key === item.fallbackKey)?.title ?? item.fallbackKey ?? "не задана";
+        return `${kindLabels[item.kind]}: прежний профиль (${item.previousKey}) недоступен, для следующей встречи применяется «${fallbackTitle}».`;
+      }).join(" ");
+      reconcile.hidden = false;
+    } else {
+      reconcile.textContent = "";
+      reconcile.hidden = true;
+    }
+  }
   const refresh = byId<HTMLButtonElement>("refresh-model-latency");
   if (refresh) refresh.disabled = modelRefreshPending || modelsBusy || modelSavePending;
   drawSpeechMeasurements();
+  drawLiveLatencySummary();
 }
 
 async function loadModelProfiles(): Promise<void> {
@@ -1550,9 +1671,16 @@ function applyActive(current: Active): void {
   forgetPreview();
   if (previous?.meetingId !== current.meeting?.meetingId) {
     liveQuestion = liveAnswer = "";
+    clearLiveTelemetry(true);
     liveSections.clear();
     clearPreviousTurns();
     clearMaterials();
+  } else {
+    speechConnections = {};
+    lastSpeechRecognition = undefined;
+    questionEndToAnswerMs = undefined;
+    activeTurnOriginPerfMs = undefined;
+    activeTurnFirstVisibleRecorded = false;
   }
   drawLiveMaterials();
   if (interrupted && previous?.meetingId === current.meeting?.meetingId) {
@@ -1646,10 +1774,20 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
           autoEnabled = Boolean(value.enabled);
           if (streamStatus === "Связь с событиями встречи прервана.") streamStatus = "";
         } else if (value.kind === "speechStatus" && value.lane) {
-          const label: Record<string, string> = { connecting: "Соединяемся", connected: "Подключено",
-            reconnecting: "Переподключаемся", unavailable: "Недоступно" };
-          speechConnections[value.lane] = { status: (label[value.speechStatus ?? ""] ?? "Неизвестно") +
-            (value.lostAudioBytes ? ` · потеряно ${value.lostAudioBytes} байт` : ""), apiRttMs: value.apiRttMs };
+          const rawStatus = value.speechStatus ?? "";
+          const label: Record<string, string> = {
+            connecting: "Подключение",
+            connected: "Готово",
+            ready: "Готово",
+            reconnecting: "Переподключение",
+            unavailable: "Недоступно",
+          };
+          speechConnections[value.lane] = {
+            rawStatus,
+            status: label[rawStatus] ?? "Неизвестно",
+            apiRttMs: value.apiRttMs,
+            lostAudioBytes: typeof value.lostAudioBytes === "number" && value.lostAudioBytes > 0 ? value.lostAudioBytes : undefined,
+          };
           drawMeetingModelStatus();
         } else if (value.kind === "speechRecognition" && value.lane && value.recognitionMetric &&
           typeof value.recognitionMs === "number" && Number.isFinite(value.recognitionMs) && value.recognitionMs >= 0) {
@@ -1663,11 +1801,17 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
           drawMeetingModelStatus();
         } else if ((value.kind === "utterance" || value.kind === "questionState") && value.questionId && value.questionText) {
           lastQuestion = { id: value.questionId, text: value.questionText };
+          if (questionPerfById.size >= 32) {
+            const oldest = questionPerfById.keys().next().value;
+            if (oldest !== undefined) questionPerfById.delete(oldest);
+          }
+          questionPerfById.set(value.questionId, performance.now());
         } else if (value.kind === "turnStarted" && value.turnId) {
           const seen = observedTurns.has(value.turnId);
           observedTurns.add(value.turnId);
           if (value.requestKind === "auto" && !manualAnswer && !seen) {
-            beginLiveTurn(value.questionText || (lastQuestion?.id === value.sourceQuestionId ? lastQuestion?.text : undefined) || "Автоответ", value.turnId);
+            const originPerfMs = value.sourceQuestionId ? questionPerfById.get(value.sourceQuestionId) : undefined;
+            beginLiveTurn(value.questionText || (lastQuestion?.id === value.sourceQuestionId ? lastQuestion?.text : undefined) || "Автоответ", value.turnId, originPerfMs);
             watchTurn = value.turnId;
             drawLiveMaterials();
           } else if (value.requestKind === "auto" && !manualAnswer && value.turnId === liveTurn && liveOutcome === undefined) {
@@ -1772,7 +1916,7 @@ async function streamCommand(op: "ask" | "ask-image" | "ask-last",
   manualAnswer = true;
   const epoch = ++turnEpoch;
   watchTurn = "";
-  beginLiveTurn(title);
+  beginLiveTurn(title, "", performance.now());
   if (selectedTab === "focus") drawFocus();
   drawLiveMaterials();
   const unfinishedSections = new Set<AnswerSectionName>();
@@ -2530,10 +2674,12 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
   const refreshReview = meetingId ? mountHistoryReview(byId("history-review"), meetingId, {
     read: () => call<HistoryReview>("history-review", { meetingId }),
     request: () => call<HistoryReview>("history-review-request", { meetingId }),
+    continueReview: () => call<HistoryReview>("history-review-request", { meetingId, continuePartial: true }),
     source: eventId => call<{ event: ReviewSource }>("history-event", { meetingId, eventId }),
-    isCurrent: () => token === view,
+    isCurrent: () => authenticated && token === view,
     isNotFound: error => failure(error).code === "not_found",
   }) : undefined;
+  activeReviewHandle = refreshReview;
   const summary = byId("summary");
   const getSummary = byId<HTMLButtonElement>("get-summary");
   const refresh = byId("refresh-history");
@@ -2613,6 +2759,7 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
           const children = Array.from(surface.childNodes);
           const scrollTop = surface.scrollTop;
           await showHistory(meeting.id, () => {
+            disposeActiveReview();
             token = ++view;
             surface.dataset.view = "history";
             surface.replaceChildren(...children);
@@ -2699,16 +2846,23 @@ byId("history-tab").onclick = () => {
 byId("size").onclick = () => void changeWindowMode();
 function drawInputState(status: InputState): void {
   inputState = status;
-  const button = byId<HTMLButtonElement>("click-through");
-  button.disabled = changingInput || (!status.clickThroughAvailable && !status.clickThrough);
-  button.setAttribute("aria-pressed", String(status.clickThrough));
-  button.title = status.clickThroughReason ?? `${status.clickThroughShortcut} — переключить сквозные клики`;
+  const button = document.getElementById("click-through") as HTMLButtonElement | null;
+  if (button) {
+    button.disabled = changingInput || (!status.clickThroughAvailable && !status.clickThrough);
+    button.setAttribute("aria-pressed", String(status.clickThrough));
+    button.title = status.clickThroughReason ?? `${status.clickThroughShortcut} — переключить сквозные клики`;
+  }
+  const hint = document.getElementById("click-through-hint");
+  if (hint) {
+    hint.textContent = status.clickThroughReason
+      ?? `Сочетание клавиш: ${status.clickThroughShortcut} — включить или отключить сквозные клики.`;
+  }
   byId("size").title = status.modeShortcutRegistered ? `${status.modeShortcut}. ${status.reason}` : "Сочетание смены размера недоступно";
   const note = byId("input-status");
   note.textContent = status.clickThrough ? `Клики проходят сквозь окно · ${status.clickThroughShortcut} — вернуть управление` : "";
   note.hidden = !note.textContent;
 }
-byId("click-through").onclick = async () => {
+async function toggleClickThrough(): Promise<void> {
   if (!inputState || changingInput) return;
   const previous = inputState;
   changingInput = true;
@@ -2728,7 +2882,23 @@ byId("click-through").onclick = async () => {
       note.hidden = false;
     }
   }
+}
+// Linux X11 + WebKitGTK: force a full compositor repaint on focus/dialog close so transparent backbuffer clears cleanly.
+const refreshCompositor = (): void => {
+  requestAnimationFrame(() => {
+    const root = document.documentElement;
+    const shell = document.querySelector<HTMLElement>(".shell");
+    root.style.opacity = "0.998";
+    if (shell) shell.style.transform = "translateZ(0.01px)";
+    requestAnimationFrame(() => {
+      root.style.opacity = "";
+      if (shell) shell.style.transform = "";
+    });
+  });
 };
+window.addEventListener("focus", refreshCompositor);
+window.addEventListener("blur", refreshCompositor);
+document.addEventListener("visibilitychange", refreshCompositor);
 byId("quit").onclick = () => void core.invoke("quit");
 drawFocusPreferences();
 await event.listen<Privacy>("privacy-state", ({ payload }) => updatePrivacy(payload));

@@ -6,8 +6,40 @@ const PAGE_DEADLINE_MS = 25_000;
 const RECEIPT_DEADLINE_MS = 10_000;
 const POLL_INTERVAL_MS = 250;
 
-function delay() {
-  return new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+function delay(signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, POLL_INTERVAL_MS);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseHhUrl(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.origin === ORIGIN ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isExactReceiptUrl(tabUrl, vacancyId) {
+  const parsed = parseHhUrl(tabUrl);
+  if (!parsed) return false;
+  if (parsed.pathname === '/vacancy/' + vacancyId) return true;
+  if (parsed.pathname === '/applicant/vacancy_response') {
+    const entries = [...parsed.searchParams];
+    return entries.length === 1 && entries[0][0] === 'vacancyId' && entries[0][1] === vacancyId;
+  }
+  return false;
 }
 
 export function createBrowserAdapter(tabId, extension = chrome) {
@@ -35,12 +67,12 @@ export function createBrowserAdapter(tabId, extension = chrome) {
     while (performance.now() < deadline) {
       signal.throwIfAborted();
       const tab = await extension.tabs.get(tabId);
-      if (tab.status === 'complete' && !tab.pendingUrl && tab.url) {
-        if (new URL(tab.url).origin !== ORIGIN) return { status: 'blocked' };
+      if (tab?.status === 'complete' && !tab.pendingUrl && tab.url) {
+        if (!parseHhUrl(tab.url)) return { status: 'blocked' };
         const result = await inspect(request, signal);
         if (result?.status !== 'loading') return result ?? { status: 'blocked' };
       }
-      await delay();
+      await delay(signal);
     }
     return { status: 'blocked' };
   }
@@ -72,22 +104,52 @@ export function createBrowserAdapter(tabId, extension = chrome) {
       return result.value;
     },
     async verifyReceipt(vacancy, signal) {
-      if (vacancy.url !== ORIGIN + '/vacancy/' + vacancy.id || !/^[0-9]{1,30}$/.test(vacancy.id)) return false;
+      if (!vacancy || vacancy.url !== ORIGIN + '/vacancy/' + vacancy.id || !/^[0-9]{1,30}$/.test(vacancy.id)) return false;
       await go(vacancy.url, signal);
-      return (await read({ kind: 'receipt', vacancy }, signal)).status === 'ready';
+      const result = await read({ kind: 'receipt', vacancy }, signal);
+      if (result.status !== 'ready') return false;
+      signal.throwIfAborted();
+      const tab = await extension.tabs.get(tabId);
+      return isExactReceiptUrl(tab?.url, vacancy.id);
     },
-    async prepare(vacancy, campaign, signal) {
+    async prepare(vacancy, campaign, signal, options = {}) {
       prepared = undefined;
+      const fillOnly = options?.fillOnly === true;
+      let parsedCampaign;
+      try {
+        parsedCampaign = parseCampaign(campaign);
+      } catch {
+        return fillOnly ? { status: 'invalid', resumeVerified: false, letterFilled: false } : 'skip';
+      }
+      if (!matchesCampaign(parsedCampaign, vacancy)) {
+        return fillOnly ? { status: 'invalid', resumeVerified: false, letterFilled: false } : 'skip';
+      }
+      const resumeId = new URL(parsedCampaign.resumeUrl).pathname.split('/').at(-1);
+      if (!resumeId || !/^[A-Za-z0-9]{1,128}$/.test(resumeId)) {
+        return fillOnly ? { status: 'invalid', resumeVerified: false, letterFilled: false } : 'skip';
+      }
       // The campaign already matched the search card. Open HH's standalone
       // form by that exact vacancy ID, not via the detail page's changing UI.
       const formUrl = new URL('/applicant/vacancy_response', ORIGIN);
       formUrl.searchParams.set('vacancyId', vacancy.id);
       await go(formUrl.href, signal);
-      let state = { vacancy, resumeId: new URL(campaign.resumeUrl).pathname.split('/').at(-1), letter: campaign.letter };
+      let state = {
+        vacancy,
+        resumeId,
+        letter: parsedCampaign.letter,
+        ...(fillOnly ? { fillOnly: true } : {}),
+      };
       let result = await read({ kind: 'prepare', ...state }, signal);
       if (result.status === 'verify-resume') {
-        const profiles = await resumes(signal);
-        const title = profiles.find((profile) => profile.id === state.resumeId)?.title;
+        let profiles;
+        try {
+          profiles = await resumes(signal);
+        } catch {
+          if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+          return fillOnly ? { status: 'blocked', resumeVerified: false, letterFilled: false } : 'blocked';
+        }
+        const matchingProfiles = profiles.filter((profile) => profile.id === state.resumeId);
+        const title = matchingProfiles.length === 1 ? matchingProfiles[0].title : null;
         const resumeTitle = title && profiles.filter((profile) => profile.title === title).length === 1 ? title : null;
         state = { ...state, resumeTitle };
         await go(formUrl.href, signal);
@@ -98,6 +160,15 @@ export function createBrowserAdapter(tabId, extension = chrome) {
         result = opened?.status === 'loading'
           ? await read({ kind: 'prepare', ...state, letterOpened: true }, signal)
           : opened ?? { status: 'blocked' };
+      }
+      if (fillOnly) {
+        // Fill-only handoff NEVER arms submit state.
+        await extension.tabs.update(tabId, { active: true }).catch(() => {});
+        return {
+          status: typeof result?.status === 'string' ? result.status : 'blocked',
+          resumeVerified: result?.resumeVerified === true,
+          letterFilled: result?.letterFilled === true,
+        };
       }
       if (result.status === 'ready') prepared = state;
       if (result.status === 'review') {

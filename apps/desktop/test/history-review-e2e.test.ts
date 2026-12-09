@@ -69,9 +69,9 @@ function startRuntime(coreUrl: string, nodeAddress: string) {
 }
 
 async function localModel(respond: (source: string) => unknown) {
-  let source: string | undefined;
+  const sources: string[] = [];
   let calls = 0;
-  let rawBody: string | undefined;
+  const rawBodies: string[] = [];
   let seenHeaders: object | undefined;
   const server = createServer(async (request, response) => {
     calls++;
@@ -83,10 +83,12 @@ async function localModel(respond: (source: string) => unknown) {
     try {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
-      rawBody = Buffer.concat(chunks).toString('utf8');
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      rawBodies.push(rawBody);
       const { messages } = JSON.parse(rawBody) as { messages: { role: string; content: string }[] };
-      source = messages.find(message => message.role === 'user')?.content;
+      const source = messages.find(message => message.role === 'user')?.content;
       if (!source) { response.writeHead(400).end(); return; }
+      sources.push(source);
       const result = respond(source);
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
         choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(result) } }],
@@ -103,8 +105,8 @@ async function localModel(respond: (source: string) => unknown) {
   if (!address || typeof address === 'string') throw new Error('Expected loopback model address');
   return {
     url: `http://127.0.0.1:${address.port}`,
-    get rawBody() { return rawBody; },
-    get source() { return source; },
+    get rawBody() { return rawBodies.join('\n'); },
+    get source() { return sources.join('\n'); },
     get headers() { return seenHeaders; },
     get calls() { return calls; },
     close: () => new Promise<void>((done, fail) => {
@@ -161,10 +163,25 @@ async function runReviewScenario(realModel?: ReturnType<typeof readRealModelConf
     const item = { kind: 'topic' as const, text: 'Проверка выборки' };
     if (!realModel) {
       model = await localModel(source => {
-        const { events } = JSON.parse(source) as { events: { ref: string; type: string; text: string }[] };
-        const event = events.find(entry => entry.type === 'request' && entry.text === question);
-        if (!event) throw new Error('Question is missing from the model selection');
-        return { items: [{ ...item, evidence: [{ ref: event.ref, quote }] }] };
+        const parsed = JSON.parse(source) as {
+          stage?: string;
+          segments?: { ref: string; type: string; text: string }[];
+          quoteRegistry?: { ref: string; quote: string }[];
+        };
+        if (parsed.stage === 'chunk') {
+          const event = parsed.segments?.find(entry => entry.type === 'request' && entry.text === question);
+          if (!event) throw new Error('Question is missing from the model selection');
+          return {
+            items: [{ ...item, evidence: [{ ref: event.ref, quote }] }],
+            questionCoverage: [], observedGaps: [], practiceTopics: [],
+          };
+        }
+        const q = parsed.quoteRegistry?.find(entry => entry.quote.includes(quote));
+        if (!q) throw new Error('Quote is missing from synthesis registry');
+        return {
+          items: [{ ...item, evidence: [{ ref: q.ref, quote }] }],
+          questionCoverage: [], observedGaps: [], practiceTopics: [],
+        };
       });
     }
     const summary = { state: 'ready', text: 'Синтетическая сводка встречи.' };
@@ -214,11 +231,17 @@ async function runReviewScenario(realModel?: ReturnType<typeof readRealModelConf
 
     expect(await runtime.result('history-review', args)).toEqual({ state: 'missing' });
     if (model) expect(model.calls).toBe(0);
-    expect(await runtime.result('history-review-request', args)).toEqual({ state: 'pending' });
+    expect(await runtime.result('history-review-request', args)).toMatchObject({ state: 'worker_unavailable' });
     const endpoint = realModel ?? { url: model!.url, name: 'test-local-model' };
     const worker = startReviewService(core.url, workerSecret, endpoint.url, endpoint.name);
     reviewService = worker;
     const desktop = runtime;
+    const requested = await vi.waitUntil(async () => {
+      if (worker.exited) throw new Error('Local review worker exited early');
+      const result = await desktop.result<{ state: string }>('history-review-request', args);
+      return result.state === 'pending' ? result : undefined;
+    }, { timeout: 10_000, interval: 150 });
+    expect(requested).toMatchObject({ state: 'pending', reviewVersion: 2 });
     // The queue waits for the meeting to be quiet before handing out a lease.
     const review = await vi.waitUntil(async () => {
       if (worker.exited) throw new Error('Local review worker exited early');
@@ -230,7 +253,7 @@ async function runReviewScenario(realModel?: ReturnType<typeof readRealModelConf
     if (model) {
       expect(review.items).toMatchObject([{ ...item, evidence: [{ quote }] }]);
       expect(page.events[0]?.id).not.toBe(review.items[0]?.evidence[0]?.eventId);
-      expect(model.calls).toBe(1);
+      expect(model.calls).toBe(2);
       expect(model.source).toContain(question);
       expect(model.headers).not.toHaveProperty('authorization');
       expect(model.headers).not.toHaveProperty('x-review-worker-secret');

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TextAnswerSections, TextEvent, TextProvider, TextRequest } from './text.js';
+import { splitStreamingDelta } from '../engine/generation.js';
 
 const TIMEOUT_MS = 25_000;
 const MAX_ANSWER_CHARS = 16_000;
@@ -21,7 +22,9 @@ export class CodexText implements TextProvider {
 
   async *stream(req: TextRequest): AsyncGenerator<TextEvent> {
     const answer = await this.request(req);
-    yield { type: 'delta', text: answer.slice(0, MAX_ANSWER_CHARS) };
+    for (const part of splitStreamingDelta(answer.slice(0, MAX_ANSWER_CHARS))) {
+      yield { type: 'delta', text: part };
+    }
   }
 
   async answerSections(req: TextRequest): Promise<TextAnswerSections> {

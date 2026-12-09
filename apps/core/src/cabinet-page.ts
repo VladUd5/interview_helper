@@ -12,14 +12,17 @@ const page = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Кабинет встреч</title>
+<title>GhostTalk · Кабинет</title>
 <link rel="stylesheet" href="/cabinet/style.css">
 <script src="/cabinet/app.js" defer></script>
 </head>
 <body>
 <header>
-  <a href="/cabinet/" class="brand"><span class="brand-mark" aria-hidden="true">Р</span><span>Реплика <span class="brand-sep">·</span> Кабинет встреч</span></a>
-  <button id="logout" type="button" class="header-action" hidden>Выйти</button>
+  <a href="/cabinet/" class="brand"><img src="/assets/ghosttalk-avatar.jpg" alt="GhostTalk" class="brand-avatar"><span class="brand-title">GhostTalk <span class="brand-sep">·</span> Кабинет</span></a>
+  <div class="header-actions">
+    <a href="/" class="header-link">На сайт</a>
+    <button id="logout" type="button" class="header-action" hidden>Выйти</button>
+  </div>
 </header>
 <main>
   <p id="notice" role="status">Проверяем вход…</p>
@@ -41,9 +44,10 @@ const page = `<!doctype html>
   </section>
   <section id="history" hidden>
     <div class="section-head"><h1>Мои встречи</h1><span id="identity"></span></div>
-    <div class="actions"><button id="open-settings" type="button" class="secondary">Настройки</button>
-    <button id="open-documents" type="button" class="secondary">Документы</button>
-    <button id="open-applications" type="button" class="secondary">Подготовка откликов</button></div>
+    <div class="actions cabinet-tabs" role="navigation" aria-label="Разделы кабинета"><button id="open-settings" type="button" class="secondary tab-btn">Настройки</button>
+    <button id="open-documents" type="button" class="secondary tab-btn">Документы</button>
+    <button id="open-applications" type="button" class="secondary tab-btn">Подготовка откликов</button>
+    <button id="open-billing" type="button" class="secondary tab-btn">Тариф и биллинг</button></div>
     <p id="empty" hidden>У вас пока нет встреч.</p>
     <ul id="meetings"></ul>
     <button id="more" type="button" class="secondary" hidden>Загрузить ещё</button>
@@ -65,18 +69,32 @@ const page = `<!doctype html>
       <div class="actions"><button id="context-save">Сохранить контекст</button><button id="context-cancel" type="button" class="secondary">Отмена</button></div>
     </form>
     <button id="context-create" type="button" class="secondary">Создать контекст</button>
-    <div id="model-forms"></div>
+    <p id="model-reconciliation-notice" class="demo-notice" role="status" hidden></p>
     <section id="model-latency" aria-labelledby="model-latency-heading">
-      <h2 id="model-latency-heading">Модели и задержки</h2>
-      <button id="refresh-model-latency" type="button" class="secondary">Обновить задержки</button>
-      <p id="model-latency-status" role="status">Нет замеров</p>
-      <div id="model-latency-list" aria-live="polite"></div>
+      <div class="status-strip-head">
+        <div>
+          <h2 id="model-latency-heading">Статус моделей</h2>
+          <p id="model-latency-status" role="status">Нет замеров</p>
+        </div>
+        <button id="refresh-model-latency" type="button" class="secondary">Обновить</button>
+      </div>
+      <div id="model-latency-list" class="status-strip-grid" aria-live="polite"></div>
     </section>
+    <div id="model-forms"></div>
   </section>
   <section id="documents" hidden>
     <button id="documents-back" type="button" class="secondary">К списку встреч</button>
     <h1>Документы</h1>
-    <p>Готовые документы доступны для поиска и подготовки следующих встреч; встреча, которая уже идёт, не меняется.</p>
+    <p>Готовые документы доступны для поиска и попадают в снимок следующих встреч; встреча, которая уже идёт, сохраняет свой прежний снимок и не меняется.</p>
+    <section id="semantic-settings" aria-labelledby="semantic-settings-heading">
+      <h2 id="semantic-settings-heading">Семантический поиск по документам</h2>
+      <p>Для семантического поиска фрагменты готовых документов и текст поискового запроса передаются настроенному серверному провайдеру эмбеддингов только после вашего явного согласия. Отзыв согласия останавливает очередь и удаляет сохранённые векторы и кэш запросов, но отозвать уже переданные ранее фрагменты у внешнего провайдера невозможно.</p>
+      <p id="semantic-status" role="status">Проверяем настройки семантического поиска…</p>
+      <div class="actions">
+        <button id="semantic-enable" type="button">Включить семантический поиск</button>
+        <button id="semantic-revoke" type="button" class="secondary" hidden>Отозвать согласие и удалить векторы</button>
+      </div>
+    </section>
     <p id="documents-empty" hidden>Нет документов, готовых к поиску. Загрузите TXT, Markdown или PDF, затем дождитесь индексации.</p>
     <form id="upload-form">
       <label for="document-file">Файл TXT, Markdown или PDF — до 2 МБ</label>
@@ -90,6 +108,7 @@ const page = `<!doctype html>
       <input id="document-query" maxlength="2000" required>
       <button>Найти</button>
     </form>
+    <p id="search-mode" role="status"></p>
     <ul id="search-results"></ul>
   </section>
   <section id="applications" hidden>
@@ -118,11 +137,14 @@ const page = `<!doctype html>
           <button id="hh-export" type="button" disabled>Скачать настройки помощника</button>
           <p id="hh-campaign-status" role="status"></p>
         </form>
-        <p>Настройки сохраняются только в скачанный файл на вашем устройстве, не на сервере. Помощник откроет выбранную вакансию. Проверьте резюме и письмо и отправьте отклик сами на hh.ru.</p>
+        <p>Настройки сохраняются только в скачанный файл на вашем устройстве, не на сервере. Помощник откроет выбранную вакансию в активной вкладке hh.ru, подставит резюме и отредактированное письмо без автоматической отправки. Проверьте данные и отправьте отклик сами на hh.ru; локальная история расширений хранится только на вашем устройстве — официального API hh.ru и серверной синхронизации аккаунта hh.ru нет.</p>
       </div>
-      <button id="open-application-demo" type="button" class="secondary" aria-controls="application-demo" aria-expanded="false">Открыть демо</button>
+      <div class="demo-isolation">
+        <button id="open-application-demo" type="button" class="secondary" aria-controls="application-demo" aria-expanded="false">Открыть демо-стенд (имитация)</button>
+        <p id="application-demo-disabled" class="demo-notice" role="status" hidden>Демо-стенд откликов отключён в рабочем режиме. Для ручных откликов на hh.ru используйте расширение браузера выше.</p>
+      </div>
       <div id="application-demo" hidden>
-      <p class="demo-notice">Тестовая площадка — работодателю ничего не отправляется.</p>
+      <p class="demo-notice">Имитация · тестовая площадка — работодателю ничего не отправляется, а тестовые записи отделены от реальной локальной истории hh.ru.</p>
       <h2>Новый черновик</h2>
       <form id="application-search-form">
         <label for="application-query">Поиск по тестовым вакансиям</label>
@@ -180,11 +202,44 @@ const page = `<!doctype html>
       <ol id="application-events"></ol>
     </div>
   </section>
+  <section id="billing" hidden>
+    <button id="billing-back" type="button" class="secondary">К списку встреч</button>
+    <h1>Тариф и биллинг</h1>
+    <div class="billing-grid">
+      <div class="billing-card billing-plan-card">
+        <div class="billing-plan-head">
+          <div>
+            <p class="billing-eyebrow">Текущий тариф</p>
+            <h2>Бета-доступ · активен</h2>
+          </div>
+          <span class="status-pill status-green">🟢 Активен</span>
+        </div>
+        <p class="billing-muted">Полный доступ к ключевым возможностям GhostTalk на время бета-программы.</p>
+        <h3>Что входит в тариф</h3>
+        <ul class="billing-features">
+          <li>Невидимое окно — защита от захвата экрана во время созвона</li>
+          <li>Живые подсказки — ответы в реальном времени по ходу беседы</li>
+          <li>Документы — база резюме, заметок и поиск по материалам</li>
+          <li>Разбор встреч — структурированный итог и пробелы после созвона</li>
+        </ul>
+        <div class="billing-cta-row">
+          <a href="/pricing" class="cta-link">Посмотреть тарифы и условия →</a>
+        </div>
+      </div>
+      <div class="billing-card">
+        <p class="billing-eyebrow">Активные модели</p>
+        <h2>Профиль для следующих встреч</h2>
+        <div id="billing-models-summary" class="billing-models-list">
+          <p class="billing-muted">Загружаем активные модели…</p>
+        </div>
+      </div>
+    </div>
+  </section>
   <section id="detail" hidden>
     <button id="back" type="button" class="secondary">К списку встреч</button>
     <h1 id="meeting-title"></h1>
     <p id="meeting-date"></p><p id="meeting-state"></p>
-    <div id="review"><h2>Разбор встречи</h2><p id="review-status">Разбор ещё не запрошен.</p><div class="actions"><button id="request-review" type="button" class="secondary">Запросить / повторить разбор</button><button id="refresh-review" type="button" class="secondary">Обновить статус</button></div><p id="review-coverage"></p><ul id="review-questions"></ul></div>
+    <div id="review"><h2>Разбор встречи</h2><p id="review-status" role="status">Разбор ещё не запрошен.</p><p id="review-progress"></p><div class="actions"><button id="request-review" type="button" class="secondary">Запросить / повторить разбор</button><button id="continue-review" type="button" hidden>Продолжить разбор</button><button id="refresh-review" type="button" class="secondary">Обновить статус</button></div><p id="review-coverage"></p><ul id="review-questions"></ul><div id="review-question-coverage-block" hidden><h3>Вопросы и полнота ответов</h3><ul id="review-question-coverage"></ul></div><div id="review-observed-gaps-block" hidden><h3>Выявленные пробелы</h3><ul id="review-observed-gaps"></ul></div><div id="review-practice-topics-block" hidden><h3>Темы для тренировки</h3><ul id="review-practice-topics"></ul></div></div>
     <details id="demo-review" hidden><summary>Прежний тестовый разбор</summary><p id="demo-review-summary"></p><ul id="demo-review-questions"></ul></details>
     <button id="delete-meeting" type="button" class="secondary" hidden>Удалить историю встречи</button>
     <section id="review-source" hidden><h2>Источник вне текущей страницы</h2><ul id="review-source-event"></ul></section>
@@ -218,29 +273,41 @@ const style = `
 
 :root {
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-  --bg: #e8eef6;
-  --bg-subtle: #f3f7fc;
-  --surface: #ffffff;
-  --surface-tint: #f5f8fd;
-  --ink: #131d2e;
-  --muted: #4b5c73;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: #eaf1fe;
-  --accent-border: #bfd5fb;
-  --line: #d6e0ec;
-  --line-strong: #bccadd;
-  --header-bg: linear-gradient(180deg, #161f2e 0%, #0f1622 100%);
-  --shadow-card: 0 1px 2px rgb(15 23 42 / 5%), 0 10px 28px rgb(15 23 42 / 6%);
-  --shadow-item: 0 1px 2px rgb(15 23 42 / 4%), 0 4px 12px rgb(15 23 42 / 4%);
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  --bg: #0b0f17;
+  --bg-subtle: #0e1420;
+  --surface: #111826;
+  --surface-tint: #161f30;
+  --surface-elevated: #1b263b;
+  --ink: #eef3fb;
+  --muted: #98a9c3;
+  --accent: #7cb4ff;
+  --accent-hover: #9bc7ff;
+  --accent-ink: #08101d;
+  --accent-soft: rgb(124 180 255 / 12%);
+  --accent-border: rgb(124 180 255 / 32%);
+  --line: rgb(148 174 214 / 16%);
+  --line-strong: rgb(148 174 214 / 28%);
+  --header-bg: linear-gradient(180deg, rgb(17 24 38 / 96%) 0%, rgb(11 15 23 / 94%) 100%);
+  --shadow-card: 0 1px 0 rgb(255 255 255 / 4%) inset, 0 18px 44px rgb(0 0 0 / 38%);
+  --shadow-item: 0 1px 0 rgb(255 255 255 / 3%) inset, 0 6px 18px rgb(0 0 0 / 24%);
+  --green-bg: rgb(34 197 94 / 14%);
+  --green-border: rgb(34 197 94 / 36%);
+  --green-ink: #86efac;
+  --yellow-bg: rgb(250 204 21 / 14%);
+  --yellow-border: rgb(250 204 21 / 36%);
+  --yellow-ink: #fde047;
+  --red-bg: rgb(248 113 113 / 14%);
+  --red-border: rgb(248 113 113 / 38%);
+  --red-ink: #fca5a5;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
   --ease: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
   font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
   color: var(--ink);
   background: var(--bg);
 }
@@ -250,12 +317,12 @@ const style = `
 body {
   margin: 0;
   min-height: 100dvh;
-  line-height: 1.5;
+  line-height: 1.55;
   background-color: var(--bg);
   background-image:
-    radial-gradient(64rem 34rem at 12% -6%, rgb(37 99 235 / 11%), transparent 60%),
-    radial-gradient(52rem 30rem at 92% 4%, rgb(99 102 241 / 9%), transparent 58%),
-    linear-gradient(180deg, #e5ecf5 0%, #edf2f8 46%, #e7edf6 100%);
+    radial-gradient(60rem 32rem at 10% -8%, rgb(124 180 255 / 12%), transparent 60%),
+    radial-gradient(50rem 28rem at 92% 0%, rgb(86 122 255 / 9%), transparent 58%),
+    linear-gradient(180deg, #0b0f17 0%, #0d131f 50%, #0b0f17 100%);
   background-attachment: fixed;
 }
 
@@ -264,72 +331,95 @@ header {
   top: 0;
   z-index: 20;
   background: var(--header-bg);
-  color: #f4f7fb;
-  min-height: 62px;
+  backdrop-filter: blur(14px);
+  color: var(--ink);
+  min-height: 64px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding: .65rem max(1.25rem, calc((100vw - 66rem)/2));
-  border-bottom: 1px solid rgb(255 255 255 / 9%);
-  box-shadow: 0 8px 24px rgb(10 17 28 / 20%);
+  padding: .7rem max(1.25rem, calc((100vw - 68rem)/2));
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 32%);
 }
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: .65rem;
-  color: inherit;
+  gap: .75rem;
+  color: var(--ink);
   font-weight: 650;
-  font-size: .98rem;
-  letter-spacing: -0.015em;
+  font-size: 1rem;
+  letter-spacing: -0.02em;
   text-decoration: none;
 }
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
-  color: #ffffff;
-  font-size: .88rem;
-  font-weight: 700;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 35%), 0 2px 8px rgb(37 99 235 / 40%);
+.brand-avatar {
+  width: 34px;
+  height: 34px;
+  object-fit: cover;
+  image-rendering: pixelated;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 35%);
+  flex: none;
 }
-.brand-sep { color: #64748b; font-weight: 400; }
-.header-action {
-  background: rgb(255 255 255 / 8%);
-  color: #e2e8f0;
-  border: 1px solid rgb(255 255 255 / 14%);
-  padding: .45rem .85rem;
+.brand-title {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+}
+.brand-sep { color: var(--muted); font-weight: 400; }
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .75rem;
+}
+.header-link {
+  color: var(--muted);
+  text-decoration: none;
   font-size: .88rem;
   font-weight: 500;
+  padding: .4rem .7rem;
+  border-radius: var(--radius-sm);
+  transition: color var(--ease), background-color var(--ease);
+}
+.header-link:hover {
+  color: var(--ink);
+  background: rgb(255 255 255 / 6%);
+}
+.header-action {
+  background: var(--surface-tint);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  padding: .45rem .9rem;
+  font-size: .88rem;
+  font-weight: 550;
 }
 .header-action:hover:not(:disabled) {
-  background: rgb(255 255 255 / 15%);
-  border-color: rgb(255 255 255 / 26%);
+  background: var(--surface-elevated);
+  border-color: var(--accent-border);
   color: #ffffff;
+  box-shadow: none;
 }
 
 main {
-  max-width: 66rem;
-  margin: 1.75rem auto 3rem;
+  max-width: 68rem;
+  margin: 1.85rem auto 3.5rem;
   padding: 0 1.25rem;
 }
 
 section {
   background: var(--surface);
-  padding: clamp(1.25rem, 3.2vw, 2.25rem);
+  padding: clamp(1.35rem, 3.2vw, 2.25rem);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
 }
 section section {
   background: var(--surface-tint);
-  padding: 1.25rem;
+  padding: 1.25rem 1.35rem;
   border-radius: var(--radius-md);
   box-shadow: none;
-  margin-top: 1.5rem;
+  margin-top: 1.35rem;
 }
 
 #login {
@@ -344,93 +434,97 @@ h1 {
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.2;
+  color: #f8fbff;
   overflow-wrap: anywhere;
 }
 h2 {
-  margin: 1.4rem 0 .7rem;
+  margin: 1.35rem 0 .7rem;
   font-size: 1.12rem;
   font-weight: 650;
   letter-spacing: -0.015em;
+  color: #f2f7ff;
 }
 h3 {
-  margin: 1.2rem 0 .5rem;
-  font-size: .98rem;
+  margin: 1.15rem 0 .5rem;
+  font-size: .96rem;
   font-weight: 600;
+  color: #dbe7f8;
 }
 p { color: var(--ink); }
 
-form { display: grid; gap: .65rem; }
-label { font-weight: 600; font-size: .9rem; color: #1e2c42; }
+form { display: grid; gap: .7rem; }
+label { font-weight: 600; font-size: .9rem; color: #d5e2f5; }
 button, input, textarea, select {
   font: inherit;
   border-radius: var(--radius-sm);
-  padding: .6rem .9rem;
-  transition: background-color var(--ease), border-color var(--ease), color var(--ease), box-shadow var(--ease);
+  padding: .62rem .92rem;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease), box-shadow var(--ease), transform var(--ease);
 }
 input, textarea, select {
   min-width: 0;
-  background: #ffffff;
+  background: var(--bg);
   color: var(--ink);
   border: 1px solid var(--line-strong);
 }
 input:hover:not(:disabled), textarea:hover:not(:disabled), select:hover:not(:disabled) {
-  border-color: #93a9c5;
+  border-color: rgb(124 180 255 / 45%);
 }
 input:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgb(37 99 235 / 18%);
+  box-shadow: 0 0 0 3px rgb(124 180 255 / 20%);
 }
 textarea { resize: vertical; }
 #settings form, #documents form, #applications form {
-  margin-top: 1.15rem;
-  padding: 1.1rem 1.2rem;
+  margin-top: 1.1rem;
+  padding: 1.15rem 1.25rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-tint);
 }
 #login form { margin-top: .5rem; padding: 0; border: 0; background: transparent; }
 
-.actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-block: .5rem 1.1rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-block: .5rem 1.15rem; }
 button {
   background: var(--accent);
-  color: #ffffff;
-  font-weight: 600;
+  color: var(--accent-ink);
+  font-weight: 650;
   font-size: .92rem;
   border: 1px solid transparent;
   cursor: pointer;
 }
 button:hover:not(:disabled) {
   background: var(--accent-hover);
-  box-shadow: 0 2px 10px rgb(37 99 235 / 24%);
+  box-shadow: 0 4px 16px rgb(124 180 255 / 26%);
 }
-button:disabled { opacity: .55; cursor: wait; box-shadow: none; }
+button:disabled { opacity: .5; cursor: wait; box-shadow: none; }
 .secondary {
-  color: #182438;
-  background: #eef3f9;
-  border: 1px solid #cfdbe8;
+  color: var(--ink);
+  background: var(--surface-tint);
+  border: 1px solid var(--line-strong);
   font-weight: 550;
 }
 .secondary:hover:not(:disabled) {
-  background: #e2ebf6;
-  border-color: #b4c6dc;
+  background: var(--surface-elevated);
+  border-color: var(--accent-border);
+  color: #ffffff;
   box-shadow: none;
 }
-:focus-visible { outline: 2.5px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 #notice {
   margin: 0 0 1rem;
-  padding: .75rem 1rem;
+  padding: .8rem 1.05rem;
   border: 1px solid var(--accent-border);
   border-inline-start: 4px solid var(--accent);
   border-radius: var(--radius-md);
   background: var(--accent-soft);
-  color: #163058;
+  color: #dbeafe;
   font-size: .93rem;
   font-weight: 500;
 }
 #notice:empty { display: none; }
-#retry, #back, #settings-back, #documents-back, #applications-back, #application-detail-back {
+#retry, #back, #settings-back, #documents-back, #applications-back, #application-detail-back, #billing-back {
   margin-bottom: 1rem;
 }
 
@@ -441,7 +535,7 @@ button:disabled { opacity: .55; cursor: wait; box-shadow: none; }
   gap: 1rem;
   flex-wrap: wrap;
   padding-bottom: 1rem;
-  margin-bottom: 1rem;
+  margin-bottom: 1.1rem;
   border-bottom: 1px solid var(--line);
 }
 .section-head h1 { margin: 0; }
@@ -449,12 +543,12 @@ button:disabled { opacity: .55; cursor: wait; box-shadow: none; }
   display: inline-flex;
   align-items: center;
   gap: .45rem;
-  padding: .35rem .75rem;
+  padding: .36rem .8rem;
   border: 1px solid var(--accent-border);
   border-radius: 999px;
   background: var(--accent-soft);
-  color: #1e3a6e;
-  font-size: .85rem;
+  color: #dbeafe;
+  font-size: .84rem;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -468,29 +562,33 @@ button:disabled { opacity: .55; cursor: wait; box-shadow: none; }
   flex: none;
 }
 
-#history > .actions {
-  padding: .65rem;
+#history > .actions.cabinet-tabs {
+  padding: .45rem;
+  gap: .45rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: var(--surface-tint);
+  background: var(--bg-subtle);
 }
-#history > .actions .secondary {
-  background: var(--surface);
-  border-color: var(--line);
-  box-shadow: 0 1px 2px rgb(15 23 42 / 4%);
+#history > .actions.cabinet-tabs .tab-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+  padding: .52rem .95rem;
+  font-size: .9rem;
+  font-weight: 550;
 }
-#history > .actions .secondary:hover:not(:disabled) {
+#history > .actions.cabinet-tabs .tab-btn:hover:not(:disabled) {
   border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-hover);
+  background: var(--surface-tint);
+  color: var(--ink);
 }
 
 ul, ol { list-style: none; padding: 0; margin: .85rem 0; display: grid; gap: .6rem; }
 li {
-  padding: .9rem 1rem;
+  padding: .92rem 1.05rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--surface-tint);
   box-shadow: var(--shadow-item);
   overflow-wrap: anywhere;
   transition: border-color var(--ease), box-shadow var(--ease), background-color var(--ease);
@@ -503,7 +601,7 @@ li {
 #meetings li:hover {
   border-color: var(--accent-border);
   border-inline-start-color: var(--accent-hover);
-  box-shadow: 0 4px 14px rgb(37 99 235 / 10%);
+  background: var(--surface-elevated);
 }
 li button {
   width: 100%;
@@ -516,8 +614,8 @@ li button {
   font-weight: 550;
 }
 li button:hover:not(:disabled) {
-  background: var(--surface-tint);
-  color: var(--accent-hover);
+  background: rgb(124 180 255 / 8%);
+  color: #ffffff;
   box-shadow: none;
 }
 #context-list li, #document-list li, #search-results li, #events li {
@@ -526,9 +624,10 @@ li button:hover:not(:disabled) {
 }
 #context-list li button, #document-list li button {
   width: auto;
-  border: 1px solid #cfdbe8;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--surface);
+  color: var(--ink);
   padding: .45rem .8rem;
   margin-top: .5rem;
   margin-inline-end: .45rem;
@@ -537,12 +636,12 @@ li button:hover:not(:disabled) {
 #context-list li button:hover:not(:disabled), #document-list li button:hover:not(:disabled) {
   background: var(--accent-soft);
   border-color: var(--accent-border);
-  color: var(--accent-hover);
+  color: #ffffff;
 }
 
 #model-forms {
   display: grid;
-  gap: .85rem;
+  gap: .9rem;
   margin-top: 1.25rem;
 }
 #model-forms form {
@@ -551,19 +650,175 @@ li button:hover:not(:disabled) {
 }
 #model-latency {
   border: 1px solid var(--accent-border);
-  background: linear-gradient(180deg, #f5f9ff 0%, #eef4fc 100%);
+  background: linear-gradient(180deg, rgb(22 31 48 / 95%) 0%, rgb(17 24 38 / 95%) 100%);
 }
-#model-latency h2 { margin-top: 0; }
+.status-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+#model-latency h2 { margin: 0; }
 #model-latency-status {
-  font-size: .88rem;
+  margin: .2rem 0 0;
+  font-size: .85rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-#model-latency-list {
+.status-strip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr));
+  gap: .85rem;
+  margin-top: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.status-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.05rem;
   display: grid;
   gap: .65rem;
-  margin-top: .75rem;
-  font-variant-numeric: tabular-nums;
+}
+.status-card[data-status="green"] { border-top: 2px solid #22c55e; }
+.status-card[data-status="yellow"] { border-top: 2px solid #facc15; }
+.status-card[data-status="red"] { border-top: 2px solid #f87171; }
+.status-card-title {
+  margin: 0;
+  font-size: .94rem;
+  font-weight: 650;
+  color: #f3f8ff;
+}
+.status-rows {
+  display: grid;
+  gap: .4rem;
+  margin: 0;
+}
+.status-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .65rem;
+  font-size: .87rem;
+}
+.status-row dt {
+  color: var(--muted);
+  font-weight: 500;
+  flex: none;
+}
+.status-row dd {
+  margin: 0;
+  color: var(--ink);
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .18rem .6rem;
+  border-radius: 999px;
+  font-size: .8rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.status-green {
+  background: var(--green-bg);
+  border: 1px solid var(--green-border);
+  color: var(--green-ink);
+}
+.status-yellow {
+  background: var(--yellow-bg);
+  border: 1px solid var(--yellow-border);
+  color: var(--yellow-ink);
+}
+.status-red {
+  background: var(--red-bg);
+  border: 1px solid var(--red-border);
+  color: var(--red-ink);
+}
+
+.billing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+.billing-card {
+  background: var(--surface-tint);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 1.25rem 1.35rem;
+}
+.billing-plan-card {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, rgb(22 31 48 / 96%) 0%, rgb(17 24 38 / 96%) 100%);
+}
+.billing-plan-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .85rem;
+  flex-wrap: wrap;
+}
+.billing-eyebrow {
+  margin: 0 0 .25rem;
+  font-size: .78rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--accent);
+}
+.billing-card h2 { margin: 0 0 .5rem; }
+.billing-muted { color: var(--muted); font-size: .92rem; margin: .35rem 0 0; }
+.billing-features {
+  margin: .75rem 0 1.25rem;
+  gap: .5rem;
+}
+.billing-features li {
+  background: var(--bg-subtle);
+  padding: .68rem .85rem;
+  font-size: .9rem;
+  border-inline-start: 3px solid var(--accent);
+  box-shadow: none;
+}
+.billing-models-list {
+  display: grid;
+  gap: .55rem;
+  margin-top: .85rem;
+}
+.billing-model-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: .75rem;
+  padding: .7rem .85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  font-size: .9rem;
+}
+.billing-model-row span { color: var(--muted); }
+.billing-model-row strong { color: var(--ink); text-align: right; }
+.billing-cta-row { margin-top: 1.1rem; }
+.cta-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .62rem 1.05rem;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--accent-ink);
+  text-decoration: none;
+  font-weight: 650;
+  font-size: .92rem;
+  transition: background-color var(--ease), box-shadow var(--ease);
+}
+.cta-link:hover {
+  background: var(--accent-hover);
+  box-shadow: 0 4px 16px rgb(124 180 255 / 28%);
 }
 
 #review {
@@ -574,11 +829,13 @@ li button:hover:not(:disabled) {
   background: var(--surface-tint);
 }
 #review h2 { margin-top: 0; }
-#meeting-date, #meeting-state, #review-status, #review-coverage {
+#meeting-date, #meeting-state, #review-status, #review-coverage, #review-progress, #search-mode, #semantic-status {
   color: var(--muted);
   font-size: .92rem;
   font-variant-numeric: tabular-nums;
 }
+#search-mode:empty, #review-progress:empty { display: none; }
+.demo-isolation { margin-top: .75rem; }
 
 .hh-setup {
   border: 1px solid var(--line);
@@ -599,8 +856,8 @@ li button:hover:not(:disabled) {
   border: 1px solid var(--accent-border);
   border-inline-start: 4px solid var(--accent);
   border-radius: var(--radius-sm);
-  padding: .75rem 1rem;
-  color: #163058;
+  padding: .78rem 1rem;
+  color: #dbeafe;
 }
 .application-preview {
   display: grid;
@@ -615,6 +872,14 @@ li button:hover:not(:disabled) {
 .application-preview dd { margin: 0; overflow-wrap: anywhere; }
 #application-receipt { overflow-wrap: anywhere; font-weight: 600; }
 .event-text { white-space: pre-wrap; margin-bottom: 0; }
+blockquote {
+  margin: .45rem 0;
+  padding: .5rem .85rem;
+  border-inline-start: 3px solid var(--accent-border);
+  background: var(--bg-subtle);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  color: #cbd5e1;
+}
 
 @media (max-width: 640px) {
   main { margin-top: 1.1rem; padding: 0 .75rem; }
@@ -631,7 +896,7 @@ export const cabinetPage: FastifyPluginAsync = async (app) => {
   });
   app.get('/cabinet', async (_req, reply) => reply.redirect('/cabinet/'));
   app.get('/cabinet/', async (_req, reply) => reply
-    .header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+    .header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
     .type('text/html; charset=utf-8').send(page));
   app.get('/cabinet/style.css', async (_req, reply) => reply.type('text/css; charset=utf-8').send(style));
   app.get('/cabinet/app.js', async (_req, reply) => reply.type('text/javascript; charset=utf-8').send(browserScript));

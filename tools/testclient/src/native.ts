@@ -156,6 +156,10 @@ export class NativeClient implements NativeSessionClient {
     if (this.closed || !this.token) throw new Error('Not authenticated.');
     return this.token;
   }
+  restoreToken(token: string): void {
+    if (this.closed) throw new Error('Connection closed.');
+    this.token = token;
+  }
   getActiveMeeting(): Promise<NativeActiveMeeting> { return this.unary(this.client.getActiveMeeting, {}); }
   startSession(request: NativeStartSession): Promise<NativeMeetingRef> { return this.unary(this.client.startSession, request); }
   endSession(request: NativeEndSession): Promise<NativeMeetingRef> { return this.unary(this.client.endSession, request); }

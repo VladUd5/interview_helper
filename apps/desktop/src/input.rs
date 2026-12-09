@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, WebviewWindow};
 
 pub const MODE_SHORTCUT: &str = "Super+F8";
-pub const CLICK_THROUGH_SHORTCUT: &str = "Super+F9";
+pub const CLICK_THROUGH_SHORTCUT: &str = "Ctrl+Shift+X";
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]

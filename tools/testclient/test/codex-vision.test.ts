@@ -93,9 +93,17 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, o
     const turnId = chunks[0]!.turnId;
     expect(turnId).not.toBe('');
     expect(new Set(chunks.map((chunk) => chunk.turnId))).toEqual(new Set([turnId]));
-    expect(chunks.filter((chunk) => chunk.textDelta).map(({ section, textDelta }) => [section, textDelta])).toEqual([
-      ['short', ANSWER.short], ['detail', ANSWER.detail],
+    const textChunks = chunks.filter((chunk) => chunk.textDelta);
+    const shortChunks = textChunks.filter((chunk) => chunk.section === 'short');
+    const detailChunks = textChunks.filter((chunk) => chunk.section === 'detail');
+    expect(shortChunks.length).toBeGreaterThanOrEqual(1);
+    expect(detailChunks.length).toBeGreaterThanOrEqual(2);
+    expect(textChunks.map((chunk) => chunk.section)).toEqual([
+      ...shortChunks.map(() => 'short'),
+      ...detailChunks.map(() => 'detail'),
     ]);
+    expect(shortChunks.map((chunk) => chunk.textDelta).join('')).toBe(ANSWER.short);
+    expect(detailChunks.map((chunk) => chunk.textDelta).join('')).toBe(ANSWER.detail);
     const [cwd, ...otherCalls] = (await readFile(invocationLog, 'utf8')).trim().split('\n');
     expect(otherCalls).toEqual([]);
     expect(cwd).toMatch(/^\/dev\/shm\/replika-codex-/);

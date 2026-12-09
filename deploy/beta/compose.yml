@@ -45,6 +45,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ${BETA_DOWNLOADS_DIR:-/var/lib/replika/downloads}
+        target: /var/www/downloads
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [edge, beta-desktop]
   node:
     build: !reset null
@@ -56,6 +62,8 @@ services:
       NODE_ENV: production
       MAX_MEETINGS: "5"
       DEBUG_TEXT: "0"
+      FAKE_SPEECH_SCRIPT: ""
+      REPLIKA_CODEX_BIN: ""
       SPEECH_PROVIDER: ${SPEECH_PROVIDER:-deepgram}
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       PROVIDER_OPENROUTER_URL: ${PROVIDER_OPENROUTER_URL:-https://openrouter.ai/api/v1}
@@ -75,6 +83,9 @@ services:
       NODE_ENV: production
       DEV_FIXED_CODE: ""
       ACTIVE_SESSION_CACHE_TTL_MS: ${ACTIVE_SESSION_CACHE_TTL_MS:-3000}
+      RAG_EMBEDDING_ENABLED: ${RAG_EMBEDDING_ENABLED:-false}
+      RAG_EMBEDDING_URL: ${RAG_EMBEDDING_URL:-}
+      RAG_EMBEDDING_API_KEY: ${RAG_EMBEDDING_API_KEY:-}
     networks: [internal, beta-desktop]
   review-worker:
     image: sha256:${BETA_REVIEW_WORKER_SHA256:?BETA_REVIEW_WORKER_SHA256 is required}
