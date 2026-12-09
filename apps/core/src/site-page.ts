@@ -147,13 +147,13 @@ function renderPage(opts: { title: string; initialSection?: 'pricing' | 'downloa
 
 <aside id="download-popup" class="download-popup" role="dialog" aria-label="Скачать GhostTalk для Linux">
   <div class="download-popup-head">
-    <span class="download-popup-pill">Свежая сборка · v0.1.14</span>
+    <span class="download-popup-pill">Свежая сборка · v0.1.15</span>
     <button id="download-popup-close" type="button" class="download-popup-close" aria-label="Закрыть окно">×</button>
   </div>
   <p class="download-popup-title">Скачайте GhostTalk Desktop</p>
   <p class="download-popup-text">Невидимое окно, 10-дневная сессия, новый интерфейс и гайд при первом входе.</p>
   <div class="download-popup-actions">
-    <a href="/downloads/GhostTalk_0.1.14_amd64.deb" download class="btn btn-download-primary btn-sm">Скачать .deb (47 МБ)</a>
+    <a href="/downloads/GhostTalk_0.1.15_amd64.deb" download class="btn btn-download-primary btn-sm">Скачать .deb (47 МБ)</a>
     <a href="/download" class="download-popup-more">Подробнее</a>
   </div>
 </aside>
@@ -252,17 +252,17 @@ function renderPage(opts: { title: string; initialSection?: 'pricing' | 'downloa
     <div class="container">
       <div class="download-card">
         <div class="download-card-main">
-          <span class="download-badge">Desktop · Свежая версия 0.1.14</span>
+          <span class="download-badge">Desktop · Свежая версия 0.1.15</span>
           <h2>Скачать приложение GhostTalk</h2>
           <p class="download-sub">Установите нативный клиент для Linux — с системным скрытием окна от демонстрации экрана, пословным стримингом ответов и 10-дневной сессией.</p>
           <div class="download-actions">
-            <a href="/downloads/GhostTalk_0.1.14_amd64.deb" download class="btn btn-download-primary">Скачать установщик (.deb · Linux x64)</a>
-            <span class="download-meta">GhostTalk_0.1.14_amd64.deb · 47.4 МБ</span>
+            <a href="/downloads/GhostTalk_0.1.15_amd64.deb" download class="btn btn-download-primary">Скачать установщик (.deb · Linux x64)</a>
+            <span class="download-meta">GhostTalk_0.1.15_amd64.deb · 47.4 МБ</span>
           </div>
         </div>
         <div class="download-card-side">
           <p class="download-install-label">Быстрая установка в терминале:</p>
-          <pre class="download-cmd"><code>sudo apt install ./GhostTalk_0.1.14_amd64.deb</code></pre>
+          <pre class="download-cmd"><code>sudo apt install ./GhostTalk_0.1.15_amd64.deb</code></pre>
           <p class="download-platforms">Linux (Ubuntu / Debian x64) — доступно сейчас. Сборки для macOS и Windows — в разработке.</p>
         </div>
       </div>
