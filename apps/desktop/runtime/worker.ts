@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -108,6 +109,7 @@ export class DesktopRuntime {
   private readonly api: AccountApi;
   private readonly connection: NativeConnectionOptions;
   private readonly sessionPath: string | null;
+  private browserLogin: { handoffId: string; codeVerifier: string; expiresAt: number } | null = null;
 
   constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
     this.sessionPath = resolveSessionPath(env);
@@ -227,6 +229,7 @@ export class DesktopRuntime {
       pending.generation = this.generation;
       for (const item of this.pending.values()) if (item !== pending) item.stop.abort();
       this.signedIn = false;
+      this.browserLogin = null;
       this.client?.close(); this.client = undefined;
       await this.stopMedia();
       if (op === 'sign-out') await this.clearSavedSession();
@@ -277,6 +280,63 @@ export class DesktopRuntime {
         return { restored: false };
       } finally {
         this.transition = false;
+      }
+    }
+    if (op === 'browser-login-start') {
+      if (this.signedIn) throw new PublicError('conflict', 'Сначала выйдите из аккаунта.');
+      if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      const codeVerifier = randomBytes(32).toString('base64url');
+      const codeChallenge = createHash('sha256').update(codeVerifier, 'utf8').digest('base64url');
+      const response = await this.api.postPublic('/desktop/v1/auth/browser/start', pending.stop.signal, { codeChallenge }) as {
+        handoffId?: unknown; expiresInSec?: unknown;
+      };
+      this.check(pending);
+      if (typeof response.handoffId !== 'string' || !response.handoffId) {
+        throw new PublicError('protocol', 'Неверный ответ сервера.');
+      }
+      const expiresInSec = typeof response.expiresInSec === 'number' && response.expiresInSec > 0 ? response.expiresInSec : 300;
+      this.browserLogin = {
+        handoffId: response.handoffId,
+        codeVerifier,
+        expiresAt: Date.now() + expiresInSec * 1000,
+      };
+      return { handoffId: response.handoffId, expiresInSec };
+    }
+    if (op === 'browser-login-poll') {
+      if (this.signedIn) return { status: 'approved' };
+      const current = this.browserLogin;
+      if (!current || current.expiresAt <= Date.now()) {
+        this.browserLogin = null;
+        throw new PublicError('expired', 'Срок входа через браузер истёк. Попробуйте снова.');
+      }
+      try {
+        const response = await this.api.postPublic('/desktop/v1/auth/browser/poll', pending.stop.signal, {
+          handoffId: current.handoffId,
+          codeVerifier: current.codeVerifier,
+        }) as { status?: unknown; token?: unknown; user?: { email?: unknown } };
+        this.check(pending);
+        if (response.status === 'pending') return { status: 'pending' };
+        if (response.status !== 'approved' || typeof response.token !== 'string' || !response.token) {
+          throw new PublicError('protocol', 'Неверный ответ сервера.');
+        }
+        if (this.transition) return { status: 'pending' };
+        this.transition = true;
+        try {
+          const client = this.client ??= new NativeClient(this.connection);
+          client.restoreToken(response.token);
+          this.signedIn = true;
+          this.browserLogin = null;
+          const email = typeof response.user?.email === 'string' ? response.user.email : '';
+          await this.saveSession(email, response.token, pending.generation);
+          return { status: 'approved', email };
+        } finally {
+          this.transition = false;
+        }
+      } catch (error) {
+        if (error instanceof PublicError && (error.code === 'expired' || error.code === 'not_found' || error.code === 'forbidden')) {
+          this.browserLogin = null;
+        }
+        throw error;
       }
     }
     if (op === 'request-code' || op === 'confirm-code' || op === 'start' || op === 'end' || op === 'resume') {

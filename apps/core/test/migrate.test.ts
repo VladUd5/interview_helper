@@ -8,7 +8,7 @@ import { insertContext, insertUser, TEST_URL, testDb } from './helpers/db.js';
 
 const throughK6 = ['001_init.sql', '002_documents.sql', '003_meeting_reviews.sql'];
 const afterK6 = ['004_applications.sql', '005_desktop_sessions.sql', '006_desktop_resume.sql', '007_desktop_history.sql', '008_evidence_reviews.sql',
-  '009_live_ttft.sql', '010_provider_transport.sql', '011_speech_latency.sql', '012_semantic_rag.sql', '013_evidence_review_v2.sql'];
+  '009_live_ttft.sql', '010_provider_transport.sql', '011_speech_latency.sql', '012_semantic_rag.sql', '013_evidence_review_v2.sql', '014_desktop_browser_handoff.sql'];
 
 describe('migrate', () => {
   let db: Db;
@@ -64,7 +64,7 @@ describe('migrate', () => {
     expect(rows.map((r) => r.table_name).sort()).toEqual([
       'allowed_emails', 'app_defaults', 'application_accounts', 'application_attempts',
       'application_confirm_keys', 'application_events', 'application_jobs', 'application_resumes',
-      'application_settings', 'catalog_models', 'contexts', 'desktop_history_file_deletions',
+      'application_settings', 'catalog_models', 'contexts', 'desktop_auth_handoffs', 'desktop_history_file_deletions',
       'desktop_meeting_summaries', 'desktop_session_operations',
       'document_fragment_embeddings', 'document_fragments', 'documents', 'embedding_usage_daily',
       'evidence_review_chunks', 'evidence_review_jobs', 'fake_application_receipts', 'files', 'job_applications',

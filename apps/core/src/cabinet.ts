@@ -5,6 +5,7 @@ import type { Db } from './db.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
 import { confirmCode, normalizeEmail, requestCode } from './auth/codes.js';
+import { approveDesktopHandoff } from './desktop-browser-auth.js';
 import { isUuid } from './ids.js';
 import { listCabinetMeetings, readCabinetMeeting, readCabinetMeetingRecord } from './cabinet-meetings.js';
 import { activateContext, createContext, deleteContext, getContext, listContexts, setActiveContext, updateContext } from './contexts.js';
@@ -117,6 +118,14 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
     const user = await confirmCode(db, addr, code, new Date());
     reply.header('Set-Cookie', cookie(await signer.sign(user), config));
     return { user };
+  });
+
+  app.post('/desktop-login/approve', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    const { handoffId } = z.object({ handoffId: z.string().uuid() }).strict().parse(req.body);
+    await approveDesktopHandoff(db, handoffId, user.id);
+    return { ok: true };
   });
 
   const currentUser = async (cookieHeader: string | undefined): Promise<UserDto | undefined> => {

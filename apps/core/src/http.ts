@@ -20,6 +20,7 @@ import { cabinetPage } from './cabinet-page.js';
 import { sitePage } from './site-page.js';
 import { findDocumentFragments } from './documents.js';
 import { desktopAccountPlugin, DESKTOP_ACCOUNT_PREFIX } from './desktop-account.js';
+import { desktopBrowserAuthPlugin, DESKTOP_BROWSER_AUTH_PREFIX } from './desktop-browser-auth.js';
 import { searchDesktopDocuments } from './desktop-documents.js';
 import { DEFAULT_DESKTOP_SEMANTIC_BUDGET_MS } from './document-retrieval.js';
 import { claimDesktopSummary, finishDesktopSummary } from './desktop-summaries.js';
@@ -175,6 +176,13 @@ export function createCoreApp(a: CoreAppOptions) {
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
   };
   void app.register(desktopAccountPlugin, desktopPluginOpts);
+  void app.register(desktopBrowserAuthPlugin, {
+    prefix: DESKTOP_BROWSER_AUTH_PREFIX,
+    db,
+    signer,
+    config,
+    logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
+  });
   const cabinetPluginOpts = {
     prefix: CABINET_PREFIX,
     db,

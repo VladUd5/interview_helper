@@ -38,8 +38,14 @@
     <form id="email-form">
       <label for="email">Электронная почта</label>
       <input id="email" type="email" autocomplete="email" placeholder="name@example.test" maxlength="320" required>
-      <div><button class="primary" type="submit">Получить код</button></div>
+      <div class="row">
+        <button class="primary" type="submit">Получить код</button>
+        <button id="browser-login" class="quiet" type="button">Войти через браузер</button>
+      </div>
     </form>
+    <div id="browser-login-wait" class="row" hidden>
+      <button id="cancel-browser-login" class="quiet" type="button">Отменить вход через браузер</button>
+    </div>
     <form id="code-form" hidden>
       <label for="code">Код</label>
       <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>

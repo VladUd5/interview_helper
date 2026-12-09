@@ -17,6 +17,8 @@ const MAX_RESPONSE_LINE: u64 = 8 * 1024 * 1024;
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
     RestoreSession,
+    BrowserLoginStart,
+    BrowserLoginPoll,
     RequestCode,
     ConfirmCode,
     SignOut,

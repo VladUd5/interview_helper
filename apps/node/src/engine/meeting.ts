@@ -4,6 +4,7 @@ import { searchWithinBudget } from '../core/document-search.js';
 import { searchDesktopDocumentsWithinBudget } from '../core/desktop-documents.js';
 import { classify } from './classifier.js';
 import { judge, normalizeText } from './detector.js';
+import { EchoSuppressor } from './echo.js';
 import { CoreError } from '@ia/shared';
 import type { DesktopEvent } from './session.js';
 import type { EngineDeps } from './deps.js';
@@ -68,6 +69,7 @@ export class Meeting {
   private readonly deps: EngineDeps;
   private autoAnswer: boolean;
   private readonly lanes = new Map<Lane, LaneRec>();
+  private readonly echo = new EchoSuppressor();
   private readonly feed: FeedItem[] = [];
   private readonly qa: QaPair[] = [];
   /** The pause-to-confirmation state of the interviewer lane; `prep.hidden` is the turn nobody has taken yet. */
@@ -328,6 +330,12 @@ export class Meeting {
   private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
     if (this.desktop && !this.desktop.canServe()) return;
     const decision = Date.now();
+    if (lane === 'them') {
+      this.echo.recordThem(u.text, decision);
+    } else if (this.echo.isEcho(u.text, this.lanes.get('them')?.audio.openText() ?? '', decision)) {
+      this.deps.log.debug({ meetingId: this.id }, 'suppressed acoustic echo on me lane');
+      return;
+    }
     const questionEndMono = performance.now();
     const prep = lane === 'them' ? this.prep.take(u.text, this.autoAnswer) : null;
     let verdict: Verdict | null = null;

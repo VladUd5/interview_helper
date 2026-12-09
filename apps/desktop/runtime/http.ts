@@ -34,6 +34,10 @@ export class AccountApi {
     return this.request('POST', path, token, signal, body);
   }
 
+  postPublic(path: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<unknown> {
+    return this.request('POST', path, null, signal, body);
+  }
+
   delete(path: string, token: string, signal: AbortSignal): Promise<unknown> {
     return this.request('DELETE', path, token, signal);
   }
@@ -42,8 +46,8 @@ export class AccountApi {
     return this.request('PUT', path, token, signal, body);
   }
 
-  private request(method: 'GET' | 'POST' | 'DELETE' | 'PUT', path: string, token: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<unknown> {
-    if (!token) throw new PublicError('unauthorized', 'Сначала войдите в аккаунт.');
+  private request(method: 'GET' | 'POST' | 'DELETE' | 'PUT', path: string, token: string | null, signal: AbortSignal, body?: Record<string, unknown>): Promise<unknown> {
+    if (token !== null && !token) throw new PublicError('unauthorized', 'Сначала войдите в аккаунт.');
     if (signal.aborted) throw new PublicError('cancelled', 'Операция отменена.');
     const url = new URL(path, this.base);
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -51,7 +55,7 @@ export class AccountApi {
       const request = this.base.protocol === 'https:' ? requestHttps : requestHttp;
       const call = request(url, {
         method, signal, ca: this.ca,
-        headers: { authorization: `Bearer ${token}`, accept: 'application/json',
+        headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), accept: 'application/json',
           ...(payload === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }) },
       }, (response) => {
         let length = 0;
@@ -71,13 +75,15 @@ export class AccountApi {
                   : status === 403 ? 'forbidden'
                     : status === 404 ? 'not_found'
                       : status === 409 ? 'conflict'
-                        : 'unavailable',
+                        : status === 410 ? 'expired'
+                          : 'unavailable',
               status === 400 ? 'Проверьте данные запроса.'
                 : status === 401 ? 'Сессия истекла. Войдите снова.'
                   : status === 403 ? 'Нет доступа.'
                     : status === 404 ? 'Запись не найдена.'
                       : status === 409 ? 'Состояние встречи изменилось.'
-                        : 'Не удалось выполнить запрос.',
+                        : status === 410 ? 'Срок запроса истёк. Попробуйте снова.'
+                          : 'Не удалось выполнить запрос.',
             ));
             return;
           }

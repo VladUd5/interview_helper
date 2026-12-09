@@ -63,7 +63,7 @@ type DesktopEvent = Materials & {
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
 type Preview = { id: number; dataUrl: string | null };
-type Operation = "restore-session" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
+type Operation = "restore-session" | "browser-login-start" | "browser-login-poll" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
   "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
@@ -533,9 +533,68 @@ function showLogin(): void {
   const codeForm = byId<HTMLFormElement>("code-form");
   const title = byId("login-title");
   const description = byId("login-description");
+  const browserLoginBtn = byId<HTMLButtonElement>("browser-login");
+  const browserLoginWait = byId("browser-login-wait");
+  const cancelBrowserLoginBtn = byId<HTMLButtonElement>("cancel-browser-login");
   let requestedFor = "";
+  let browserPolling = false;
+  let browserCancel = false;
+
+  const stopBrowserWait = (): void => {
+    browserCancel = true;
+    browserPolling = false;
+    browserLoginWait.hidden = true;
+    browserLoginBtn.disabled = false;
+  };
+
+  cancelBrowserLoginBtn.onclick = () => {
+    stopBrowserWait();
+    feedback("Вход через браузер отменён.");
+  };
+
+  browserLoginBtn.onclick = () => {
+    if (busy || browserPolling) return;
+    browserCancel = false;
+    browserPolling = true;
+    browserLoginBtn.disabled = true;
+    browserLoginWait.hidden = false;
+    feedback("Открываем браузер для подтверждения входа…");
+    void (async () => {
+      try {
+        const started = await call<{ handoffId: string; expiresInSec: number }>("browser-login-start");
+        if (token !== view || browserCancel) return;
+        await core.invoke("open_browser_login", { handoffId: started.handoffId });
+        if (token !== view || browserCancel) return;
+        feedback("Подтвердите вход в открывшейся вкладке браузера…");
+        const deadline = Date.now() + Math.max(30, started.expiresInSec || 300) * 1000;
+        while (token === view && !browserCancel && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_500));
+          if (token !== view || browserCancel) return;
+          const polled = await call<{ status: "pending" | "approved" }>("browser-login-poll");
+          if (token !== view || browserCancel) return;
+          if (polled.status === "approved") {
+            stopBrowserWait();
+            authenticated = true;
+            showFocus();
+            await refreshFocus();
+            return;
+          }
+        }
+        if (token === view && !browserCancel) {
+          stopBrowserWait();
+          feedback("Время ожидания истекло. Попробуйте войти снова.");
+        }
+      } catch (error) {
+        if (token !== view || browserCancel) return;
+        stopBrowserWait();
+        feedback(error instanceof Error && error.message ? error.message : "Не удалось выполнить вход через браузер.");
+      }
+    })();
+  };
+
   emailForm.onsubmit = (event) => {
     event.preventDefault();
+    stopBrowserWait();
     void run(async () => {
       const address = email.value.trim();
       await call("request-code", { email: address });

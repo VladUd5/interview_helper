@@ -66,7 +66,7 @@ export function createProviders(env: NodeJS.ProcessEnv, deps?: { config: EngineC
     const apiKey = env[`PROVIDER_${id}_KEY`]?.trim();
     if (!baseUrl) throw new Error(`Text provider "${provider}" requires PROVIDER_${id}_URL`);
     if (!apiKey) throw new Error(`Text provider "${provider}" requires PROVIDER_${id}_KEY`);
-    const made = new OpenAiText({ baseUrl, apiKey, log, reasoning: provider !== 'polza' && provider !== 'getapi-ru' });
+    const made = new OpenAiText({ baseUrl, apiKey, log, reasoning: provider !== 'polza' && provider !== 'getapi-ru' && provider !== 'getapi' });
     real.set(provider, made);
     return made;
   };

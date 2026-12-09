@@ -27,8 +27,17 @@ const page = `<!doctype html>
 <main>
   <p id="notice" role="status">Проверяем вход…</p>
   <button id="retry" type="button" hidden>Повторить</button>
+  <section id="desktop-handoff-banner" class="demo-notice" role="region" aria-label="Вход в GhostTalk Desktop" hidden>
+    <h2>Подтверждение входа в GhostTalk Desktop</h2>
+    <p id="desktop-handoff-text">Приложение GhostTalk Desktop запрашивает вход в ваш аккаунт.</p>
+    <div class="actions">
+      <button id="desktop-handoff-approve" type="button">Подтвердить вход в приложение</button>
+      <button id="desktop-handoff-cancel" type="button" class="secondary">Отмена</button>
+    </div>
+  </section>
   <section id="login" hidden>
     <h1>Вход в кабинет</h1>
+    <p id="desktop-handoff-login-note" class="demo-notice" hidden>Войдите в кабинет, чтобы подтвердить вход в GhostTalk Desktop.</p>
     <form id="email-form">
       <label for="email">Электронная почта</label>
       <input id="email" type="email" autocomplete="email" maxlength="320" required>

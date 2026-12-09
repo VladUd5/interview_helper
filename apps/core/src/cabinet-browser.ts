@@ -24,6 +24,28 @@ let latencyPollTimer = 0;
 let latencyPollBackoff = 15_000;
 let latencyRequest = false;
 let latencyRequestGeneration = 0;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let pendingDesktopHandoff = (() => {
+  const raw = new URLSearchParams(window.location.search).get('desktop_handoff') || '';
+  return UUID_RE.test(raw) ? raw : '';
+})();
+
+function clearDesktopHandoffParam() {
+  pendingDesktopHandoff = '';
+  const url = new URL(window.location.href);
+  if (url.searchParams.has('desktop_handoff')) {
+    url.searchParams.delete('desktop_handoff');
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+  byId('desktop-handoff-banner').hidden = true;
+  byId('desktop-handoff-login-note').hidden = true;
+}
+
+function syncDesktopHandoffUi(isSignedIn) {
+  const active = Boolean(pendingDesktopHandoff);
+  byId('desktop-handoff-banner').hidden = !(active && isSignedIn);
+  byId('desktop-handoff-login-note').hidden = !(active && !isSignedIn);
+}
 
 function notice(message = '', retry = null) {
   byId('notice').textContent = message;
@@ -95,6 +117,7 @@ function signedOut(message) {
   cursor = null;
   resetApplications();
   view('login');
+  syncDesktopHandoffUi(false);
   notice(message);
 }
 
@@ -439,6 +462,7 @@ function showProfile(user) {
   byId('identity').textContent = user.email;
   byId('logout').hidden = false;
   emailStep();
+  syncDesktopHandoffUi(true);
 }
 
 byId('code-form').onsubmit = (event) => {
@@ -1426,6 +1450,16 @@ async function openBilling() {
 
 byId('open-billing').onclick = () => run(openBilling, byId('open-billing'));
 byId('billing-back').onclick = () => run(runHistory, byId('billing-back'));
+byId('desktop-handoff-approve').onclick = () => run(async () => {
+  if (!pendingDesktopHandoff) return;
+  await api('/desktop-login/approve', 'POST', { handoffId: pendingDesktopHandoff });
+  clearDesktopHandoffParam();
+  notice('Вход в GhostTalk Desktop подтверждён! Можно вернуться в приложение.');
+}, byId('desktop-handoff-approve'));
+byId('desktop-handoff-cancel').onclick = () => {
+  clearDesktopHandoffParam();
+  notice('Запрос входа в GhostTalk Desktop отменён.');
+};
 
 async function openInitialSection() {
   const section = window.location.hash.slice(1);

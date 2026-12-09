@@ -259,14 +259,7 @@ fn input_state(input: tauri::State<'_, input::Host>) -> input::State {
     input.state()
 }
 
-#[tauri::command]
-fn open_cabinet(app: tauri::AppHandle, section: String) -> Result<(), String> {
-    let fragment = match section.as_str() {
-        "history" => "history",
-        "documents" => "documents",
-        "settings" => "settings",
-        _ => return Err("Раздел кабинета не поддерживается".into()),
-    };
+fn resolve_core_origin(app: &tauri::AppHandle) -> Result<(String, String), String> {
     let packaged_origin = app.path().resolve("runtime/core-origin", BaseDirectory::Resource).ok()
         .and_then(|path| fs::read_to_string(path).ok());
     let (mode, packaged_url) = packaged_origin.as_deref().and_then(|source| {
@@ -281,17 +274,44 @@ fn open_cabinet(app: tauri::AppHandle, section: String) -> Result<(), String> {
     if authority.is_empty() || authority.contains('@') || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
         return Err("Адрес кабинета не поддерживается".into());
     }
-    let url = format!("{scheme}://{authority}/cabinet/#{fragment}");
+    Ok((scheme.to_owned(), authority.to_owned()))
+}
+
+fn spawn_browser_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let result = Command::new("xdg-open").arg(&url).spawn();
+    let result = Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(&url).spawn();
+    let result = Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let result = Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn();
-    let mut child = result.map_err(|_| "Не удалось открыть кабинет".to_string())?;
+    let result = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let mut child = result.map_err(|_| "Не удалось открыть браузер".to_string())?;
     // The browser launcher is not part of our lifecycle, but its child still needs reaping.
     std::thread::spawn(move || { let _ = child.wait(); });
     Ok(())
+}
+
+#[tauri::command]
+fn open_cabinet(app: tauri::AppHandle, section: String) -> Result<(), String> {
+    let fragment = match section.as_str() {
+        "history" => "history",
+        "documents" => "documents",
+        "settings" => "settings",
+        _ => return Err("Раздел кабинета не поддерживается".into()),
+    };
+    let (scheme, authority) = resolve_core_origin(&app)?;
+    let url = format!("{scheme}://{authority}/cabinet/#{fragment}");
+    spawn_browser_url(&url)
+}
+
+#[tauri::command]
+fn open_browser_login(app: tauri::AppHandle, handoff_id: String) -> Result<(), String> {
+    let trimmed = handoff_id.trim();
+    if trimmed.len() != 36 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("Некорректный идентификатор входа".into());
+    }
+    let (scheme, authority) = resolve_core_origin(&app)?;
+    let url = format!("{scheme}://{authority}/cabinet/?desktop_handoff={trimmed}");
+    spawn_browser_url(&url)
 }
 
 #[tauri::command]
@@ -675,6 +695,7 @@ fn main() {
             retry_privacy,
             input_state,
             open_cabinet,
+            open_browser_login,
             set_click_through,
             operate,
             capture_preview,
