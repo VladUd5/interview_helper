@@ -28,10 +28,12 @@ describe('internal api', () => {
     expect(r.statusCode).toBe(400);
     expect(r.json().error).toBe('invalid');
   });
-  it('healthz без секрета', async () => {
+  it('healthz без секрета и не попадает в info-лог', async () => {
+    const before = lines.length;
     const r = await s.app.inject({ method: 'GET', url: '/healthz' });
     expect(r.statusCode).toBe(200);
     expect(r.json()).toEqual({ ok: true });
+    expect(lines.slice(before)).toEqual([]);
   });
   it('коды ошибок и статусы', async () => {
     const r = await s.app.inject({ method: 'POST', url: '/internal/auth/start', headers: h, payload: { email: 'no@x.y' } });
@@ -112,6 +114,16 @@ describe('HttpCore: всё неожиданное — unavailable', () => {
   it('описанный код с описанным статусом сохраняется', async () => {
     reply = send(403, '{"error":"not_allowed","message":"x"}');
     await expect(core().startLogin('a@b.c')).rejects.toMatchObject({ code: 'not_allowed', message: 'x' });
+  });
+  it('любой HTTP 403 становится access_denied, а не unavailable', async () => {
+    reply = send(403, '{"error":"forbidden","message":"Нет доступа"}');
+    await expect(core().getActiveSession('00000000-0000-4000-8000-000000000001')).rejects.toMatchObject({
+      code: 'access_denied', message: 'Нет доступа',
+    });
+    reply = (res) => { res.writeHead(403, { 'content-type': 'text/plain' }); res.end('forbidden'); };
+    await expect(core().getActiveSession('00000000-0000-4000-8000-000000000001')).rejects.toMatchObject({
+      code: 'access_denied',
+    });
   });
   it('2xx не JSON', async () => {
     reply = (res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html>'); };

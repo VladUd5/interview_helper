@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createLocalReviewModel } from '../src/local-model.js';
+import { createLocalReviewModel, createRemoteReviewModel } from '../src/local-model.js';
 import { PermanentReviewError } from '../src/worker.js';
 
 const origin = 'http://127.0.0.1:8080';
@@ -129,4 +129,20 @@ it('cancels a pending body read on abort and preserves its reason', async () => 
 
   await expect(generate(request, abort.signal)).rejects.toBe(reason);
   expect(cancel).toHaveBeenCalledOnce();
+});
+
+it('createRemoteReviewModel posts over HTTPS with Bearer token and rejects non-HTTPS URLs', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => reply('{"items":[]}'));
+  const signal = new AbortController().signal;
+  const generate = createRemoteReviewModel({
+    url: 'https://api.getapi.trade/v1', model: 'gpt-4o-mini', apiKey: 'fixture-key', fetch,
+  });
+  await expect(generate(request, signal)).resolves.toEqual({ items: [] });
+  const [target, options] = fetch.mock.calls[0]!;
+  expect(target).toBe('https://api.getapi.trade/v1/chat/completions');
+  expect(new Headers(options?.headers).get('authorization')).toBe('Bearer fixture-key');
+  expect(() => createRemoteReviewModel({ url: 'http://api.getapi.trade/v1', model: 'm', apiKey: 'k' }))
+    .toThrow('Invalid review remote model URL');
+  expect(() => createRemoteReviewModel({ url: 'https://api.getapi.trade/v1', model: 'm', apiKey: '' }))
+    .toThrow('Invalid review model API key');
 });

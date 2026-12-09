@@ -17,6 +17,7 @@ export interface CoreConfig {
   silenceCloseMs: number;
   medianWindowMs: number;
   transportMeasurementMs: number;
+  activeSessionCacheTtlMs: number;
 }
 
 const str = (env: NodeJS.ProcessEnv, name: string, def: string): string => {
@@ -47,6 +48,14 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     silenceCloseMs: 2 * 3_600_000,
     medianWindowMs: 24 * 3_600_000,
     transportMeasurementMs: Math.max(1000, Math.min(24 * 3_600_000, Number(env.TRANSPORT_MEASUREMENT_MS) || 60_000)),
+    activeSessionCacheTtlMs: (() => {
+      const raw = env.ACTIVE_SESSION_CACHE_TTL_MS?.trim();
+      if (raw !== undefined && raw !== '') {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return Math.max(0, Math.min(10_000, Math.floor(parsed)));
+      }
+      return nodeEnv === 'production' ? 3_000 : 0;
+    })(),
   };
 }
 

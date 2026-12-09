@@ -27,6 +27,19 @@ export function validateReviewLoopbackOrigin(url: string): string {
   return new URL(url).origin;
 }
 
+/** Explicit HTTPS OpenAI-compatible base URL (no credentials, query, fragment or whitespace). */
+export function validateReviewRemoteBaseUrl(url: string): string {
+  if (!url || url !== url.trim() || /[\s@?#\p{Cc}]/u.test(url)) {
+    throw new Error('Invalid review remote model URL');
+  }
+  const parsed = URL.parse(url);
+  if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Invalid review remote model URL');
+  }
+  const trimmed = url.replace(/\/+$/, '');
+  return trimmed.endsWith('/v1') ? `${trimmed}/chat/completions` : `${trimmed}/v1/chat/completions`;
+}
+
 async function readResponse(body: NonNullable<Response['body']>, signal: AbortSignal): Promise<Buffer | null> {
   const reader = body.getReader();
   const cancel = () => { void reader.cancel().catch(() => undefined); };
@@ -66,18 +79,24 @@ function decodeResponse(buffer: Buffer | null): unknown {
   throw new PermanentReviewError('Invalid local review model response');
 }
 
-export function createLocalReviewModel(options: { url: string; model: string; fetch?: ReviewFetch }): ReviewModel {
-  const endpoint = validateReviewLoopbackOrigin(options.url) + '/v1/chat/completions';
-  const { model } = options;
+function createOpenAiReviewModel(options: {
+  endpoint: string; model: string; apiKey?: string; fetch?: ReviewFetch;
+}): ReviewModel {
+  const { endpoint, model, apiKey } = options;
   if (model.length === 0 || model !== model.trim() || /\p{Cc}/u.test(model)) {
     throw new Error('Invalid local review model name');
   }
+  if (apiKey !== undefined && !/^[\x21-\x7e]+$/.test(apiKey)) {
+    throw new Error('Invalid review model API key');
+  }
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   const generate = async ({ instructions, source, outputSchema }: Parameters<ReviewModel>[0],
     signal: AbortSignal, fetch: ReviewFetch): Promise<unknown> => {
     signal.throwIfAborted();
     const init = {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       credentials: 'omit',
       redirect: 'error',
       signal,
@@ -130,4 +149,14 @@ export function createLocalReviewModel(options: { url: string; model: string; fe
     try { return await generate(request, signal, transport.fetch); }
     finally { await transport.close(); }
   };
+}
+
+export function createLocalReviewModel(options: { url: string; model: string; fetch?: ReviewFetch }): ReviewModel {
+  const endpoint = validateReviewLoopbackOrigin(options.url) + '/v1/chat/completions';
+  return createOpenAiReviewModel({ endpoint, model: options.model, ...(options.fetch ? { fetch: options.fetch } : {}) });
+}
+
+export function createRemoteReviewModel(options: { url: string; model: string; apiKey: string; fetch?: ReviewFetch }): ReviewModel {
+  const endpoint = validateReviewRemoteBaseUrl(options.url);
+  return createOpenAiReviewModel({ endpoint, model: options.model, apiKey: options.apiKey, ...(options.fetch ? { fetch: options.fetch } : {}) });
 }

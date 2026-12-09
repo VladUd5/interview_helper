@@ -74,7 +74,28 @@ services:
     environment:
       NODE_ENV: production
       DEV_FIXED_CODE: ""
+      ACTIVE_SESSION_CACHE_TTL_MS: ${ACTIVE_SESSION_CACHE_TTL_MS:-3000}
     networks: [internal, beta-desktop]
+  review-worker:
+    image: sha256:${BETA_REVIEW_WORKER_SHA256:?BETA_REVIEW_WORKER_SHA256 is required}
+    pull_policy: never
+    restart: unless-stopped
+    cpus: "0.50"
+    mem_limit: 256m
+    logging: *beta-logging
+    network_mode: "service:core"
+    depends_on:
+      core:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      REVIEW_CORE_URL: http://127.0.0.1:8090
+      REVIEW_WORKER_SECRET: ${REVIEW_WORKER_SECRET:-}
+      REVIEW_MODEL_URL: ${REVIEW_MODEL_URL:-https://api.getapi.trade/v1}
+      REVIEW_MODEL_NAME: ${REVIEW_MODEL_NAME:-gpt-4o-mini}
+      REVIEW_MODEL_API_KEY: ${REVIEW_MODEL_API_KEY:-${PROVIDER_GETAPI_KEY:-}}
+      REVIEW_CONCURRENCY: "1"
+      REVIEW_POLL_MS: ${REVIEW_POLL_MS:-5000}
   db:
     image: pgvector/pgvector@sha256:${BETA_POSTGRES_SHA256:?BETA_POSTGRES_SHA256 is required}
     mem_limit: 768m

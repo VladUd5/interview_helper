@@ -2,6 +2,8 @@ import { reviewItems, withDeadline, type ReviewFinish, type ReviewInput, type Re
 
 const MAX_GENERATOR_TIMEOUT_MS = 45_000;
 const IDLE_POLL_MS = 1_000;
+const MIN_IDLE_POLL_MS = 100;
+const MAX_IDLE_POLL_MS = 60_000;
 const MAX_BACKOFF_MS = 15_000;
 
 export class PermanentReviewError extends Error {}
@@ -11,6 +13,7 @@ interface EvidenceReviewWorkerOptions {
   /** An adapter must honor cancellation. There is no default adapter. */
   generate: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>;
   generatorTimeoutMs?: number;
+  idlePollMs?: number;
 }
 
 type IterationResult = 'idle' | 'finished' | 'stale' | 'stopped';
@@ -32,6 +35,7 @@ export class EvidenceReviewWorker {
   readonly #client: ReviewWorkerApi;
   readonly #generate: EvidenceReviewWorkerOptions['generate'];
   readonly #generatorTimeoutMs: number;
+  readonly #idlePollMs: number;
   #busy = false;
   #generating = false;
 
@@ -40,9 +44,14 @@ export class EvidenceReviewWorker {
     if (!Number.isInteger(timeout) || timeout <= 0 || timeout > MAX_GENERATOR_TIMEOUT_MS) {
       throw new Error('Invalid review generator timeout');
     }
+    const idlePollMs = options.idlePollMs ?? IDLE_POLL_MS;
+    if (!Number.isInteger(idlePollMs) || idlePollMs < MIN_IDLE_POLL_MS || idlePollMs > MAX_IDLE_POLL_MS) {
+      throw new Error('Invalid review poll interval');
+    }
     this.#client = options.client;
     this.#generate = options.generate;
     this.#generatorTimeoutMs = timeout;
+    this.#idlePollMs = idlePollMs;
   }
 
   async runOnce(signal: AbortSignal = new AbortController().signal): Promise<IterationResult> {
@@ -85,12 +94,13 @@ export class EvidenceReviewWorker {
   }
 
   async run(signal: AbortSignal): Promise<void> {
-    let backoffMs = IDLE_POLL_MS;
+    const baseBackoffMs = Math.min(this.#idlePollMs, MAX_BACKOFF_MS);
+    let backoffMs = baseBackoffMs;
     while (!signal.aborted) {
-      let delayMs = IDLE_POLL_MS;
+      let delayMs = this.#idlePollMs;
       try {
         const result = await this.runOnce(signal);
-        backoffMs = IDLE_POLL_MS;
+        backoffMs = baseBackoffMs;
         if (result === 'finished') continue;
       } catch {
         delayMs = backoffMs;

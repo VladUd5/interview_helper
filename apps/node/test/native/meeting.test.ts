@@ -177,7 +177,16 @@ describe('native text meetings', () => {
     await vi.waitFor(() => expect(c.failure?.code).toBe(grpc.status.RESOURCE_EXHAUSTED));
     expect(c.writableEnded).toBe(false); expect(c.listenerCount('drain')).toBe(0);
   });
-  it.each([[new EngineError('limit', 'secret'), grpc.status.RESOURCE_EXHAUSTED], [new EngineError('restarting'), grpc.status.UNAVAILABLE], [new CoreError('unavailable'), grpc.status.UNAVAILABLE], [new EngineError('access_denied'), grpc.status.PERMISSION_DENIED], [new Error('secret'), grpc.status.INTERNAL]])('safe mapping %s', async (error, code) => {
+  it.each([
+    [new EngineError('limit', 'secret'), grpc.status.RESOURCE_EXHAUSTED],
+    [new EngineError('restarting'), grpc.status.UNAVAILABLE],
+    [new CoreError('unavailable'), grpc.status.UNAVAILABLE],
+    [new CoreError('access_denied', 'secret'), grpc.status.PERMISSION_DENIED],
+    [new CoreError('not_allowed', 'secret'), grpc.status.PERMISSION_DENIED],
+    [new EngineError('access_denied'), grpc.status.PERMISSION_DENIED],
+    [Object.assign(new Error('Unauthenticated'), { code: grpc.status.UNAUTHENTICATED, details: 'Unauthenticated', metadata: new grpc.Metadata() }), grpc.status.UNAUTHENTICATED],
+    [new Error('secret'), grpc.status.INTERNAL],
+  ])('safe mapping %s', async (error, code) => {
     vi.spyOn(engine, 'openMeeting').mockRejectedValue(error);
     await expect(open()).rejects.toMatchObject({ code });
     await open().catch((e: Error) => expect(e.message).not.toContain('secret'));

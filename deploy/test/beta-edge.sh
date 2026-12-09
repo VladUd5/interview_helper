@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 digest=$(printf 'a%.0s' {1..64})
-export BETA_NODE_SHA256=$digest BETA_CORE_SHA256=$digest BETA_CADDY_SHA256=$digest BETA_POSTGRES_SHA256=$digest
+export BETA_NODE_SHA256=$digest BETA_CORE_SHA256=$digest BETA_REVIEW_WORKER_SHA256=$digest BETA_CADDY_SHA256=$digest BETA_POSTGRES_SHA256=$digest
 export BETA_ACME_DIR="$work/acme"
 cat > "$work/env" <<'ENV'
 DOMAIN=201.50.112.5
@@ -30,7 +30,7 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   import { readFileSync } from "node:fs";
   const { services } = JSON.parse(readFileSync(0, "utf8"));
   for (const [name, service] of Object.entries(services)) {
-    if (name === "node" || name === "core") {
+    if (name === "node" || name === "core" || name === "review-worker") {
       assert.match(service.image, /^sha256:[a-f0-9]{64}$/);
       assert.equal(service.pull_policy, "never");
     } else {
@@ -61,6 +61,16 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   }
   assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
+  assert.equal(services["review-worker"].network_mode, "service:core");
+  assert.equal(services["review-worker"].environment.REVIEW_CORE_URL, "http://127.0.0.1:8090");
+  assert.equal(services["review-worker"].environment.REVIEW_WORKER_SECRET, "fixture-review");
+  assert.equal(services["review-worker"].environment.REVIEW_CONCURRENCY, "1");
+  assert.equal(services["review-worker"].environment.REVIEW_MODEL_URL, "https://api.getapi.trade/v1");
+  assert.equal(services["review-worker"].environment.REVIEW_MODEL_API_KEY, "fixture-getapi");
+  for (const forbidden of ["DATABASE_URL", "NODE_SECRET", "JWT_PRIVATE_KEY", "NEXARA_API_KEY"]) {
+    assert.ok(!Object.hasOwn(services["review-worker"].environment ?? {}, forbidden));
+  }
+  assert.ok(!Object.hasOwn(services.core.environment, "REVIEW_MODEL_API_KEY"));
   assert.ok(Object.hasOwn(services.core.networks, "beta-desktop"));
   assert.ok(Object.hasOwn(services.proxy.networks, "beta-desktop"));
   assert.ok(!Object.hasOwn(services.proxy.networks, "internal"));

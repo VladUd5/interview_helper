@@ -35,6 +35,10 @@ export function failure(error: unknown): grpc.ServiceError {
     if (error.code === 'unavailable') return grpcError(grpc.status.UNAVAILABLE, 'Service unavailable');
     if (error.code === 'access_denied' || error.code === 'not_allowed') return grpcError(grpc.status.PERMISSION_DENIED, 'Access denied');
   }
+  const grpcErr = error as { code?: unknown; details?: unknown } | null;
+  if (grpcErr && typeof grpcErr.code === 'number' && typeof grpcErr.details === 'string' && error instanceof Error) {
+    return error as grpc.ServiceError;
+  }
   return grpcError(grpc.status.INTERNAL, 'Internal error');
 }
 

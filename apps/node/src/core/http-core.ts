@@ -57,6 +57,9 @@ export class HttpCore implements CoreApi {
     if (e && typeof e.error === 'string' && CORE_ERROR_STATUS[e.error as CoreErrorCode] === status) {
       throw new CoreError(e.error as CoreErrorCode, typeof e.message === 'string' ? e.message : undefined);
     }
+    if (status === 403) {
+      throw new CoreError('access_denied', typeof e?.message === 'string' ? e.message : undefined);
+    }
     throw new CoreError('unavailable');
   }
 

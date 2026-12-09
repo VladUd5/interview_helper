@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyReply } from 'fastify';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, type UserDto } from '@ia/shared';
+import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, type ActiveSession, type UserDto } from '@ia/shared';
 import type { Db } from './db.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
@@ -24,6 +24,7 @@ import { claimDesktopSummary, finishDesktopSummary } from './desktop-summaries.j
 import { claimEvidenceReview, finishEvidenceReview } from './evidence-review-jobs.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
+const ACTIVE_SESSION_CACHE_MAX = 512;
 
 const uuid = z.string().refine(isUuid, 'must be a uuid');
 const email = z.string().min(1).max(320);
@@ -39,6 +40,11 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
   const { db, signer, mailer, config, log } = a;
   // Request bodies carry meeting texts: Fastify's request log lists only method and url, and no handler logs a body.
   const app = Fastify({ loggerInstance: log, bodyLimit: FILE_BODY_LIMIT });
+  const activeSessionCache = new Map<string, { value: ActiveSession; expiresAt: number }>();
+  const invalidateActiveSession = (userId?: string): void => {
+    if (userId) activeSessionCache.delete(userId);
+    else activeSessionCache.clear();
+  };
 
   app.addContentTypeParser(/^image\//, { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
@@ -56,7 +62,7 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
     return reply.code(500).send({ error: 'internal', message: 'Внутренняя ошибка' });
   });
 
-  app.get('/healthz', async (_req, reply) => {
+  app.get('/healthz', { logLevel: 'warn' }, async (_req, reply) => {
     try {
       await db.query('select 1');
       return { ok: true };
@@ -87,7 +93,7 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
       }
     });
-    worker.post('/claim', { bodyLimit: 1024 }, async (req) => {
+    worker.post('/claim', { bodyLimit: 1024, logLevel: 'warn' }, async (req) => {
       z.strictObject({}).parse(req.body ?? {});
       return claimEvidenceReview(db);
     });
@@ -151,10 +157,24 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         text: z.string().trim().min(1).max(DESKTOP_SUMMARY_MAX_CHARS).nullable() }).strict().parse(req.body);
       return finishDesktopSummary(db, input);
     });
-    r.get('/desktop/active', async (req, reply) => {
+    r.get('/desktop/active', { logLevel: 'warn' }, async (req, reply) => {
       const { userId } = z.object({ userId: uuid }).strict().parse(req.query);
       reply.header('Cache-Control', 'no-store');
-      return getActiveSession(db, userId, config.nodeSecret, new Date());
+      const ttlMs = config.activeSessionCacheTtlMs;
+      if (ttlMs > 0) {
+        const cached = activeSessionCache.get(userId);
+        if (cached && cached.expiresAt > Date.now()) return cached.value;
+        activeSessionCache.delete(userId);
+      }
+      const value = await getActiveSession(db, userId, config.nodeSecret, new Date());
+      if (ttlMs > 0) {
+        if (activeSessionCache.size >= ACTIVE_SESSION_CACHE_MAX) {
+          const oldest = activeSessionCache.keys().next().value;
+          if (oldest !== undefined) activeSessionCache.delete(oldest);
+        }
+        activeSessionCache.set(userId, { value, expiresAt: Date.now() + ttlMs });
+      }
+      return value;
     });
     r.post('/desktop/start', async (req) => {
       const input = z.object({
@@ -162,7 +182,8 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         contextRevision: z.string().min(1).max(256), replaceExpectedId: uuid.optional(),
         runtimeId: uuid,
       }).strict().parse(req.body);
-      return startSession(db, input, config.nodeSecret, new Date());
+      try { return await startSession(db, input, config.nodeSecret, new Date()); }
+      finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/resume', async (req) => {
       const input = z.object({
@@ -170,21 +191,24 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
         commandLease: z.string().min(1).max(2048), opId: uuid, runtimeId: uuid,
         contextRevision: z.string().min(1).max(200),
       }).strict().parse(req.body);
-      return resumeSession(db, input, config.nodeSecret, new Date());
+      try { return await resumeSession(db, input, config.nodeSecret, new Date()); }
+      finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/runtime-close', async (req) => {
       const input = z.object({
         userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         runtimeId: uuid, reason: z.enum(['user', 'node']),
       }).strict().parse(req.body);
-      return closeSessionRuntime(db, input, new Date());
+      try { return await closeSessionRuntime(db, input, new Date()); }
+      finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/end', async (req) => {
       const input = z.object({
         userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         commandLease: z.string().min(1).max(4096), opId: uuid,
       }).strict().parse(req.body);
-      return endSession(db, input, config.nodeSecret, new Date());
+      try { return await endSession(db, input, config.nodeSecret, new Date()); }
+      finally { invalidateActiveSession(input.userId); }
     });
 
     r.get('/users/:id/language', async (req) => ({ language: await getLanguage(db, userParams.parse(req.params).id) }));
@@ -207,25 +231,33 @@ export function createCoreApp(a: { db: Db; signer: { sign(u: UserDto): Promise<s
 
     r.post('/meetings', async (req) => {
       const b = z.object({ userId: uuid, title: z.string() }).parse(req.body);
-      return openMeeting(db, { ...b, now: new Date() });
+      try { return await openMeeting(db, { ...b, now: new Date() }); }
+      finally { invalidateActiveSession(b.userId); }
     });
-    r.get('/meetings/:id/resume', async (req) => resumeMeeting(db, z.object({ id: z.string() }).parse(req.params).id, new Date()));
+    r.get('/meetings/:id/resume', async (req) => {
+      try { return await resumeMeeting(db, z.object({ id: z.string() }).parse(req.params).id, new Date()); }
+      finally { invalidateActiveSession(); }
+    });
     r.post('/meetings/:id/close', async (req) => {
       const { id } = z.object({ id: z.string() }).parse(req.params);
-      await closeMeeting(db, id, z.object({ reason: z.enum(['user', 'node']) }).parse(req.body).reason, new Date());
-      return { ok: true };
+      try {
+        await closeMeeting(db, id, z.object({ reason: z.enum(['user', 'node']) }).parse(req.body).reason, new Date());
+        return { ok: true };
+      } finally {
+        invalidateActiveSession();
+      }
     });
 
-    r.post('/events', async (req) => {
+    r.post('/events', { logLevel: 'warn' }, async (req) => {
       const { events } = z.object({ events: z.array(meetingEventSchema) }).parse(req.body);
       return ingestEvents(db, events, new Date());
     });
-    r.post('/latency', async (req) => {
+    r.post('/latency', { logLevel: 'warn' }, async (req) => {
       await addSamples(db, 'probe', samples.parse(req.body).samples);
       return { ok: true };
     });
 
-    r.post('/transport-latency', async (req) => {
+    r.post('/transport-latency', { logLevel: 'warn' }, async (req) => {
       const body = z.object({ samples: z.array(z.object({
         provider: z.enum(['getapi', 'polza', 'getapi-ru']),
         rttMs: z.number().int().min(0).max(10000).nullable(),

@@ -3,7 +3,7 @@ import { EngineError } from './engine.js';
 
 // All meeting nodes must use the same fixed lease and handoff interval.
 export const RUNTIME_LEASE_MS = 5_000;
-export const RUNTIME_RENEW_MS = 1_000;
+export const RUNTIME_RENEW_MS = 2_500;
 export const RUNTIME_DRAIN_MS = RUNTIME_LEASE_MS + 250;
 
 const JOURNAL_BYTES = 1024 * 1024;

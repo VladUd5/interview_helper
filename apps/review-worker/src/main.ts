@@ -1,6 +1,6 @@
 import { ReviewWorkerClient } from './client.js';
 import { createDirectReviewTransport } from './direct-http.js';
-import { createLocalReviewModel, validateReviewLoopbackOrigin } from './local-model.js';
+import { createLocalReviewModel, createRemoteReviewModel, validateReviewLoopbackOrigin } from './local-model.js';
 import { createReviewGenerator } from './model-generator.js';
 import { EvidenceReviewWorker } from './worker.js';
 
@@ -10,17 +10,40 @@ process.once('SIGINT', stopWorker);
 process.once('SIGTERM', stopWorker);
 
 try {
-  const modelUrl = validateReviewLoopbackOrigin(process.env.REVIEW_MODEL_URL ?? '');
+  const concurrencyRaw = process.env.REVIEW_CONCURRENCY?.trim();
+  if (concurrencyRaw && concurrencyRaw !== '1') {
+    throw new Error('Review worker concurrency must be 1');
+  }
+  const pollRaw = process.env.REVIEW_POLL_MS?.trim();
+  const idlePollMs = pollRaw ? Number(pollRaw) : undefined;
+  if (pollRaw && (!Number.isInteger(idlePollMs) || idlePollMs! < 100 || idlePollMs! > 60_000)) {
+    throw new Error('Invalid REVIEW_POLL_MS');
+  }
+
   const coreUrl = validateReviewLoopbackOrigin(process.env.REVIEW_CORE_URL ?? '');
-  if (new URL(modelUrl).port === new URL(coreUrl).port) throw new Error('Core and model must use separate ports');
+  const apiKey = process.env.REVIEW_MODEL_API_KEY?.trim() ?? '';
+  const modelName = process.env.REVIEW_MODEL_NAME ?? '';
 
   const transport = createDirectReviewTransport();
   try {
-    const model = createLocalReviewModel({
-      url: modelUrl, model: process.env.REVIEW_MODEL_NAME ?? '', fetch: transport.fetch,
-    });
+    let model;
+    if (apiKey) {
+      model = createRemoteReviewModel({
+        url: process.env.REVIEW_MODEL_URL ?? '', model: modelName, apiKey, fetch: transport.fetch,
+      });
+    } else {
+      const modelUrl = validateReviewLoopbackOrigin(process.env.REVIEW_MODEL_URL ?? '');
+      if (new URL(modelUrl).port === new URL(coreUrl).port) throw new Error('Core and model must use separate ports');
+      model = createLocalReviewModel({
+        url: modelUrl, model: modelName, fetch: transport.fetch,
+      });
+    }
     const client = new ReviewWorkerClient({ coreUrl, secret: process.env.REVIEW_WORKER_SECRET ?? '', fetch: transport.fetch });
-    await new EvidenceReviewWorker({ client, generate: createReviewGenerator(model) }).run(stop.signal);
+    await new EvidenceReviewWorker({
+      client,
+      generate: createReviewGenerator(model),
+      ...(idlePollMs !== undefined ? { idlePollMs } : {}),
+    }).run(stop.signal);
   } finally {
     await transport.close();
   }
