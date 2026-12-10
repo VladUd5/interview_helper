@@ -223,6 +223,8 @@ pack_and_audit_tarball() {
     deploy/beta/Caddyfile
     deploy/beta/monitor.sh
     deploy/beta/alert-telegram.sh
+    deploy/beta/health-alert.sh
+    deploy/beta/telegram-status-bot.py
   )
 
   tar -C "$repo_root" -czf "$tarball" \
@@ -489,7 +491,9 @@ cp -f "$build_dir/deploy/beta/compose.models02.yml" /opt/replika/deploy/beta/com
 cp -f "$build_dir/deploy/beta/Caddyfile" /opt/replika/deploy/beta/Caddyfile
 cp -f "$build_dir/deploy/beta/monitor.sh" /opt/replika/deploy/beta/monitor.sh
 cp -f "$build_dir/deploy/beta/alert-telegram.sh" /opt/replika/deploy/beta/alert-telegram.sh
-chmod +x /opt/replika/deploy/backup.sh /opt/replika/deploy/beta/monitor.sh /opt/replika/deploy/beta/alert-telegram.sh
+cp -f "$build_dir/deploy/beta/health-alert.sh" /opt/replika/deploy/beta/health-alert.sh
+cp -f "$build_dir/deploy/beta/telegram-status-bot.py" /opt/replika/deploy/beta/telegram-status-bot.py
+chmod +x /opt/replika/deploy/backup.sh /opt/replika/deploy/beta/monitor.sh /opt/replika/deploy/beta/alert-telegram.sh /opt/replika/deploy/beta/health-alert.sh /opt/replika/deploy/beta/telegram-status-bot.py
 
 new_core=""
 new_node=""

@@ -25,6 +25,7 @@ PROVIDER_POLZA_KEY=fixture-polza
 PROVIDER_GETAPI_RU_KEY=fixture-getapi-ru
 NEXARA_API_KEY=fixture-nexara
 REVIEW_WORKER_SECRET=fixture-review
+REVIEW_MODEL_API_KEY=fixture-review-model
 RAG_EMBEDDING_API_KEY=fixture-rag-embed
 MAX_MEETINGS=40
 ENV
@@ -74,13 +75,15 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   }
   assert.equal(services.core.environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.ok(!Object.hasOwn(services.node.environment, "REVIEW_WORKER_SECRET"));
-  assert.equal(services["review-worker"].network_mode, "service:core");
+  assert.equal(services["review-worker"].network_mode, undefined);
+  assert.ok(Object.hasOwn(services["review-worker"].networks ?? {}, "internal"));
+  assert.ok(!Object.hasOwn(services["review-worker"].networks ?? {}, "edge"));
   assert.equal(services["review-worker"].depends_on?.core?.condition, "service_healthy");
-  assert.equal(services["review-worker"].environment.REVIEW_CORE_URL, "http://127.0.0.1:8090");
+  assert.equal(services["review-worker"].environment.REVIEW_CORE_URL, "http://core:8090");
   assert.equal(services["review-worker"].environment.REVIEW_WORKER_SECRET, "fixture-review");
   assert.equal(services["review-worker"].environment.REVIEW_CONCURRENCY, "1");
   assert.equal(services["review-worker"].environment.REVIEW_MODEL_URL, "https://api.getapi.trade/v1");
-  assert.equal(services["review-worker"].environment.REVIEW_MODEL_API_KEY, "fixture-getapi");
+  assert.equal(services["review-worker"].environment.REVIEW_MODEL_API_KEY, "fixture-review-model");
   for (const forbidden of ["DATABASE_URL", "NODE_SECRET", "JWT_PRIVATE_KEY", "NEXARA_API_KEY", "RAG_EMBEDDING_API_KEY"]) {
     assert.ok(!Object.hasOwn(services["review-worker"].environment ?? {}, forbidden));
   }
@@ -89,6 +92,7 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.ok(Object.hasOwn(services.proxy.networks, "beta-desktop"));
   assert.ok(!Object.hasOwn(services.proxy.networks, "internal"));
   assert.ok(services.proxy.volumes.some(volume => volume.source.endsWith("/beta/Caddyfile") && volume.read_only));
+  assert.ok(!services.proxy.volumes.some(volume => volume.target === "/var/www/downloads"));
 '
 target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml -f deploy/beta/compose.models02.yml --env-file "$work/env")
 "${target_compose[@]}" config --format json | node --input-type=module -e '
@@ -102,8 +106,8 @@ target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml 
   assert.equal(env.REPLIKA_CODEX_BIN, "");
   assert.equal(env.NEXARA_API_KEY, "fixture-nexara");
   assert.equal(env.NEXARA_DELAY_MS, "80");
-  assert.equal(env.LLM_FIRST_TOKEN_HARD_MS, "5000");
-  assert.equal(env.LLM_FIRST_TOKEN_SOFT_MS, "1500");
+  assert.equal(env.LLM_FIRST_TOKEN_HARD_MS, "12000");
+  assert.equal(env.LLM_FIRST_TOKEN_SOFT_MS, "6000");
   assert.equal(env.RACE_ON_DEADLINE, "0");
   assert.equal(services.core.environment.EXPECTED_SPEECH_PROVIDER, "nexara");
   assert.equal(services.core.environment.TARGET_CATALOG_FILE, "config/catalog.nexara.yaml");
@@ -121,11 +125,22 @@ if NEXARA_API_KEY='' "${target_compose[@]}" config --quiet 2> "$work/nexara-erro
   exit 1
 fi
 rg -q 'NEXARA_API_KEY' "$work/nexara-error"
+# Verify review-worker does not inherit PROVIDER_GETAPI_KEY when REVIEW_MODEL_API_KEY is unset.
+grep -v '^REVIEW_MODEL_API_KEY=' "$work/env" > "$work/env-no-review-key"
+docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-file "$work/env-no-review-key" config --format json | node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFileSync } from "node:fs";
+  const { services } = JSON.parse(readFileSync(0, "utf8"));
+  assert.equal(services["review-worker"].environment.REVIEW_MODEL_API_KEY, "");
+'
 # Verify Caddy routing does not widen to internal/health/metrics or DB endpoints.
 if rg -q '/internal|/healthz|/metrics|5432' deploy/beta/Caddyfile; then
   printf '%s\n' 'Caddyfile exposed an internal endpoint.' >&2
   exit 1
 fi
+for hdr in 'Strict-Transport-Security' 'X-Content-Type-Options' 'X-Frame-Options' 'Referrer-Policy' 'Permissions-Policy'; do
+  rg -q "$hdr" deploy/beta/Caddyfile || { printf 'Caddyfile missing security header: %s\n' "$hdr" >&2; exit 1; }
+done
 # Offline catalog preflight via Admin CLI (no DB, no secrets).
 env -i PATH="$PATH" HOME="$HOME" \
   node --conditions=development --import tsx apps/core/src/cli.ts \

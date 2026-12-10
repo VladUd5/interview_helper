@@ -7,6 +7,16 @@
 	}
 }
 
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		>X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		>Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+}
+
 (app_routes) {
 	@grpc {
 		header Content-Type application/grpc*
@@ -18,23 +28,25 @@
 		}
 	}
 	handle /api/v1/* {
+		import security_headers
 		reverse_proxy node:8080
 	}
 	handle /desktop/v1/* {
+		import security_headers
 		reverse_proxy core:8090
 	}
 	@cabinet path /cabinet /cabinet/ /cabinet/style.css /cabinet/app.js /cabinet/fonts/* /cabinet/api/*
 	handle @cabinet {
+		import security_headers
 		reverse_proxy core:8090
 	}
-	handle_path /downloads/* {
-		root * /var/www/downloads
-		header Content-Disposition "attachment"
-		header X-Content-Type-Options "nosniff"
-		file_server
+	handle /downloads/* {
+		import security_headers
+		reverse_proxy core:8090
 	}
-	@site path / /pricing /download /site/* /assets/* /api/public/status
+	@site path / /pricing /download /site/* /assets/* /api/public/status /api/public/desktop/latest
 	handle @site {
+		import security_headers
 		reverse_proxy core:8090
 	}
 	handle {

@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Interactive on-demand VPS status bot for GhostTalk (stdlib only, no pip deps).
+
+Strictly restricted to TELEGRAM_CHAT_ID. Uses Telegram long polling (no open ports).
+Commands: /start, /status, /models, /metrics, /server + inline navigation buttons.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+COMPOSE_PROJECT = os.environ.get("BETA_COMPOSE_PROJECT", "replika-beta").strip() or "replika-beta"
+HOST_LABEL = (
+    os.environ.get("TELEGRAM_ALERT_HOST")
+    or os.environ.get("DOMAIN")
+    or "ghosttalk.tech"
+).strip()
+TLS_CERT_PATH = os.environ.get(
+    "TLS_CERT_PATH",
+    "/var/lib/replika/acme/production/config/live/ghosttalk.tech/fullchain.pem",
+)
+BACKUP_DIR = os.environ.get("BETA_LOCAL_BACKUP_DIR", "/var/backups/replika")
+SERVICES = ("proxy", "core", "node", "review-worker", "db")
+RUNNING = True
+
+
+def _handle_stop(_signum: int, _frame: Any) -> None:
+    global RUNNING
+    RUNNING = False
+
+
+def is_authorized_chat(chat_id: Any, allowed_chat_id: str) -> bool:
+    if not allowed_chat_id:
+        return False
+    return str(chat_id) == str(allowed_chat_id).strip()
+
+
+def status_dot(status: str | None) -> str:
+    if status in ("green", "ok", "healthy", "running", "true"):
+        return "🟢"
+    if status in ("yellow", "starting", "degraded"):
+        return "🟡"
+    return "🔴"
+
+
+def _run_cmd(cmd: list[str], timeout: int = 6, env: dict[str, str] | None = None) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def fetch_container_json(service: str, url: str, headers: dict[str, str] | None = None) -> dict[str, Any] | None:
+    cname = f"{COMPOSE_PROJECT}-{service}-1"
+    header_json = json.dumps(headers or {})
+    script = (
+        "const h=JSON.parse(process.env._HDR||'{}');"
+        "fetch(process.env._URL,{headers:h}).then(async r=>{"
+        "if(!r.ok)process.exit(1);process.stdout.write(await r.text());"
+        "}).catch(()=>process.exit(1))"
+    )
+    cmd = [
+        "docker", "exec",
+        "-e", f"_URL={url}",
+        "-e", "_HDR",
+        cname, "node", "-e", script,
+    ]
+    env = {**os.environ, "_HDR": header_json}
+    code, out = _run_cmd(cmd, timeout=6, env=env)
+    if code != 0 or not out:
+        return None
+    try:
+        data = json.loads(out)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def collect_docker() -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for svc in SERVICES:
+        cname = f"{COMPOSE_PROJECT}-{svc}-1"
+        code, out = _run_cmd(
+            [
+                "docker", "inspect", "-f",
+                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}",
+                cname,
+            ],
+            timeout=5,
+        )
+        if code != 0 or not out:
+            rows.append({"service": svc, "state": "missing", "health": "missing", "uptime": "-"})
+            continue
+        parts = out.split("|")
+        state = parts[0] if len(parts) > 0 else "unknown"
+        health = parts[1] if len(parts) > 1 else "none"
+        started = parts[2] if len(parts) > 2 else ""
+        uptime = format_uptime(started)
+        rows.append({"service": svc, "state": state, "health": health, "uptime": uptime})
+    return rows
+
+
+def format_uptime(iso_ts: str) -> str:
+    if not iso_ts or iso_ts.startswith("0001-"):
+        return "-"
+    try:
+        clean = iso_ts.split(".")[0].rstrip("Z")
+        started = dt.datetime.fromisoformat(clean).replace(tzinfo=dt.timezone.utc)
+        delta = dt.datetime.now(dt.timezone.utc) - started
+        secs = max(0, int(delta.total_seconds()))
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"{days}д {hours}ч"
+        if hours > 0:
+            return f"{hours}ч {mins}м"
+        return f"{mins}м"
+    except Exception:
+        return "-"
+
+
+def collect_host_stats() -> dict[str, Any]:
+    disk = shutil.disk_usage("/")
+    disk_pct = round((disk.used / disk.total) * 100, 1) if disk.total else 0.0
+    disk_free_gb = round(disk.free / (1024 ** 3), 1)
+
+    mem_total_mb = 0
+    mem_used_mb = 0
+    try:
+        meminfo: dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", 0)
+        mem_total_mb = total_kb // 1024
+        mem_used_mb = max(0, (total_kb - avail_kb) // 1024)
+    except Exception:
+        pass
+
+    tls_days: int | None = None
+    if TLS_CERT_PATH and os.path.isfile(TLS_CERT_PATH):
+        code, out = _run_cmd(["openssl", "x509", "-enddate", "-noout", "-in", TLS_CERT_PATH], timeout=5)
+        if code == 0 and "=" in out:
+            raw = out.split("=", 1)[1].strip()
+            try:
+                exp = dt.datetime.strptime(raw, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+                tls_days = int((exp - dt.datetime.now(dt.timezone.utc)).total_seconds() // 86400)
+            except Exception:
+                tls_days = None
+
+    backup_age_h: float | None = None
+    bdir = Path(BACKUP_DIR)
+    if bdir.is_dir():
+        archives = sorted(bdir.glob("ia-backup-*.tar.gz"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if archives:
+            age_sec = max(0.0, time.time() - archives[0].stat().st_mtime)
+            backup_age_h = round(age_sec / 3600.0, 1)
+
+    return {
+        "disk_pct": disk_pct,
+        "disk_free_gb": disk_free_gb,
+        "mem_used_mb": mem_used_mb,
+        "mem_total_mb": mem_total_mb,
+        "tls_days": tls_days,
+        "backup_age_h": backup_age_h,
+    }
+
+
+def collect_snapshot(node_secret: str = "") -> dict[str, Any]:
+    core_health = fetch_container_json("core", "http://127.0.0.1:8090/healthz")
+    node_health = fetch_container_json("node", "http://127.0.0.1:8080/healthz")
+    public_status = fetch_container_json("core", "http://127.0.0.1:8090/api/public/status")
+    node_metrics = fetch_container_json("node", "http://127.0.0.1:8080/metrics")
+    core_metrics = (
+        fetch_container_json("core", "http://127.0.0.1:8090/internal/metrics", {"x-node-secret": node_secret})
+        if node_secret
+        else None
+    )
+    return {
+        "ts": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "docker": collect_docker(),
+        "host": collect_host_stats(),
+        "core_health": core_health,
+        "node_health": node_health,
+        "public_status": public_status,
+        "node_metrics": node_metrics,
+        "core_metrics": core_metrics,
+    }
+
+
+def format_summary(snap: dict[str, Any]) -> str:
+    docker = snap.get("docker") or []
+    running = sum(1 for c in docker if c.get("state") == "running" and c.get("health") in ("healthy", "none"))
+    total = len(docker) or len(SERVICES)
+    docker_ok = running == total
+
+    ch = snap.get("core_health") or {}
+    rw = ch.get("reviewWorker") or {}
+    rw_ok = bool(rw.get("online") and rw.get("compatible"))
+
+    ps = snap.get("public_status") or {}
+    servers = ps.get("servers") or {}
+    speech = servers.get("speech") or {}
+    llm = servers.get("llm") or {}
+
+    host = snap.get("host") or {}
+    nm = snap.get("node_metrics") or {}
+
+    all_good = (
+        docker_ok
+        and bool(ch.get("ok"))
+        and bool((snap.get("node_health") or {}).get("ok"))
+        and rw_ok
+        and speech.get("status") != "red"
+        and llm.get("status") != "red"
+    )
+    header = f"{'🟢' if all_good else '🔴'} GhostTalk VPS ({HOST_LABEL})"
+
+    lines = [
+        header,
+        f"Обновлено: {snap.get('ts', '-')}",
+        "",
+        f"🐳 Контейнеры: {'🟢' if docker_ok else '🔴'} {running}/{total} работают",
+        f"🔍 Review Worker: {'🟢 онлайн' if rw_ok else '🔴 оффлайн / ошибка'}",
+        f"🎙 STT (Речь): {status_dot(speech.get('status'))} {speech.get('statusLabel') or speech.get('status') or 'нет данных'}",
+        f"🤖 LLM (Ответы): {status_dot(llm.get('status'))} {llm.get('statusLabel') or llm.get('status') or 'нет данных'}",
+        "",
+        f"📊 Активных встреч: {nm.get('meetings', 0)} · Аудио-линий: {nm.get('lanes', 0)}",
+        f"⚡ Ошибок провайдеров: {nm.get('providerErrors', 0)} · Circuit Breaker: {nm.get('circuitBreakerTrips', 0)}",
+        f"💾 Диск: {host.get('disk_pct', 0)}% (свободно {host.get('disk_free_gb', 0)} ГБ) · RAM: {host.get('mem_used_mb', 0)}/{host.get('mem_total_mb', 0)} МБ",
+    ]
+    if host.get("tls_days") is not None:
+        lines.append(f"🔒 TLS сертификат: осталось {host['tls_days']} дн.")
+    if host.get("backup_age_h") is not None:
+        lines.append(f"📦 Последний бэкап: {host['backup_age_h']} ч. назад")
+    return "\n".join(lines)
+
+
+def format_models(snap: dict[str, Any]) -> str:
+    ps = snap.get("public_status")
+    if not ps:
+        return f"🔴 Модели и AI ({HOST_LABEL})\nНе удалось получить /api/public/status от core."
+    servers = ps.get("servers") or {}
+    speech = servers.get("speech") or {}
+    llm = servers.get("llm") or {}
+    lines = [
+        f"🤖 Модели и AI ({HOST_LABEL}) · {snap.get('ts', '-')}",
+        f"Речь: {status_dot(speech.get('status'))} {speech.get('statusLabel') or speech.get('status')}",
+        f"LLM: {status_dot(llm.get('status'))} {llm.get('statusLabel') or llm.get('status')}",
+        "",
+    ]
+    models = ps.get("models") or []
+    if not models:
+        lines.append("Включённые модели не найдены.")
+    for m in models:
+        dot = status_dot(m.get("status"))
+        name = m.get("name") or "model"
+        kind = m.get("kind") or ""
+        lat = m.get("latencyMs")
+        lat_txt = f"{lat} мс" if isinstance(lat, (int, float)) else "—"
+        lines.append(f"{dot} {name} [{kind}] · {lat_txt}")
+    return "\n".join(lines)
+
+
+def format_metrics(snap: dict[str, Any]) -> str:
+    nm = snap.get("node_metrics") or {}
+    cm = snap.get("core_metrics") or {}
+    lines = [f"📊 Метрики ({HOST_LABEL}) · {snap.get('ts', '-')}", ""]
+    if nm:
+        lines.extend([
+            "Meeting Node:",
+            f"• Встреч: {nm.get('meetings', 0)} · Линий: {nm.get('lanes', 0)} · Outbox: {nm.get('outbox', 0)}",
+            f"• Ответов всего: {nm.get('answersTotal', 0)} · Ошибок: {nm.get('answersFailed', 0)} · Fallback: {nm.get('answerFallbacks', 0)}",
+            f"• Ошибки провайдеров: {nm.get('providerErrors', 0)} · Реконнекты STT: {nm.get('laneReconnects', 0)}",
+            f"• Circuit Breaker trips: {nm.get('circuitBreakerTrips', 0)}",
+            f"• Память Node: RSS {round(float(nm.get('rssMb', 0)), 1)} МБ · Heap {round(float(nm.get('heapUsedMb', 0)), 1)} МБ",
+            f"• Event Loop p99: {round(float(nm.get('eventLoopDelayP99Ms', 0)), 1)} мс",
+        ])
+    else:
+        lines.append("Meeting Node: 🔴 /metrics недоступен")
+
+    lines.append("")
+    if cm:
+        http = cm.get("http") or {}
+        db = cm.get("dbPool") or {}
+        lines.extend([
+            "Core API:",
+            f"• HTTP: 2xx={http.get('status2xx', 0)} · 4xx={http.get('status4xx', 0)} · 429={http.get('status429', 0)} · 5xx={http.get('status5xx', 0)}",
+            f"• DB Pool: total={db.get('total', 0)} · idle={db.get('idle', 0)} · waiting={db.get('waiting', 0)}",
+            f"• Память Core: RSS {round(float(cm.get('rssMb', 0)), 1)} МБ · Heap {round(float(cm.get('heapUsedMb', 0)), 1)} МБ",
+        ])
+    else:
+        lines.append("Core API: /internal/metrics недоступен")
+    return "\n".join(lines)
+
+
+def format_server(snap: dict[str, Any]) -> str:
+    docker = snap.get("docker") or []
+    host = snap.get("host") or {}
+    lines = [f"🐳 Сервер и Docker ({HOST_LABEL}) · {snap.get('ts', '-')}", ""]
+    for c in docker:
+        st = c.get("state", "missing")
+        hl = c.get("health", "none")
+        ok = st == "running" and hl in ("healthy", "none")
+        dot = "🟢" if ok else ("🟡" if hl == "starting" else "🔴")
+        health_str = f" ({hl})" if hl != "none" else ""
+        lines.append(f"{dot} {c['service']}: {st}{health_str} · up {c.get('uptime', '-')}")
+    lines.extend([
+        "",
+        f"💾 Диск /: {host.get('disk_pct', 0)}% (свободно {host.get('disk_free_gb', 0)} ГБ)",
+        f"🧠 RAM: {host.get('mem_used_mb', 0)} / {host.get('mem_total_mb', 0)} МБ",
+        f"🔒 TLS: {host['tls_days']} дн." if host.get("tls_days") is not None else "🔒 TLS: нет данных",
+        f"📦 Бэкап: {host['backup_age_h']} ч. назад" if host.get("backup_age_h") is not None else "📦 Бэкап: не найден",
+    ])
+    return "\n".join(lines)
+
+
+def build_keyboard(view: str) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Обновить", "callback_data": f"view:{view}"},
+                {"text": "📋 Общее", "callback_data": "view:status"},
+            ],
+            [
+                {"text": "🤖 Модели и AI", "callback_data": "view:models"},
+                {"text": "🐳 Сервер", "callback_data": "view:server"},
+                {"text": "📊 Метрики", "callback_data": "view:metrics"},
+            ],
+        ]
+    }
+
+
+def render_view(view: str, node_secret: str) -> tuple[str, dict[str, Any]]:
+    snap = collect_snapshot(node_secret)
+    if view == "models":
+        return format_models(snap), build_keyboard("models")
+    if view == "metrics":
+        return format_metrics(snap), build_keyboard("metrics")
+    if view == "server":
+        return format_server(snap), build_keyboard("server")
+    return format_summary(snap), build_keyboard("status")
+
+
+def tg_call(token: str, method: str, payload: dict[str, Any], timeout: int = 35) -> dict[str, Any] | None:
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body if isinstance(body, dict) else None
+    except urllib.error.HTTPError as err:
+        # Ignore "message is not modified" (400) when user taps Refresh with identical text
+        if err.code == 400:
+            return None
+        return None
+    except Exception:
+        return None
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    allowed_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    node_secret = os.environ.get("NODE_SECRET", "").strip()
+
+    if not token or not allowed_chat:
+        sys.stderr.write("telegram-status-bot: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing\n")
+        return 1
+
+    tg_call(
+        token,
+        "setMyCommands",
+        {
+            "commands": [
+                {"command": "status", "description": "Общее состояние VPS и сервисов"},
+                {"command": "models", "description": "Статус AI и STT моделей (Nexara / LLM)"},
+                {"command": "server", "description": "Docker-контейнеры, диск, RAM, TLS, бэкап"},
+                {"command": "metrics", "description": "Живые метрики node и core"},
+            ]
+        },
+        timeout=10,
+    )
+
+    offset = 0
+    while RUNNING:
+        res = tg_call(
+            token,
+            "getUpdates",
+            {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
+            timeout=35,
+        )
+        if not res or not res.get("ok"):
+            time.sleep(3)
+            continue
+
+        for upd in res.get("result") or []:
+            upd_id = upd.get("update_id")
+            if isinstance(upd_id, int) and upd_id >= offset:
+                offset = upd_id + 1
+
+            msg = upd.get("message")
+            if isinstance(msg, dict):
+                chat = msg.get("chat") or {}
+                chat_id = chat.get("id")
+                if not is_authorized_chat(chat_id, allowed_chat):
+                    continue
+                text = str(msg.get("text") or "").strip().lower()
+                cmd = text.split()[0].split("@")[0] if text else ""
+                view_map = {
+                    "/start": "status",
+                    "/status": "status",
+                    "/models": "models",
+                    "/metrics": "metrics",
+                    "/server": "server",
+                }
+                view = view_map.get(cmd, "status")
+                reply_text, kb = render_view(view, node_secret)
+                tg_call(
+                    token,
+                    "sendMessage",
+                    {
+                        "chat_id": allowed_chat,
+                        "text": reply_text,
+                        "reply_markup": kb,
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=15,
+                )
+
+            cb = upd.get("callback_query")
+            if isinstance(cb, dict):
+                cb_id = cb.get("id")
+                cb_msg = cb.get("message") or {}
+                chat_id = (cb_msg.get("chat") or {}).get("id")
+                if not is_authorized_chat(chat_id, allowed_chat):
+                    continue
+                data = str(cb.get("data") or "")
+                view = data.split(":", 1)[1] if data.startswith("view:") else "status"
+                reply_text, kb = render_view(view, node_secret)
+                tg_call(token, "answerCallbackQuery", {"callback_query_id": cb_id}, timeout=10)
+                message_id = cb_msg.get("message_id")
+                if message_id:
+                    tg_call(
+                        token,
+                        "editMessageText",
+                        {
+                            "chat_id": allowed_chat,
+                            "message_id": message_id,
+                            "text": reply_text,
+                            "reply_markup": kb,
+                            "disable_web_page_preview": True,
+                        },
+                        timeout=15,
+                    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

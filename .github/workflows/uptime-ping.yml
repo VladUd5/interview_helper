@@ -1,0 +1,79 @@
+name: External VPS Uptime Check
+
+on:
+  schedule:
+    # Every 30 minutes (~1440 min/month, stays well inside GitHub's 2000 free min/month for private repos).
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+    group: external-vps-uptime
+    cancel-in-progress: true
+
+jobs:
+  ping:
+    name: Check ghosttalk.tech availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Probe external HTTPS endpoint
+        id: probe
+        env:
+          TARGET_URL: ${{ vars.UPTIME_TARGET_URL || 'https://ghosttalk.tech/api/public/status' }}
+        run: |
+          set -euo pipefail
+          check_once() {
+            curl -sS --max-time 10 \
+              -A "GhostTalk-External-Uptime/1.0" \
+              -o /dev/null -w "%{http_code}" "$TARGET_URL" 2>/dev/null || echo "000"
+          }
+
+          code=$(check_once)
+          if [[ "$code" != "200" ]]; then
+            sleep 5
+            code=$(check_once)
+          fi
+
+          echo "http_code=$code" >> "$GITHUB_OUTPUT"
+          if [[ "$code" == "200" ]]; then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+            echo "External probe OK (HTTP 200)"
+          else
+            echo "status=down" >> "$GITHUB_OUTPUT"
+            echo "External probe FAILED (HTTP $code)"
+          fi
+
+      - name: Notify Telegram on failure
+        if: steps.probe.outputs.status != 'ok'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TARGET_URL: ${{ vars.UPTIME_TARGET_URL || 'https://ghosttalk.tech/api/public/status' }}
+          HTTP_CODE: ${{ steps.probe.outputs.http_code }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TELEGRAM_BOT_TOKEN}" || -z "${TELEGRAM_CHAT_ID}" ]]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is not set; skipping alert."
+            exit 1
+          fi
+          payload=$(python3 -c '
+          import json, os
+          msg = (
+              "[ALERT] GhostTalk (внешняя проверка GitHub):\n"
+              f"- Сервер недоступен снаружи: {os.environ[\"TARGET_URL\"]}\n"
+              f"- Код ответа: HTTP {os.environ[\"HTTP_CODE\"]} (2 попытки подряд)"
+          )
+          print(json.dumps({
+              "chat_id": os.environ["TELEGRAM_CHAT_ID"],
+              "text": msg,
+              "disable_web_page_preview": True,
+          }))
+          ')
+          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" | \
+            curl -fsS --max-time 10 -K - \
+              -H 'Content-Type: application/json' \
+              -d "$payload" >/dev/null
+          exit 1

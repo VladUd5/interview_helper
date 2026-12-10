@@ -45,12 +45,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
-        source: ${BETA_DOWNLOADS_DIR:-/var/lib/replika/downloads}
-        target: /var/www/downloads
-        read_only: true
-        bind:
-          create_host_path: false
     networks: [edge, beta-desktop]
   node:
     build: !reset null
@@ -86,6 +80,15 @@ services:
       RAG_EMBEDDING_ENABLED: ${RAG_EMBEDDING_ENABLED:-false}
       RAG_EMBEDDING_URL: ${RAG_EMBEDDING_URL:-}
       RAG_EMBEDDING_API_KEY: ${RAG_EMBEDDING_API_KEY:-}
+      DOWNLOADS_DIR: /app/data/downloads
+    volumes:
+      - core-files:/app/data/files
+      - type: bind
+        source: ${BETA_DOWNLOADS_DIR:-/var/lib/replika/downloads}
+        target: /app/data/downloads
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [internal, beta-desktop]
   review-worker:
     image: sha256:${BETA_REVIEW_WORKER_SHA256:?BETA_REVIEW_WORKER_SHA256 is required}
@@ -94,17 +97,17 @@ services:
     cpus: "0.50"
     mem_limit: 256m
     logging: *beta-logging
-    network_mode: "service:core"
+    networks: [internal]
     depends_on:
       core:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      REVIEW_CORE_URL: http://127.0.0.1:8090
+      REVIEW_CORE_URL: http://core:8090
       REVIEW_WORKER_SECRET: ${REVIEW_WORKER_SECRET:-}
       REVIEW_MODEL_URL: ${REVIEW_MODEL_URL:-https://api.getapi.trade/v1}
       REVIEW_MODEL_NAME: ${REVIEW_MODEL_NAME:-gpt-4o-mini}
-      REVIEW_MODEL_API_KEY: ${REVIEW_MODEL_API_KEY:-${PROVIDER_GETAPI_KEY:-}}
+      REVIEW_MODEL_API_KEY: ${REVIEW_MODEL_API_KEY:-}
       REVIEW_CONCURRENCY: "1"
       REVIEW_POLL_MS: ${REVIEW_POLL_MS:-5000}
   db:

@@ -41,3 +41,10 @@
 - Smoke в изолированном Chrome проверил скомпилированный desktop frontend с тестовым Tauri-bridge: актуальный и отложенный выбор, независимое сохранение и сброс, события задержки и чтение кэша. Это не проверка нативного окна Tauri. Нативная release-сборка остановилась из-за нехватки места на локальном диске; новый пакет не установлен и не опубликован.
 
 Живое распознавание Nexara при 80 мс, платные маршруты Polza и SLO пока не подтверждены. Для включения после проверки предусмотрены `config/catalog.nexara.yaml` и отдельный opt-in Compose overlay `deploy/beta/compose.models02.yml`. Ключи и настройки локального `.env` не входят в Git.
+
+## Улучшения стабильности, безопасности и наблюдаемости (P0–P3)
+
+- **Периметр и DDoS-защита (развёрнуто на VPS):** единые security headers в Caddy (`deploy/beta/Caddyfile`, без дублирования `X-Content-Type-Options`/`Referrer-Policy`), настраиваемый пул PostgreSQL (`apps/core/src/db.ts`), дифференцированный rate limiting (авторизованные / анонимные / auth / `/downloads/*`), защита скачивания `.deb` (лимит одновременных потоков и троттлинг скорости), сетевая изоляция `review-worker` в сети `internal` и TCP BBR + `fq` на VPS.
+- **Наблюдаемость и CI:** Prometheus-метрики в `apps/node` и `apps/core` (`/internal/metrics`), CI workflow (`.github/workflows/ci.yml`), внешний uptime-пинг (`.github/workflows/uptime-ping.yml`), `deploy/beta/health-alert.sh` с проверкой внешних AI/STT провайдеров и интерактивный Telegram status-бот (`deploy/beta/telegram-status-bot.py`).
+- **Отказоустойчивость AI и Desktop UX:** per-provider LLM Circuit Breaker (`apps/node/src/providers/circuit-breaker.ts`), эндпоинт `GET /api/public/desktop/latest`, проверка обновлений и авторестарт sidecar в Desktop (попадёт в следующую сборку `.deb`), cookie-баннер на сайте.
+- **Техническая очистка и сопровождение:** фоновая очистка технического мусора старше `RETENTION_DAYS=3` дней (`login_codes`, истёкшие `desktop_auth_handoffs`, старые `latency_samples`, осиротевшие файлы в `FILES_DIR`; пользовательские файлы и история собеседований не затрагиваются) и декомпозиция крупных модулей.

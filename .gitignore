@@ -9,3 +9,5 @@ coverage/
 /data/backups/
 
 /artifacts/model-benchmarks/
+.aider.chat.history.md
+__pycache__/
