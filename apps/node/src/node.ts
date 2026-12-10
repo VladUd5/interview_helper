@@ -37,9 +37,14 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   setErrorLogger(log);
   const speechProvider = env.SPEECH_PROVIDER?.trim() || 'fake';
   const speechConnections = createSpeechConnections(speechProvider === 'deepgram' || speechProvider === 'nexara' ? speechProvider : 'fake');
-  const providers = createProviders(env, { config: cfg.engine, log, connections: speechConnections });
-  if (providers.speech instanceof FakeSpeech) log.warn('fake speech provider in use');
   const metrics = createMetrics();
+  const providers = createProviders(env, {
+    config: cfg.engine,
+    log,
+    connections: speechConnections,
+    onCircuitBreakerTrip: () => metrics.circuitBreakerTrip(),
+  });
+  if (providers.speech instanceof FakeSpeech) log.warn('fake speech provider in use');
   const searchDocuments = env.DOCUMENT_SEARCH === '1' && env.CORE_URL && /^https?:\/\//.test(env.CORE_URL) && env.NODE_SECRET
     ? createDocumentSearch(env.CORE_URL, env.NODE_SECRET) : undefined;
   const desktopSearchDocuments = env.CORE_URL && /^https?:\/\//.test(env.CORE_URL) && env.NODE_SECRET
@@ -49,9 +54,15 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   const sink = {
     push(e: Parameters<Outbox['push']>[0]): void {
       if (e.type === 'request' && e.kind === 'auto') autoTurns.add(e.turnId);
-      if (e.type === 'answer' && autoTurns.delete(e.turnId) && e.fallbackIndex === 0 && (e.outcome === 'done' || e.outcome === 'cut')) {
-        const prior = [e.marks.pause, e.marks.confirm].filter((at): at is number => at !== undefined && e.marks.request !== undefined && at <= e.marks.request);
-        if (e.marks.request !== undefined && prior.length > 0) metrics.overhead(e.marks.request - Math.max(...prior));
+      if (e.type === 'answer') {
+        metrics.answer({ outcome: e.outcome, fallbackIndex: e.fallbackIndex });
+        if (autoTurns.delete(e.turnId) && e.fallbackIndex === 0 && (e.outcome === 'done' || e.outcome === 'cut')) {
+          const prior = [e.marks.pause, e.marks.confirm].filter((at): at is number => at !== undefined && e.marks.request !== undefined && at <= e.marks.request);
+          if (e.marks.request !== undefined && prior.length > 0) metrics.overhead(e.marks.request - Math.max(...prior));
+        }
+      } else if (e.type === 'service') {
+        if (e.kind === 'provider_error') metrics.providerError();
+        if (e.kind === 'lane_reconnect') metrics.laneReconnect();
       }
       outbox.push(e);
     },

@@ -1,13 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { CoreError } from '@ia/shared';
 import type { PoolClient } from 'pg';
-import { z } from 'zod';
 import type { Db } from './db.js';
 import { isUuid } from './ids.js';
 import {
-  MAX_SEGMENT_CODE_POINTS,
   collectReferencedEventIds,
-  splitTextIntoSegments,
   validateReviewItems,
   validateReviewV2Output,
   type ReviewEvidenceEvent,
@@ -17,324 +14,81 @@ import {
 import {
   getReviewWorkerHealth,
   sanitizeReviewWorkerError,
-  type ReviewWorkerHealthSummary,
-  type ReviewWorkerModelStatus,
 } from './review-worker-health.js';
+import {
+  DEFAULT_MAX_CHUNKS_BUDGET,
+  DEFAULT_RATE_LIMIT_MAX_REQUESTS,
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  LEASE_SECONDS,
+  MAX_ATTEMPTS,
+  MAX_CHUNK_CHARS,
+  MAX_CHUNK_EVENTS,
+  MAX_CHUNKS_BUDGET_LIMIT,
+  MAX_EVENT_CHARS,
+  MAX_RATE_LIMIT_OWNERS,
+  QUIET_SECONDS,
+  RETRY_SECONDS,
+  REVIEW_VERSION_V1,
+  REVIEW_VERSION_V2,
+  VALID_OUTCOMES,
+  finishEvidenceReviewChunkSchema,
+  finishEvidenceReviewSynthesisSchema,
+  type ChunkBoundaryRow,
+  type ClaimEvidenceReviewV2Options,
+  type ClaimedChunkJobV2,
+  type ClaimedJobV2,
+  type ClaimedSynthesisJobV2,
+  type FinishEvidenceReviewChunkInput,
+  type FinishEvidenceReviewSynthesisInput,
+  type LegacyCoverage,
+  type OwnerStateRow,
+  type PlannedChunk,
+  type ProcessingStage,
+  type QueryDb,
+  type ReadEvidenceReviewOptions,
+  type ReadyOrPartialV2,
+  type ReadyV1,
+  type RequestEvidenceReviewOptions,
+  type ReviewStatus,
+  type ReviewV2ChunkSummary,
+  type ReviewV2Coverage,
+  type ReviewV2Progress,
+  type Scope,
+} from './evidence-review-types.js';
+import {
+  computeExactCoverage,
+  planEvidenceReviewChunks,
+  reconstructChunkSegments,
+  reconstructReferencedCoveredSegments,
+} from './evidence-review-chunks.js';
 
-export const REVIEW_VERSION_V1 = 1;
-export const REVIEW_VERSION_V2 = 2;
-export const MAX_CHUNK_EVENTS = 100;
-export const MAX_EVENT_CHARS = MAX_SEGMENT_CODE_POINTS;
-export const MAX_CHUNK_CHARS = 24_000;
-export const DEFAULT_MAX_CHUNKS_BUDGET = 20;
-export const MAX_CHUNKS_BUDGET_LIMIT = 200;
-const PLAN_PAGE_SIZE = 200;
-const QUIET_SECONDS = 5;
-const LEASE_SECONDS = 60;
-const MAX_ATTEMPTS = 3;
-const RETRY_SECONDS = 5;
-const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
-const DEFAULT_RATE_LIMIT_MAX_REQUESTS = 10;
-const MAX_RATE_LIMIT_OWNERS = 4_096;
-
-const VALID_OUTCOMES = new Set(['done', 'cut', 'cancelled', 'superseded', 'failed']);
-
-type Scope = { userId: string; meetingId: string };
-type QueryDb = Pick<Db, 'query'>;
-
-export type ProcessingStage = 'legacy' | 'queued' | 'chunking' | 'synthesizing' | 'partial' | 'ready' | 'failed';
-
-type LegacyCoverage = {
-  storedEventsAtLeast: number;
-  includedEvents: number;
-  truncated: boolean;
-  deliveryConfirmed: false;
-  reviewVersion?: 1;
-  legacy?: true;
-  partial?: true;
-  complete?: false;
-};
-
-export interface ReviewV2Coverage {
-  totalEligibleEvents: number;
-  coveredEvents: number;
-  excludedEvents: number;
-  plannedChunks: number;
-  completedChunks: number;
-  coveredSegments: number;
-  totalSegments: number;
-  maxChunksBudget: number;
-  complete: boolean;
-  partial: boolean;
-  deliveryConfirmed: false;
-  reviewVersion: 2;
-  legacy: false;
-  // Backward-compatible summary aliases
-  storedEventsAtLeast: number;
-  includedEvents: number;
-  truncated: boolean;
-}
-
-export interface ReviewV2Progress {
-  totalEligibleEvents: number;
-  excludedEvents: number;
-  coveredEvents: number;
-  coveredSegments: number;
-  totalSegments: number;
-  plannedChunks: number;
-  completedChunks: number;
-  maxChunksBudget: number;
-}
-
-export interface ReviewV2ChunkSummary {
-  ordinal: number;
-  eventCount: number;
-  segmentCount: number;
-  itemsCount: number;
-}
-
-type ReadyV1 = {
-  state: 'ready';
-  meetingId: string;
-  closureId: string;
-  inputRevision: string;
-  reviewVersion: 1;
-  legacy?: true;
-  coverage: LegacyCoverage;
-  items: NonNullable<ReturnType<typeof validateReviewItems>>;
-};
-
-export interface ReadyOrPartialV2 extends ValidatedReviewV2Output {
-  state: 'ready' | 'partial';
-  meetingId: string;
-  closureId: string;
-  inputRevision: string;
-  reviewVersion: 2;
-  legacy: false;
-  canContinue: boolean;
-  coverage: ReviewV2Coverage;
-  chunkSummaries: ReviewV2ChunkSummary[];
-}
-
-export type ReviewStatusV2Pending = {
-  state: 'pending';
-  reviewVersion: 2;
-  processingStage: ProcessingStage;
-  workerOnline: boolean;
-  modelReady: boolean;
-  modelStatus: ReviewWorkerModelStatus;
-  progress: ReviewV2Progress;
-};
-
-export type ReviewStatusV2Failed = {
-  state: 'failed';
-  reviewVersion: 2;
-  processingStage: 'failed';
-  failureCode: string;
-  progress: ReviewV2Progress;
-};
-
-export type ReviewStatus =
-  | { state: 'not_applicable' | 'unavailable' | 'missing' | 'pending' | 'outdated' | 'empty' | 'failed' }
-  | { state: 'empty'; excludedEvents: number }
-  | { state: 'worker_unavailable'; workerHealth: ReviewWorkerHealthSummary }
-  | { state: 'rate_limited'; retryAfterSeconds: number }
-  | ReviewStatusV2Pending
-  | ReviewStatusV2Failed
-  | ReadyV1
-  | ReadyOrPartialV2;
-
-export interface RequestEvidenceReviewOptions {
-  version?: 1 | 2;
-  continuePartial?: boolean;
-  maxChunksBudget?: number;
-  additionalChunks?: number;
-  requireWorkerOnline?: boolean;
-  heartbeatTtlSeconds?: number;
-  rateLimitMaxRequests?: number;
-  rateLimitWindowMs?: number;
-  bypassRateLimit?: boolean;
-  nowMs?: number;
-}
-
-export interface ReadEvidenceReviewOptions {
-  heartbeatTtlSeconds?: number;
-}
-
-export interface ClaimEvidenceReviewV2Options {
-  quietSeconds?: number;
-}
-
-interface OwnerStateRow {
-  state: 'active' | 'closed';
-  closed_at: string;
-  revision: string;
-  job_state: 'pending' | 'partial' | 'ready' | 'failed' | null;
-  review_version: number | null;
-  processing_stage: ProcessingStage | null;
-  total_eligible_events: number | null;
-  excluded_events: number | null;
-  planned_chunks: number | null;
-  completed_chunks: number | null;
-  covered_events: number | null;
-  covered_segments: number | null;
-  total_segments: number | null;
-  max_chunks_budget: number | null;
-  failure_code: string | null;
-  current: boolean;
-  expired: boolean;
-  has_failed_chunk: boolean;
-  failed_chunk_code: string | null;
-  result: ReadyV1 | ReadyOrPartialV2 | null;
-}
-
-interface PlannedChunk {
-  ordinal: number;
-  startAt: string;
-  startEventId: string;
-  startSegmentOffset: number;
-  endAt: string;
-  endEventId: string;
-  endSegmentOffset: number;
-  eventCount: number;
-  segmentCount: number;
-}
-
-interface ChunkBoundaryRow {
-  ordinal: number;
-  start_at: string;
-  start_event_id: string;
-  start_segment_offset: number;
-  end_at: string;
-  end_event_id: string;
-  end_segment_offset: number;
-  event_count: number;
-  segment_count: number;
-  state: 'pending' | 'processing' | 'ready' | 'failed';
-  result?: ValidatedReviewV2Output | null;
-}
-
-export interface ClaimedChunkJobV2 {
-  reviewVersion: 2;
-  stage: 'chunk';
-  meetingId: string;
-  closureId: string;
-  inputRevision: string;
-  token: string;
-  ordinal: number;
-  plannedChunks: number;
-  budgetChunks: number;
-  chunk: {
-    ordinal: number;
-    eventCount: number;
-    segmentCount: number;
-    startSegmentOffset: number;
-    endSegmentOffset: number;
-  };
-  coverage: {
-    totalEligibleEvents: number;
-    excludedEvents: number;
-    totalSegments: number;
-    plannedChunks: number;
-    completedChunks: number;
-    deliveryConfirmed: false;
-  };
-  segments: ReviewEvidenceSegment[];
-}
-
-export interface ClaimedSynthesisJobV2 {
-  reviewVersion: 2;
-  stage: 'synthesis';
-  meetingId: string;
-  closureId: string;
-  inputRevision: string;
-  token: string;
-  coverage: {
-    totalEligibleEvents: number;
-    excludedEvents: number;
-    coveredEvents: number;
-    coveredSegments: number;
-    totalSegments: number;
-    plannedChunks: number;
-    completedChunks: number;
-    budgetChunks: number;
-    partial: boolean;
-    complete: boolean;
-    deliveryConfirmed: false;
-  };
-  chunks: Array<{
-    ordinal: number;
-    eventCount: number;
-    segmentCount: number;
-    result: ValidatedReviewV2Output;
-  }>;
-}
-
-export type ClaimedJobV2 = ClaimedChunkJobV2 | ClaimedSynthesisJobV2;
-
-const uuidSchema = z.string().refine(isUuid, 'must be a uuid');
-const revisionSchema = z.string().regex(/^\d+$/);
-const safeFailureCodeSchema = z.string().max(64).optional();
-
-export const finishEvidenceReviewChunkSchema = z.discriminatedUnion('outcome', [
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    ordinal: z.number().int().min(0).max(MAX_CHUNKS_BUDGET_LIMIT - 1),
-    token: uuidSchema,
-    outcome: z.literal('completed'),
-    output: z.unknown(),
-  }),
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    ordinal: z.number().int().min(0).max(MAX_CHUNKS_BUDGET_LIMIT - 1),
-    token: uuidSchema,
-    outcome: z.literal('retryable'),
-    failureCode: safeFailureCodeSchema,
-  }),
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    ordinal: z.number().int().min(0).max(MAX_CHUNKS_BUDGET_LIMIT - 1),
-    token: uuidSchema,
-    outcome: z.literal('failed'),
-    failureCode: safeFailureCodeSchema,
-  }),
-]);
-
-export const finishEvidenceReviewSynthesisSchema = z.discriminatedUnion('outcome', [
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    token: uuidSchema,
-    outcome: z.literal('completed'),
-    output: z.unknown(),
-  }),
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    token: uuidSchema,
-    outcome: z.literal('retryable'),
-    failureCode: safeFailureCodeSchema,
-  }),
-  z.strictObject({
-    meetingId: uuidSchema,
-    closureId: z.string().min(1).max(128),
-    inputRevision: revisionSchema,
-    token: uuidSchema,
-    outcome: z.literal('failed'),
-    failureCode: safeFailureCodeSchema,
-  }),
-]);
-
-export type FinishEvidenceReviewChunkInput = z.infer<typeof finishEvidenceReviewChunkSchema>;
-export type FinishEvidenceReviewSynthesisInput = z.infer<typeof finishEvidenceReviewSynthesisSchema>;
+export {
+  REVIEW_VERSION_V1,
+  REVIEW_VERSION_V2,
+  MAX_CHUNK_EVENTS,
+  MAX_EVENT_CHARS,
+  MAX_CHUNK_CHARS,
+  DEFAULT_MAX_CHUNKS_BUDGET,
+  MAX_CHUNKS_BUDGET_LIMIT,
+  finishEvidenceReviewChunkSchema,
+  finishEvidenceReviewSynthesisSchema,
+  type ProcessingStage,
+  type ReviewV2Coverage,
+  type ReviewV2Progress,
+  type ReviewV2ChunkSummary,
+  type ReadyOrPartialV2,
+  type ReviewStatusV2Pending,
+  type ReviewStatusV2Failed,
+  type ReviewStatus,
+  type RequestEvidenceReviewOptions,
+  type ReadEvidenceReviewOptions,
+  type ClaimEvidenceReviewV2Options,
+  type ClaimedChunkJobV2,
+  type ClaimedSynthesisJobV2,
+  type ClaimedJobV2,
+  type FinishEvidenceReviewChunkInput,
+  type FinishEvidenceReviewSynthesisInput,
+} from './evidence-review-types.js';
 
 // Bounded per-owner sliding-window rate limiter for new/continued review requests.
 const ownerRequestLog = new Map<string, number[]>();
@@ -527,344 +281,6 @@ async function sourceV1(db: QueryDb, meetingId: string) {
   return { events: events.reverse(), coverage };
 }
 
-/** Plan chronological keyset chunks without storing redundant transcript copies. */
-async function planEvidenceReviewChunks(db: QueryDb, meetingId: string): Promise<{
-  totalEligibleEvents: number;
-  excludedEvents: number;
-  totalSegments: number;
-  chunks: PlannedChunk[];
-}> {
-  const { rows: [noiseRow] } = await db.query<{ cnt: number }>(
-    `select count(*)::int as cnt
-     from meeting_events
-     where meeting_id = $1 and type not in ('utterance', 'request', 'answer')`,
-    [meetingId],
-  );
-
-  let excludedEvents = noiseRow?.cnt ?? 0;
-  let totalEligibleEvents = 0;
-  let totalSegments = 0;
-  const chunks: PlannedChunk[] = [];
-
-  let currentStartAt: string | null = null;
-  let currentStartEventId: string | null = null;
-  let currentStartSegmentOffset = 0;
-  let currentEndAt: string | null = null;
-  let currentEndEventId: string | null = null;
-  let currentEndSegmentOffset = 0;
-  let currentEventIds = new Set<string>();
-  let currentSegmentCount = 0;
-  let currentChars = 0;
-
-  const flushChunk = () => {
-    if (currentStartAt === null || currentStartEventId === null || currentEndAt === null || currentEndEventId === null) {
-      return;
-    }
-    chunks.push({
-      ordinal: chunks.length,
-      startAt: currentStartAt,
-      startEventId: currentStartEventId,
-      startSegmentOffset: currentStartSegmentOffset,
-      endAt: currentEndAt,
-      endEventId: currentEndEventId,
-      endSegmentOffset: currentEndSegmentOffset,
-      eventCount: currentEventIds.size,
-      segmentCount: currentSegmentCount,
-    });
-    currentStartAt = null;
-    currentStartEventId = null;
-    currentStartSegmentOffset = 0;
-    currentEndAt = null;
-    currentEndEventId = null;
-    currentEndSegmentOffset = 0;
-    currentEventIds = new Set<string>();
-    currentSegmentCount = 0;
-    currentChars = 0;
-  };
-
-  let cursorAt: string | null = null;
-  let cursorId: string | null = null;
-
-  for (;;) {
-    const page: { rows: Array<{ eventId: string; atMicros: string; text: string | null }> } = await db.query<{
-      eventId: string;
-      atMicros: string;
-      text: string | null;
-    }>(
-      `select e.id as "eventId",
-              (extract(epoch from (e.at - timestamptz 'epoch')) * 1000000)::bigint::text as "atMicros",
-              e.payload->>'text' as text
-       from meeting_events e
-       where e.meeting_id = $1
-         and e.type in ('utterance', 'request', 'answer')
-         and ($2::bigint is null or (e.at, e.id) > (timestamptz 'epoch' + ($2::bigint * interval '1 microsecond'), $3::uuid))
-       order by e.at asc, e.id asc
-       limit $4`,
-      [meetingId, cursorAt, cursorId, PLAN_PAGE_SIZE],
-    );
-    const { rows } = page;
-
-    if (rows.length === 0) break;
-
-    for (const row of rows) {
-      cursorAt = row.atMicros;
-      cursorId = row.eventId;
-
-      if (!row.text || row.text.trim().length === 0) {
-        excludedEvents += 1;
-        continue;
-      }
-
-      const segments = splitTextIntoSegments(row.text, MAX_EVENT_CHARS);
-      if (segments.length === 0) {
-        excludedEvents += 1;
-        continue;
-      }
-
-      totalEligibleEvents += 1;
-      totalSegments += segments.length;
-
-      for (const seg of segments) {
-        const isNewEventInChunk = !currentEventIds.has(row.eventId);
-        const wouldExceedEvents = isNewEventInChunk && currentEventIds.size >= MAX_CHUNK_EVENTS;
-        const wouldExceedChars = currentSegmentCount > 0 && currentChars + seg.text.length > MAX_CHUNK_CHARS;
-
-        if (wouldExceedEvents || wouldExceedChars) {
-          flushChunk();
-        }
-
-        if (currentStartAt === null) {
-          currentStartAt = row.atMicros;
-          currentStartEventId = row.eventId;
-          currentStartSegmentOffset = seg.segmentOffset;
-        }
-        currentEndAt = row.atMicros;
-        currentEndEventId = row.eventId;
-        currentEndSegmentOffset = seg.segmentOffset;
-        currentEventIds.add(row.eventId);
-        currentSegmentCount += 1;
-        currentChars += seg.text.length;
-      }
-    }
-
-    if (rows.length < PLAN_PAGE_SIZE) break;
-  }
-
-  flushChunk();
-
-  return { totalEligibleEvents, excludedEvents, totalSegments, chunks };
-}
-
-/** Reconstruct exact chronological segments for a chunk from meeting_events under the active revision fence. */
-async function reconstructChunkSegments(
-  db: QueryDb,
-  meetingId: string,
-  boundary: Pick<
-    ChunkBoundaryRow,
-    'start_at' | 'start_event_id' | 'start_segment_offset' | 'end_at' | 'end_event_id' | 'end_segment_offset'
-  >,
-): Promise<ReviewEvidenceSegment[]> {
-  const { rows } = await db.query<{
-    eventId: string;
-    type: 'utterance' | 'request' | 'answer';
-    text: string | null;
-    turnId: string | null;
-    lane: string | null;
-    outcome: string | null;
-    offsetMs: number | null;
-  }>(
-    `select e.id as "eventId",
-            e.type,
-            e.payload->>'text' as text,
-            e.payload->>'turnId' as "turnId",
-            e.payload->>'lane' as lane,
-            e.payload->>'outcome' as outcome,
-            round(extract(epoch from e.at - m.started_at) * 1000)::float8 as "offsetMs"
-     from meeting_events e
-     join meetings m on m.id = e.meeting_id
-     where e.meeting_id = $1
-       and e.type in ('utterance', 'request', 'answer')
-       and (e.at, e.id) >= (timestamptz 'epoch' + ($2::bigint * interval '1 microsecond'), $3::uuid)
-       and (e.at, e.id) <= (timestamptz 'epoch' + ($4::bigint * interval '1 microsecond'), $5::uuid)
-     order by e.at asc, e.id asc`,
-    [meetingId, boundary.start_at, boundary.start_event_id, boundary.end_at, boundary.end_event_id],
-  );
-
-  const segments: ReviewEvidenceSegment[] = [];
-  for (const row of rows) {
-    if (!row.text || row.text.trim().length === 0) continue;
-    const parts = splitTextIntoSegments(row.text, MAX_EVENT_CHARS);
-    const lane = row.lane === 'me' || row.lane === 'them' ? row.lane : null;
-    const outcome = row.outcome && VALID_OUTCOMES.has(row.outcome)
-      ? (row.outcome as ReviewEvidenceSegment['outcome'])
-      : null;
-    const turnId = row.turnId && isUuid(row.turnId) ? row.turnId : null;
-    const offsetMs = Number.isSafeInteger(row.offsetMs) && row.offsetMs !== null && row.offsetMs >= 0
-      ? row.offsetMs
-      : null;
-
-    for (const part of parts) {
-      if (row.eventId === boundary.start_event_id && part.segmentOffset < boundary.start_segment_offset) continue;
-      if (row.eventId === boundary.end_event_id && part.segmentOffset > boundary.end_segment_offset) continue;
-      segments.push({
-        eventId: row.eventId,
-        type: row.type,
-        text: part.text,
-        lane,
-        outcome,
-        turnId,
-        offsetMs,
-        segmentOffset: part.segmentOffset,
-        segmentEndOffset: part.segmentEndOffset,
-        totalCodePoints: part.totalCodePoints,
-        segmentIndex: part.segmentIndex,
-        segmentCount: part.segmentCount,
-      });
-    }
-  }
-
-  return segments;
-}
-
-type SegmentCursor = { atMicros: bigint; eventId: string; segmentOffset: number };
-
-function compareSegmentCursor(a: SegmentCursor, b: SegmentCursor): number {
-  if (a.atMicros !== b.atMicros) return a.atMicros < b.atMicros ? -1 : 1;
-  if (a.eventId !== b.eventId) return a.eventId < b.eventId ? -1 : 1;
-  return a.segmentOffset - b.segmentOffset;
-}
-
-/** Reconstruct only the covered segments for the specific eventIds cited by synthesis. */
-async function reconstructReferencedCoveredSegments(
-  db: QueryDb,
-  meetingId: string,
-  eventIds: readonly string[],
-  readyChunks: readonly ChunkBoundaryRow[],
-): Promise<ReviewEvidenceSegment[]> {
-  if (eventIds.length === 0 || readyChunks.length === 0) return [];
-  const { rows } = await db.query<{
-    eventId: string;
-    atMicros: string;
-    type: 'utterance' | 'request' | 'answer';
-    text: string | null;
-    turnId: string | null;
-    lane: string | null;
-    outcome: string | null;
-    offsetMs: number | null;
-  }>(
-    `select e.id as "eventId",
-            (extract(epoch from (e.at - timestamptz 'epoch')) * 1000000)::bigint::text as "atMicros",
-            e.type,
-            e.payload->>'text' as text,
-            e.payload->>'turnId' as "turnId",
-            e.payload->>'lane' as lane,
-            e.payload->>'outcome' as outcome,
-            round(extract(epoch from e.at - m.started_at) * 1000)::float8 as "offsetMs"
-     from meeting_events e
-     join meetings m on m.id = e.meeting_id
-     where e.meeting_id = $1
-       and e.id = any($2::uuid[])
-       and e.type in ('utterance', 'request', 'answer')`,
-    [meetingId, eventIds],
-  );
-
-  const bounds = readyChunks.map((chunk) => ({
-    start: { atMicros: BigInt(chunk.start_at), eventId: chunk.start_event_id, segmentOffset: chunk.start_segment_offset },
-    end: { atMicros: BigInt(chunk.end_at), eventId: chunk.end_event_id, segmentOffset: chunk.end_segment_offset },
-  }));
-
-  const covered: ReviewEvidenceSegment[] = [];
-  for (const row of rows) {
-    if (!row.text || row.text.trim().length === 0) continue;
-    const atMicros = BigInt(row.atMicros);
-    const parts = splitTextIntoSegments(row.text, MAX_EVENT_CHARS);
-    const lane = row.lane === 'me' || row.lane === 'them' ? row.lane : null;
-    const outcome = row.outcome && VALID_OUTCOMES.has(row.outcome)
-      ? (row.outcome as ReviewEvidenceSegment['outcome'])
-      : null;
-    const turnId = row.turnId && isUuid(row.turnId) ? row.turnId : null;
-    const offsetMs = Number.isSafeInteger(row.offsetMs) && row.offsetMs !== null && row.offsetMs >= 0
-      ? row.offsetMs
-      : null;
-
-    for (const part of parts) {
-      const cursor: SegmentCursor = { atMicros, eventId: row.eventId, segmentOffset: part.segmentOffset };
-      const inReadyChunk = bounds.some(
-        (b) => compareSegmentCursor(cursor, b.start) >= 0 && compareSegmentCursor(cursor, b.end) <= 0,
-      );
-      if (!inReadyChunk) continue;
-      covered.push({
-        eventId: row.eventId,
-        type: row.type,
-        text: part.text,
-        lane,
-        outcome,
-        turnId,
-        offsetMs,
-        segmentOffset: part.segmentOffset,
-        segmentEndOffset: part.segmentEndOffset,
-        totalCodePoints: part.totalCodePoints,
-        segmentIndex: part.segmentIndex,
-        segmentCount: part.segmentCount,
-      });
-    }
-  }
-
-  return covered;
-}
-
-/** Exact coverage counts across all planned chunks of a v2 job, handling events spanning chunk boundaries. */
-function computeExactCoverage(allChunks: readonly ChunkBoundaryRow[]): {
-  completedChunks: number;
-  coveredEvents: number;
-  coveredSegments: number;
-} {
-  let completedChunks = 0;
-  let coveredSegments = 0;
-  let rawCoveredEvents = 0;
-
-  for (const chunk of allChunks) {
-    if (chunk.state === 'ready') {
-      completedChunks += 1;
-      coveredSegments += chunk.segment_count;
-      rawCoveredEvents += chunk.event_count;
-    }
-  }
-
-  // Group any contiguous sequence of chunks sharing a boundary-spanning eventId.
-  let i = 0;
-  while (i < allChunks.length) {
-    const curr = allChunks[i]!;
-    const next = allChunks[i + 1];
-    if (next && curr.end_event_id === next.start_event_id) {
-      const spanningId = curr.end_event_id;
-      let j = i + 1;
-      while (j + 1 < allChunks.length && allChunks[j]!.end_event_id === spanningId && allChunks[j + 1]!.start_event_id === spanningId) {
-        j += 1;
-      }
-      const group = allChunks.slice(i, j + 1);
-      const readyInGroup = group.filter((c) => c.state === 'ready').length;
-      if (readyInGroup > 0) {
-        if (readyInGroup === group.length) {
-          // Fully covered across all chunks in group: count event once instead of readyInGroup times.
-          rawCoveredEvents -= (readyInGroup - 1);
-        } else {
-          // Only partially covered so far: do not count event as fully covered yet.
-          rawCoveredEvents -= readyInGroup;
-        }
-      }
-      i = j;
-    } else {
-      i += 1;
-    }
-  }
-
-  return {
-    completedChunks,
-    coveredEvents: Math.max(0, rawCoveredEvents),
-    coveredSegments,
-  };
-}
 
 export async function readEvidenceReview(
   db: Db,

@@ -30,6 +30,10 @@ export class AccountApi {
     return this.request('GET', path, token, signal);
   }
 
+  getPublic(path: string, signal: AbortSignal): Promise<unknown> {
+    return this.request('GET', path, null, signal);
+  }
+
   post(path: string, token: string, signal: AbortSignal, body?: Record<string, unknown>): Promise<unknown> {
     return this.request('POST', path, token, signal, body);
   }

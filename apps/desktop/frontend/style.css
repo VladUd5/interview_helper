@@ -751,6 +751,21 @@ dialog:not([open]) { display: none !important; visibility: hidden; pointer-event
 
 #delete-history-confirm button:not(.quiet) { color: var(--danger); }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+.update-banner[hidden] { display: none; }
+.update-banner-actions { display: flex; align-items: center; gap: 4px; }
+.update-banner-actions button { padding: 2px 8px; font-size: 12px; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
 }

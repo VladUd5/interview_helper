@@ -237,6 +237,31 @@ export class DesktopRuntime {
       // Local sign-out deliberately does not mutate or close a server meeting.
       return { signedIn: false };
     }
+    if (op === 'check-update') {
+      const currentVersion = typeof args.currentVersion === 'string' ? args.currentVersion.trim() : '';
+      try {
+        const signal = AbortSignal.any([pending.stop.signal, AbortSignal.timeout(4_000)]);
+        const payload = await this.api.getPublic('/api/public/desktop/latest', signal) as {
+          version?: unknown; notes?: unknown;
+        } | null;
+        const latestVersion = typeof payload?.version === 'string' ? payload.version.trim() : '';
+        const notes = typeof payload?.notes === 'string' ? payload.notes.trim() || null : null;
+        const parse = (v: string): [number, number, number] | null => {
+          const match = /^(\d+)\.(\d+)\.(\d+)/.exec(v);
+          return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+        };
+        const cur = parse(currentVersion);
+        const lat = parse(latestVersion);
+        const updateAvailable = Boolean(cur && lat && (
+          lat[0] > cur[0]
+          || (lat[0] === cur[0] && lat[1] > cur[1])
+          || (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2])
+        ));
+        return { updateAvailable, currentVersion, latestVersion, notes };
+      } catch {
+        return { updateAvailable: false, currentVersion, latestVersion: '', notes: null };
+      }
+    }
     if (op === 'restore-session') {
       if (this.signedIn) return { restored: true };
       if (this.transition) return { restored: false };

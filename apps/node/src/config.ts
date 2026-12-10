@@ -13,6 +13,7 @@ export interface EngineConfig {
   probeIntervalMs: number; showTracker: boolean;
   documentSearchMs: number;
   llmBudget?: { softMs: number; hardMs: number };
+  llmBreaker?: { failureThreshold: number; cooldownMs: number };
   desktopDocumentChars: number;
 }
 
@@ -33,6 +34,10 @@ export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
   const hardMs = Math.max(250, Math.min(60_000, num(env, 'LLM_FIRST_TOKEN_HARD_MS', 5000)));
   return {
     ...(useBudget ? { llmBudget: { hardMs, softMs: Math.min(hardMs, Math.max(100, num(env, 'LLM_FIRST_TOKEN_SOFT_MS', 1500))) } } : {}),
+    llmBreaker: {
+      failureThreshold: Math.max(1, Math.min(20, Math.floor(num(env, 'LLM_BREAKER_FAILURE_THRESHOLD', 3)))),
+      cooldownMs: Math.max(1_000, Math.min(300_000, Math.floor(num(env, 'LLM_BREAKER_COOLDOWN_MS', 30_000)))),
+    },
     pauseMs: num(env, 'PAUSE_MS', 200),
     utteranceEndMs: num(env, 'UTTERANCE_END_MS', 1000),
     watchdogMs: num(env, 'WATCHDOG_MS', 2000),

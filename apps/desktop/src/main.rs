@@ -81,6 +81,7 @@ struct InitialState {
     privacy: State,
     mode_revision: u64,
     fit_ticket: u64,
+    app_version: &'static str,
 }
 
 #[derive(Clone)]
@@ -92,10 +93,20 @@ struct Host {
 struct Inner {
     privacy: State,
     runtime: Option<Arc<Sidecar>>,
+    backoff: sidecar::RestartBackoff,
+    restarting: bool,
     active_meeting: Option<(String, u64)>,
     selection: Option<snapshot::Selection>,
     attachment: Option<Attachment>,
     next_attachment: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarStatus {
+    state: &'static str,
+    attempt: u32,
+    message: String,
 }
 
 struct Attachment {
@@ -147,6 +158,8 @@ impl Host {
                     generation: 0,
                 },
                 runtime: None,
+                backoff: sidecar::RestartBackoff::new(),
+                restarting: false,
                 active_meeting: None,
                 selection: None,
                 attachment: None,
@@ -195,8 +208,12 @@ impl Host {
                 generation: previous.generation + 1,
             };
             let runtime = if next == Status::Verified {
+                inner.backoff.reset();
+                inner.restarting = false;
                 None
             } else {
+                inner.backoff.reset();
+                inner.restarting = false;
                 inner.runtime.take()
             };
             let selection = if next == Status::Verified {
@@ -243,6 +260,7 @@ fn privacy_state(
         privacy: host.state(),
         mode_revision,
         fit_ticket: tickets.seed(),
+        app_version: env!("CARGO_PKG_VERSION"),
     }
 }
 
@@ -315,6 +333,13 @@ fn open_browser_login(app: tauri::AppHandle, handoff_id: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn open_download_page(app: tauri::AppHandle) -> Result<(), String> {
+    let (scheme, authority) = resolve_core_origin(&app)?;
+    let url = format!("{scheme}://{authority}/download");
+    spawn_browser_url(&url)
+}
+
+#[tauri::command]
 async fn set_click_through(
     window: WebviewWindow,
     input: tauri::State<'_, input::Host>,
@@ -366,7 +391,9 @@ async fn operate(
                 .path()
                 .resolve("runtime", BaseDirectory::Resource)
                 .map_err(|_| Failure::new("runtime-unavailable", "Локальный клиент не найден."))?;
-            inner.runtime = Some(Arc::new(Sidecar::start(&directory)?));
+            let started = spawn_managed_sidecar(&host, &window, generation, &directory)?;
+            inner.backoff.mark_started();
+            inner.runtime = Some(started);
         }
         inner.runtime.as_ref().expect("runtime initialized").clone()
     };
@@ -414,6 +441,123 @@ async fn operate(
         tauri::async_runtime::spawn_blocking(move || runtime.stop());
     }
     result
+}
+
+fn spawn_managed_sidecar(
+    host: &Host,
+    window: &WebviewWindow,
+    generation: u64,
+    directory: &std::path::Path,
+) -> Result<Arc<Sidecar>, Failure> {
+    let host_cb = host.clone();
+    let window_cb = window.clone();
+    let dir_cb = directory.to_path_buf();
+    let on_exit: sidecar::ExitHook = Arc::new(move || {
+        schedule_sidecar_restart(host_cb.clone(), window_cb.clone(), generation, dir_cb.clone());
+    });
+    Ok(Arc::new(Sidecar::start_with_exit_hook(directory, Some(on_exit))?))
+}
+
+fn schedule_sidecar_restart(
+    host: Host,
+    window: WebviewWindow,
+    generation: u64,
+    directory: std::path::PathBuf,
+) {
+    let plan = {
+        let mut inner = host.inner.lock().expect("host lock");
+        if inner.privacy.status != Status::Verified || inner.privacy.generation != generation {
+            return;
+        }
+        if inner.restarting {
+            return;
+        }
+        if inner.runtime.as_ref().is_some_and(|rt| rt.is_alive()) {
+            return;
+        }
+        inner.runtime = None;
+        let next = inner.backoff.next_delay();
+        if next.is_some() {
+            inner.restarting = true;
+        }
+        next
+    };
+
+    let Some((attempt, delay)) = plan else {
+        let _ = window.emit(
+            "sidecar-status",
+            SidecarStatus {
+                state: "failed",
+                attempt: 0,
+                message: "Локальный клиент отключился. Перезапустите приложение.".into(),
+            },
+        );
+        return;
+    };
+
+    let _ = window.emit(
+        "sidecar-status",
+        SidecarStatus {
+            state: "restarting",
+            attempt,
+            message: format!("Восстанавливаем локальный клиент (попытка {attempt})…"),
+        },
+    );
+
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if !host.authorized(generation) {
+            let mut inner = host.inner.lock().expect("host lock");
+            inner.restarting = false;
+            return;
+        }
+        let host_spawn = host.clone();
+        let window_spawn = window.clone();
+        let dir_spawn = directory.clone();
+        let started = tauri::async_runtime::spawn_blocking(move || {
+            spawn_managed_sidecar(&host_spawn, &window_spawn, generation, &dir_spawn)
+        })
+        .await;
+
+        let mut retry = false;
+        let mut stale_runtime = None;
+        {
+            let mut inner = host.inner.lock().expect("host lock");
+            inner.restarting = false;
+            if inner.privacy.status != Status::Verified
+                || inner.privacy.generation != generation
+                || inner.runtime.is_some()
+            {
+                if let Ok(Ok(rt)) = started {
+                    stale_runtime = Some(rt);
+                }
+            } else {
+                match started {
+                    Ok(Ok(rt)) => {
+                        inner.backoff.mark_started();
+                        inner.runtime = Some(rt);
+                        let _ = window.emit(
+                            "sidecar-status",
+                            SidecarStatus {
+                                state: "ready",
+                                attempt,
+                                message: String::new(),
+                            },
+                        );
+                    }
+                    _ => {
+                        retry = true;
+                    }
+                }
+            }
+        }
+        if let Some(rt) = stale_runtime {
+            tauri::async_runtime::spawn_blocking(move || rt.stop());
+        }
+        if retry {
+            schedule_sidecar_restart(host, window, generation, directory);
+        }
+    });
 }
 
 fn attachment_unavailable() -> Failure {
@@ -696,6 +840,7 @@ fn main() {
             input_state,
             open_cabinet,
             open_browser_login,
+            open_download_page,
             set_click_through,
             operate,
             capture_preview,

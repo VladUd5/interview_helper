@@ -6,16 +6,68 @@ use std::{
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 const MAX_RESPONSE_LINE: u64 = 8 * 1024 * 1024;
+const BASE_RESTART_DELAY_MS: u64 = 500;
+const MAX_RESTART_DELAY_MS: u64 = 15_000;
+const MAX_CONSECUTIVE_RESTARTS: u32 = 5;
+const STABLE_UPTIME_RESET_SECS: u64 = 30;
+
+pub struct RestartBackoff {
+    attempts: u32,
+    started_at: Option<Instant>,
+}
+
+impl Default for RestartBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RestartBackoff {
+    pub fn new() -> Self {
+        Self {
+            attempts: 0,
+            started_at: None,
+        }
+    }
+
+    pub fn mark_started(&mut self) {
+        self.started_at = Some(Instant::now());
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+        self.started_at = None;
+    }
+
+    pub fn next_delay(&mut self) -> Option<(u32, Duration)> {
+        if let Some(started) = self.started_at {
+            if started.elapsed() >= Duration::from_secs(STABLE_UPTIME_RESET_SECS) {
+                self.attempts = 0;
+            }
+        }
+        if self.attempts >= MAX_CONSECUTIVE_RESTARTS {
+            return None;
+        }
+        let shift = self.attempts.min(10);
+        let delay_ms = BASE_RESTART_DELAY_MS
+            .saturating_mul(1u64 << shift)
+            .min(MAX_RESTART_DELAY_MS);
+        self.attempts += 1;
+        Some((self.attempts, Duration::from_millis(delay_ms)))
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
+    CheckUpdate,
     RestoreSession,
     BrowserLoginStart,
     BrowserLoginPoll,
@@ -113,14 +165,22 @@ struct Pending {
     track: Option<String>,
 }
 
+pub type ExitHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Sidecar {
     child: Mutex<Child>,
     write: Mutex<BufWriter<ChildStdin>>,
     requests: Requests,
     next: AtomicU64,
+    stopping: Arc<AtomicBool>,
 }
 
-fn receive(stdout: ChildStdout, requests: Requests) {
+fn receive(
+    stdout: ChildStdout,
+    requests: Requests,
+    stopping: Arc<AtomicBool>,
+    on_exit: Option<ExitHook>,
+) {
     let mut read = BufReader::new(stdout);
     let mut bytes = Vec::new();
     loop {
@@ -193,10 +253,23 @@ fn receive(stdout: ChildStdout, requests: Requests) {
     let mut inbox = requests.lock().expect("request lock");
     inbox.alive = false;
     inbox.pending.clear();
+    drop(inbox);
+    if !stopping.load(Ordering::Acquire) {
+        if let Some(callback) = on_exit {
+            callback();
+        }
+    }
 }
 
 impl Sidecar {
     pub fn start(directory: &Path) -> Result<Self, Failure> {
+        Self::start_with_exit_hook(directory, None)
+    }
+
+    pub fn start_with_exit_hook(
+        directory: &Path,
+        on_exit: Option<ExitHook>,
+    ) -> Result<Self, Failure> {
         let binary = if cfg!(windows) { "node.exe" } else { "node" };
         let mut command = Command::new(directory.join(binary));
         #[cfg(unix)]
@@ -218,13 +291,20 @@ impl Sidecar {
             pending: HashMap::new(),
         }));
         let queue = requests.clone();
-        std::thread::spawn(move || receive(stdout, queue));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopping.clone();
+        std::thread::spawn(move || receive(stdout, queue, stop_flag, on_exit));
         Ok(Self {
             child: Mutex::new(child),
             write: Mutex::new(BufWriter::new(write)),
             requests,
             next: AtomicU64::new(1),
+            stopping,
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.requests.lock().expect("request lock").alive
     }
 
     pub fn request(
@@ -272,6 +352,7 @@ impl Sidecar {
     }
 
     pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
         let mut child = self.child.lock().expect("child lock");
         if child.try_wait().ok().flatten().is_some() {
             return;
@@ -300,5 +381,24 @@ impl Sidecar {
 impl Drop for Sidecar {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_grows_exponentially_and_caps() {
+        let mut backoff = RestartBackoff::new();
+        assert_eq!(backoff.next_delay(), Some((1, Duration::from_millis(500))));
+        assert_eq!(backoff.next_delay(), Some((2, Duration::from_millis(1000))));
+        assert_eq!(backoff.next_delay(), Some((3, Duration::from_millis(2000))));
+        assert_eq!(backoff.next_delay(), Some((4, Duration::from_millis(4000))));
+        assert_eq!(backoff.next_delay(), Some((5, Duration::from_millis(8000))));
+        assert_eq!(backoff.next_delay(), None);
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Some((1, Duration::from_millis(500))));
     }
 }

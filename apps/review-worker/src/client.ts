@@ -313,9 +313,9 @@ export class ReviewWorkerClient implements ReviewWorkerApi, ReviewWorkerV2Api {
 
   constructor(options: ReviewWorkerClientOptions) {
     const core = URL.parse(options.coreUrl);
-    const loopback = core && ['127.0.0.1', '[::1]', 'localhost'].includes(core.hostname);
+    const allowedPlainHttp = core && ['127.0.0.1', '[::1]', 'localhost', 'core'].includes(core.hostname);
     if (!core || core.username || core.password || core.pathname !== '/' || /[@?#]/.test(options.coreUrl) ||
-        (core.protocol !== 'https:' && !(core.protocol === 'http:' && loopback)) ||
+        (core.protocol !== 'https:' && !(core.protocol === 'http:' && allowedPlainHttp)) ||
         !/^[\x21-\x7e]+$/.test(options.secret)) {
       throw new Error('Invalid Core review worker configuration');
     }

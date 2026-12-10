@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ReviewWorkerClient } from './client.js';
 import { createDirectReviewTransport } from './direct-http.js';
-import { createLocalReviewModel, createRemoteReviewModel, validateReviewLoopbackOrigin } from './local-model.js';
+import { createLocalReviewModel, createRemoteReviewModel, validateReviewCoreOrigin, validateReviewLoopbackOrigin } from './local-model.js';
 import { createReviewGenerator, createReviewV2Generator } from './model-generator.js';
 import { EvidenceReviewWorker, createReviewWorker } from './worker.js';
 
@@ -33,7 +33,7 @@ try {
     throw new Error('Invalid REVIEW_WORKER_ID');
   }
 
-  const coreUrl = validateReviewLoopbackOrigin(process.env.REVIEW_CORE_URL ?? '');
+  const coreUrl = validateReviewCoreOrigin(process.env.REVIEW_CORE_URL ?? '');
   const apiKey = process.env.REVIEW_MODEL_API_KEY?.trim() ?? '';
   const modelName = process.env.REVIEW_MODEL_NAME ?? '';
 

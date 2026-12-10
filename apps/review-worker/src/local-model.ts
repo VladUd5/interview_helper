@@ -44,6 +44,15 @@ export function validateReviewLoopbackOrigin(url: string): string {
   return new URL(url).origin;
 }
 
+/** Loopback HTTP origin or the canonical internal Docker service origin `http://core[:port]`. */
+export function validateReviewCoreOrigin(url: string): string {
+  const internalCore = /^http:\/\/core(?::([1-9][0-9]{0,4}))?$/.exec(url);
+  if (internalCore?.[0] === url && !(Number(internalCore[1]) > 65_535)) {
+    return new URL(url).origin;
+  }
+  return validateReviewLoopbackOrigin(url);
+}
+
 /** Explicit HTTPS OpenAI-compatible base URL (no credentials, query, fragment or whitespace). */
 export function validateReviewRemoteBaseUrl(url: string): string {
   if (!url || url !== url.trim() || /[\s@?#\p{Cc}]/u.test(url)) {

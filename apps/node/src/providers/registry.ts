@@ -12,10 +12,14 @@ import { FakeText } from './text-fake.js';
 import { isRubRoute, resolveRubRoute } from './rub-routes.js';
 import { OpenAiText } from './text-openai.js';
 import { CodexText } from './text-codex.js';
+import { CircuitBreaker, wrapTextProviderWithCircuitBreaker } from './circuit-breaker.js';
 import type { SpeechConnectionsRecorder } from './speech-connections.js';
 
 /** Providers by environment; text providers other than `fake` read PROVIDER_<NAME>_URL and PROVIDER_<NAME>_KEY on first use. */
-export function createProviders(env: NodeJS.ProcessEnv, deps?: { config: EngineConfig; log: Logger; connections?: SpeechConnectionsRecorder }): { speech: SpeechProvider; text: TextProviders; closeText(): Promise<void> } {
+export function createProviders(
+  env: NodeJS.ProcessEnv,
+  deps?: { config: EngineConfig; log: Logger; connections?: SpeechConnectionsRecorder; onCircuitBreakerTrip?: () => void },
+): { speech: SpeechProvider; text: TextProviders; closeText(): Promise<void> } {
   const name = env.SPEECH_PROVIDER?.trim() || 'fake';
   let speech: SpeechProvider;
   if (name === 'fake') {
@@ -51,7 +55,16 @@ export function createProviders(env: NodeJS.ProcessEnv, deps?: { config: EngineC
   const codexBin = env.REPLIKA_CODEX_BIN?.trim();
   const codex = codexBin && isAbsolute(codexBin) && env.NODE_ENV !== 'production' ? new CodexText(codexBin) : undefined;
   const log = deps?.log ?? pino({ level: 'silent' });
-  const real = new Map<string, OpenAiText>();
+  const breakerCfg = deps?.config.llmBreaker ?? { failureThreshold: 3, cooldownMs: 30_000 };
+  const breaker = new CircuitBreaker({
+    failureThreshold: breakerCfg.failureThreshold,
+    cooldownMs: breakerCfg.cooldownMs,
+    onTrip: (route) => {
+      log.warn({ route, cooldownMs: breakerCfg.cooldownMs }, 'LLM circuit breaker opened');
+      deps?.onCircuitBreakerTrip?.();
+    },
+  });
+  const real = new Map<string, { raw: OpenAiText; wrapped: TextProvider }>();
   const text: TextProviders = (provider): TextProvider => {
     if (provider === 'fake') return fake;
     if (provider === 'codex-local') {
@@ -59,16 +72,17 @@ export function createProviders(env: NodeJS.ProcessEnv, deps?: { config: EngineC
       return codex;
     }
     const known = real.get(provider);
-    if (known) return known;
+    if (known) return known.wrapped;
     const id = provider.toUpperCase().replace(/[^A-Z0-9]/g, '_');
     const configuredUrl = env[`PROVIDER_${id}_URL`]?.trim();
     const baseUrl = isRubRoute(provider) ? resolveRubRoute(provider, configuredUrl, env.NODE_ENV === 'production') : configuredUrl;
     const apiKey = env[`PROVIDER_${id}_KEY`]?.trim();
     if (!baseUrl) throw new Error(`Text provider "${provider}" requires PROVIDER_${id}_URL`);
     if (!apiKey) throw new Error(`Text provider "${provider}" requires PROVIDER_${id}_KEY`);
-    const made = new OpenAiText({ baseUrl, apiKey, log, reasoning: provider !== 'polza' && provider !== 'getapi-ru' && provider !== 'getapi' });
-    real.set(provider, made);
-    return made;
+    const raw = new OpenAiText({ baseUrl, apiKey, log, reasoning: provider !== 'polza' && provider !== 'getapi-ru' && provider !== 'getapi' });
+    const wrapped = wrapTextProviderWithCircuitBreaker(raw, { breaker, keyFor: (model) => `${provider}:${model}` });
+    real.set(provider, { raw, wrapped });
+    return wrapped;
   };
-  return { speech, text, async closeText() { await Promise.all([...real.values()].map((provider) => provider.close())); } };
+  return { speech, text, async closeText() { await Promise.all([...real.values()].map(({ raw }) => raw.close())); } };
 }

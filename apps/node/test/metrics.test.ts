@@ -41,5 +41,34 @@ it('отдаёт снимок метрик через HTTP endpoint узла', a
     const response = await app.inject({ method: 'GET', url: '/metrics' });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ meetings: 1, lanes: 2, audioChunksIn: 3, outbox: 4 });
+
+    const prom = await app.inject({ method: 'GET', url: '/metrics?format=prom' });
+    expect(prom.statusCode).toBe(200);
+    expect(prom.headers['content-type']).toContain('text/plain');
+    expect(prom.body).toContain('ghosttalk_node_meetings_active 1');
+    expect(prom.body).toContain('ghosttalk_node_lanes_active 2');
+    expect(prom.body).toContain('ghosttalk_node_overhead_ms{quantile="0.95"} 6.000');
+
+    const promByAccept = await app.inject({ method: 'GET', url: '/metrics', headers: { accept: 'text/plain' } });
+    expect(promByAccept.statusCode).toBe(200);
+    expect(promByAccept.body).toContain('ghosttalk_node_outbox_size 4');
   } finally { await app.close(); }
+});
+
+it('учитывает ответы, fallback, ошибки провайдеров и переподключения дорожек', () => {
+  const m = createMetrics();
+  try {
+    m.answer({ outcome: 'done', fallbackIndex: 0 });
+    m.answer({ outcome: 'done', fallbackIndex: 1 });
+    m.answer({ outcome: 'failed', fallbackIndex: 2 });
+    m.providerError();
+    m.laneReconnect();
+    expect(m.read({ meetings: 1, lanes: 2, outbox: 0 })).toMatchObject({
+      answersTotal: 3,
+      answersFailed: 1,
+      answerFallbacks: 2,
+      providerErrors: 1,
+      laneReconnects: 1,
+    });
+  } finally { m.close(); }
 });

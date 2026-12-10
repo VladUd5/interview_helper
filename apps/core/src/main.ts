@@ -128,7 +128,17 @@ async function runMain(): Promise<void> {
   if (!config.nodeSecret) throw new Error('NODE_SECRET is not set');
   if (!config.jwtPrivateKey) throw new Error('JWT_PRIVATE_KEY is not set');
 
-  const db = createDb(config.databaseUrl, undefined, (code) => log.warn({ code }, 'idle database connection failed'));
+  const db = createDb(
+    config.databaseUrl,
+    undefined,
+    (code) => log.warn({ code }, 'idle database connection failed'),
+    {
+      max: config.dbPoolMax,
+      idleTimeoutMillis: config.dbIdleTimeoutMs,
+      connectionTimeoutMillis: config.dbConnectionTimeoutMs,
+      statementTimeoutMs: config.dbStatementTimeoutMs,
+    },
+  );
   let embeddingProvider: EmbeddingProvider | undefined;
   try {
     await migrate(db);
@@ -144,7 +154,7 @@ async function runMain(): Promise<void> {
     const app = createCoreApp({ db, signer, mailer, config, log, embeddingProvider });
 
     await app.listen({ port: config.port, host: '0.0.0.0' });
-    const jobs = startJobs({ db, log, filesDir: config.filesDir, embeddingProvider });
+    const jobs = startJobs({ db, log, filesDir: config.filesDir, retentionDays: config.retentionDays, embeddingProvider });
 
     let stopping = false;
     async function stop(): Promise<void> {

@@ -2,8 +2,9 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyReply } from 'fastify';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, type ActiveSession, type UserDto } from '@ia/shared';
-import type { Db } from './db.js';
+import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, verifyToken, type ActiveSession, type UserDto } from '@ia/shared';
+import { readDbPoolStats, type Db } from './db.js';
+import { createCoreMetrics, formatCoreMetricsPrometheus } from './metrics.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
 import { confirmCode, requestCode } from './auth/codes.js';
@@ -45,6 +46,8 @@ import {
   createEmbeddingProvider,
   type EmbeddingProvider,
 } from './embedding-provider.js';
+import { classifyRateLimitRoute, extractCandidateToken, RateLimiter, resolveClientIp } from './rate-limit.js';
+import { downloadsPlugin } from './downloads.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 const ACTIVE_SESSION_CACHE_MAX = 512;
@@ -84,6 +87,10 @@ export function createCoreApp(a: CoreAppOptions) {
   const activeSessionCache = new Map<string, { value: ActiveSession; expiresAt: number }>();
   let globalActiveSessionVersion = 0;
   const userActiveSessionVersion = new Map<string, number>();
+  const coreMetrics = createCoreMetrics();
+  const rateLimiter = config.rateLimitEnabled
+    ? new RateLimiter({ windowMs: config.rateLimitWindowMs, now: nowMs })
+    : null;
 
   const invalidateActiveSession = (userId?: string): void => {
     if (userId) {
@@ -102,10 +109,57 @@ export function createCoreApp(a: CoreAppOptions) {
   app.addHook('onClose', async () => {
     activeSessionCache.clear();
     userActiveSessionVersion.clear();
+    rateLimiter?.clear();
     if (ownedEmbeddingProvider) embeddingProvider.close();
   });
 
+  if (rateLimiter) {
+    const jwks = signer.jwks();
+    app.addHook('onRequest', async (req, reply) => {
+      const group = classifyRateLimitRoute(req.url);
+      if (!group) return;
+      const clientIp = resolveClientIp(req.ip, req.headers['x-forwarded-for']);
+      let authUserId: string | null = null;
+      if (group !== 'auth') {
+        const candidate = extractCandidateToken({
+          authorization: req.headers.authorization,
+          cookie: req.headers.cookie,
+        });
+        if (candidate) {
+          try {
+            authUserId = (await verifyToken(jwks, candidate)).userId;
+          } catch {
+            authUserId = null;
+          }
+        }
+      }
+      let bucketKey: string;
+      let limit: number;
+      if (group === 'auth') {
+        bucketKey = `auth:${clientIp}`;
+        limit = config.rateLimitAuthMaxRequests;
+      } else if (group === 'download') {
+        bucketKey = authUserId ? `download:u:${authUserId}` : `download:ip:${clientIp}`;
+        limit = authUserId ? config.rateLimitDownloadAuthMaxRequests : config.rateLimitDownloadMaxRequests;
+      } else {
+        bucketKey = authUserId ? `api:u:${authUserId}` : `api:ip:${clientIp}`;
+        limit = authUserId ? config.rateLimitAuthUserMaxRequests : config.rateLimitMaxRequests;
+      }
+      const decision = rateLimiter.check(bucketKey, limit);
+      reply.header('X-RateLimit-Limit', String(decision.limit));
+      reply.header('X-RateLimit-Remaining', String(decision.remaining));
+      if (!decision.allowed) {
+        reply.header('Retry-After', String(decision.retryAfterSec));
+        return reply.code(429).send({
+          error: 'rate_limited',
+          message: 'Слишком много запросов. Попробуйте позже.',
+        });
+      }
+    });
+  }
+
   app.addHook('onResponse', async (req, reply) => {
+    coreMetrics.recordStatus(reply.statusCode);
     const route = req.routeOptions.url ?? '';
     if (
       (req.method === 'POST' && route === `${CABINET_PREFIX}/auth/logout`)
@@ -165,6 +219,14 @@ export function createCoreApp(a: CoreAppOptions) {
 
   void app.register(cabinetPage);
   void app.register(sitePage, { db });
+  if (config.downloadsDir) {
+    void app.register(downloadsPlugin, {
+      downloadsDir: config.downloadsDir,
+      maxConcurrent: config.downloadMaxConcurrent,
+      maxConcurrentPerIp: config.downloadMaxConcurrentPerIp,
+      maxBytesPerSec: config.downloadMaxBytesPerSec,
+    });
+  }
   const desktopPluginOpts = {
     prefix: DESKTOP_ACCOUNT_PREFIX,
     db,
@@ -240,6 +302,37 @@ export function createCoreApp(a: CoreAppOptions) {
 
   const secret = digest(config.nodeSecret);
   const hasNodeSecret = (given: unknown) => config.nodeSecret !== '' && typeof given === 'string' && timingSafeEqual(digest(given), secret);
+
+  app.get('/internal/metrics', { logLevel: 'warn' }, async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!hasNodeSecret(req.headers['x-node-secret'])) {
+      return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
+    }
+    let reviewWorkerOnline: boolean | null = null;
+    if (reviewSecret) {
+      try {
+        const health = await getReviewWorkerHealth(db, {
+          minProtocolVersion: 2,
+          ttlSeconds: reviewHeartbeatTtlSeconds,
+        });
+        reviewWorkerOnline = health.compatibleWorkerOnline;
+      } catch {
+        reviewWorkerOnline = false;
+      }
+    }
+    const snapshot = coreMetrics.read({
+      dbPool: readDbPoolStats(db),
+      activeSessionCacheSize: activeSessionCache.size,
+      reviewWorkerOnline,
+    });
+    const query = req.query as Record<string, unknown> | undefined;
+    const accept = req.headers.accept ?? '';
+    if (query?.format === 'prom' || accept.includes('text/plain') || accept.includes('application/openmetrics-text')) {
+      return reply.type('text/plain; version=0.0.4; charset=utf-8').send(formatCoreMetricsPrometheus(snapshot));
+    }
+    return snapshot;
+  });
+
   app.post('/service/document-search', { bodyLimit: 24_000 }, async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     if (!hasNodeSecret(req.headers['x-node-secret'])) return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });

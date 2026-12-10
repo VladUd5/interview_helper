@@ -63,7 +63,7 @@ type DesktopEvent = Materials & {
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
 type Preview = { id: number; dataUrl: string | null };
-type Operation = "restore-session" | "browser-login-start" | "browser-login-poll" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
+type Operation = "check-update" | "restore-session" | "browser-login-start" | "browser-login-poll" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
   "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
@@ -498,13 +498,40 @@ function showNeutral(): void {
   surface.replaceChildren(body);
 }
 
+let appVersion = "";
+let updateChecked = false;
+
+async function checkForDesktopUpdate(generation: number): Promise<void> {
+  if (updateChecked || !appVersion) return;
+  updateChecked = true;
+  try {
+    const info = await call<{ updateAvailable?: boolean; latestVersion?: string }>("check-update", { currentVersion: appVersion });
+    if (generation !== privacy.generation || privacy.status !== "verified") return;
+    if (info?.updateAvailable && info.latestVersion) {
+      const banner = document.getElementById("update-banner");
+      const text = document.getElementById("update-banner-text");
+      const downloadBtn = document.getElementById("update-banner-download");
+      const dismissBtn = document.getElementById("update-banner-dismiss");
+      if (banner && text && downloadBtn && dismissBtn) {
+        text.textContent = `Доступна версия ${info.latestVersion}`;
+        downloadBtn.onclick = () => { void core.invoke("open_download_page").catch(() => undefined); };
+        dismissBtn.onclick = () => { banner.hidden = true; };
+        banner.hidden = false;
+      }
+    }
+  } catch { /* Update check is best-effort and never blocks usage. */ }
+}
+
 function updatePrivacy(next: Privacy): void {
   if (next.generation <= privacy.generation) return;
   privacy = next;
   clearSession();
   const endBtn = document.getElementById("end-meeting");
   if (endBtn) endBtn.hidden = true;
-  if (next.status === "verified") void tryRestoreOrLogin(next.generation);
+  if (next.status === "verified") {
+    void tryRestoreOrLogin(next.generation);
+    void checkForDesktopUpdate(next.generation);
+  }
   else showNeutral();
 }
 
@@ -2963,9 +2990,21 @@ drawFocusPreferences();
 await event.listen<Privacy>("privacy-state", ({ payload }) => updatePrivacy(payload));
 await event.listen<InputState>("input-state", ({ payload }) => drawInputState(payload));
 await event.listen<WindowMode>("window-mode", ({ payload }) => setWindowPreference(payload));
+await event.listen<{ state: string; attempt: number; message: string }>("sidecar-status", ({ payload }) => {
+  const statusEl = document.getElementById("input-status");
+  if (!statusEl) return;
+  if (payload.state === "restarting" || payload.state === "failed") {
+    statusEl.textContent = payload.message;
+    statusEl.hidden = false;
+  } else if (payload.state === "ready") {
+    statusEl.textContent = "";
+    statusEl.hidden = true;
+  }
+});
 if (focusPreferences.expanded) await changeWindowMode(true);
 drawInputState(await core.invoke<InputState>("input_state"));
-const initial = await core.invoke<Privacy & { modeRevision?: number; fitTicket?: number }>("privacy_state");
+const initial = await core.invoke<Privacy & { modeRevision?: number; fitTicket?: number; appVersion?: string }>("privacy_state");
+appVersion = typeof initial.appVersion === "string" ? initial.appVersion : "";
 modeRevision = Math.max(modeRevision, initial.modeRevision ?? 0);
 fitTicket = Math.max(fitTicket, initial.fitTicket ?? 0);
 updatePrivacy(initial);

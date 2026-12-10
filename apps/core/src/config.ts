@@ -1,3 +1,4 @@
+import { DEFAULT_DB_POOL_OPTIONS } from './db.js';
 import {
   EMBEDDING_MODEL_ID,
   GETAPI_RU_EMBEDDINGS_URL,
@@ -43,6 +44,22 @@ export interface CoreConfig {
   medianWindowMs: number;
   transportMeasurementMs: number;
   activeSessionCacheTtlMs: number;
+  dbPoolMax: number;
+  dbIdleTimeoutMs: number;
+  dbConnectionTimeoutMs: number;
+  dbStatementTimeoutMs: number;
+  rateLimitEnabled: boolean;
+  rateLimitWindowMs: number;
+  rateLimitMaxRequests: number;
+  rateLimitAuthUserMaxRequests: number;
+  rateLimitAuthMaxRequests: number;
+  rateLimitDownloadMaxRequests: number;
+  rateLimitDownloadAuthMaxRequests: number;
+  downloadsDir: string;
+  downloadMaxConcurrent: number;
+  downloadMaxConcurrentPerIp: number;
+  downloadMaxBytesPerSec: number;
+  retentionDays: number;
 }
 
 const str = (env: NodeJS.ProcessEnv, name: string, def: string): string => {
@@ -164,6 +181,22 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
       }
       return nodeEnv === 'production' ? 3_000 : 0;
     })(),
+    dbPoolMax: parseIntBound(env.DB_POOL_MAX, DEFAULT_DB_POOL_OPTIONS.max, 2, 100),
+    dbIdleTimeoutMs: parseIntBound(env.DB_IDLE_TIMEOUT_MS, DEFAULT_DB_POOL_OPTIONS.idleTimeoutMillis, 1_000, 300_000),
+    dbConnectionTimeoutMs: parseIntBound(env.DB_CONNECTION_TIMEOUT_MS, DEFAULT_DB_POOL_OPTIONS.connectionTimeoutMillis, 500, 60_000),
+    dbStatementTimeoutMs: parseIntBound(env.DB_STATEMENT_TIMEOUT_MS, DEFAULT_DB_POOL_OPTIONS.statementTimeoutMs, 1_000, 120_000),
+    rateLimitEnabled: env.RATE_LIMIT_ENABLED !== undefined ? parseBool(env.RATE_LIMIT_ENABLED) : nodeEnv === 'production',
+    rateLimitWindowMs: parseIntBound(env.RATE_LIMIT_WINDOW_MS, 60_000, 1_000, 3_600_000),
+    rateLimitMaxRequests: parseIntBound(env.RATE_LIMIT_MAX_REQUESTS, 60, 5, 10_000),
+    rateLimitAuthUserMaxRequests: parseIntBound(env.RATE_LIMIT_AUTH_USER_MAX_REQUESTS, 240, 10, 20_000),
+    rateLimitAuthMaxRequests: parseIntBound(env.RATE_LIMIT_AUTH_MAX_REQUESTS, 20, 2, 1_000),
+    rateLimitDownloadMaxRequests: parseIntBound(env.RATE_LIMIT_DOWNLOAD_MAX_REQUESTS, 6, 1, 500),
+    rateLimitDownloadAuthMaxRequests: parseIntBound(env.RATE_LIMIT_DOWNLOAD_AUTH_MAX_REQUESTS, 15, 2, 1_000),
+    downloadsDir: env.DOWNLOADS_DIR?.trim() ?? '',
+    downloadMaxConcurrent: parseIntBound(env.DOWNLOAD_MAX_CONCURRENT, 6, 1, 100),
+    downloadMaxConcurrentPerIp: parseIntBound(env.DOWNLOAD_MAX_CONCURRENT_PER_IP, 2, 1, 20),
+    downloadMaxBytesPerSec: parseIntBound(env.DOWNLOAD_MAX_BYTES_PER_SEC, 2_097_152, 65_536, 104_857_600),
+    retentionDays: parseIntBound(env.RETENTION_DAYS, 3, 1, 365),
   };
 }
 

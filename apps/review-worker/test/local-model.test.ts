@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createLocalReviewModel, createRemoteReviewModel } from '../src/local-model.js';
+import { createLocalReviewModel, createRemoteReviewModel, validateReviewCoreOrigin } from '../src/local-model.js';
 import { PermanentReviewError } from '../src/worker.js';
 
 const origin = 'http://127.0.0.1:8080';
@@ -145,4 +145,14 @@ it('createRemoteReviewModel posts over HTTPS with Bearer token and rejects non-H
     .toThrow('Invalid review remote model URL');
   expect(() => createRemoteReviewModel({ url: 'https://api.getapi.trade/v1', model: 'm', apiKey: '' }))
     .toThrow('Invalid review model API key');
+});
+
+it('validateReviewCoreOrigin accepts loopback and canonical internal core service only', () => {
+  expect(validateReviewCoreOrigin('http://127.0.0.1:8090')).toBe('http://127.0.0.1:8090');
+  expect(validateReviewCoreOrigin('http://[::1]:8090')).toBe('http://[::1]:8090');
+  expect(validateReviewCoreOrigin('http://core:8090')).toBe('http://core:8090');
+  expect(validateReviewCoreOrigin('http://core')).toBe('http://core');
+  for (const bad of ['https://core:8090', 'http://core.evil.com:8090', 'http://core:65536', 'http://core/path', 'http://node:8080']) {
+    expect(() => validateReviewCoreOrigin(bad)).toThrow('Invalid review loopback URL');
+  }
 });

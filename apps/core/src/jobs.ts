@@ -1,3 +1,5 @@
+import { readdir, rm, rmdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { Logger } from 'pino';
 import type { Db } from './db.js';
 import { loadCoreConfig } from './config.js';
@@ -6,15 +8,149 @@ import { recomputeMedians } from './latency.js';
 import { indexNextDocument, indexNextSemanticDocument } from './documents.js';
 import type { EmbeddingProvider } from './embedding-provider.js';
 import { purgeDeletedHistoryFiles } from './files.js';
+import { isUuid } from './ids.js';
 
 const cfg = loadCoreConfig({});
 const DOCUMENT_INDEX_INTERVAL_MS = 1_000;
 const SEMANTIC_INDEX_INTERVAL_MS = 1_500;
+const RETENTION_INTERVAL_MS = 60 * 60_000;
+export const DEFAULT_RETENTION_DAYS = 3;
+
+export interface RetentionCleanupOptions {
+  retentionDays?: number;
+  filesDir?: string;
+}
+
+export interface RetentionCleanupResult {
+  loginCodesDeleted: number;
+  authHandoffsDeleted: number;
+  latencySamplesDeleted: number;
+  orphanFilesDeleted: number;
+  orphanDirsDeleted: number;
+}
 
 /** Deletes expired login codes; returns how many. */
 export async function runCleanup(db: Db, now: Date): Promise<number> {
   const { rowCount } = await db.query('delete from login_codes where expires_at <= $1', [now]);
   return rowCount ?? 0;
+}
+
+/**
+ * Deletes only technical garbage older than `retentionDays` (default 3 days):
+ * - expired `login_codes`
+ * - expired `desktop_auth_handoffs`
+ * - old technical `latency_samples`
+ * - orphaned files in `filesDir` that have no corresponding row in `files`
+ *
+ * Never touches user documents, contexts, meetings, meeting_events, or evidence_reviews.
+ */
+export async function runRetentionCleanup(
+  db: Pick<Db, 'query'>,
+  now: Date,
+  options?: RetentionCleanupOptions,
+): Promise<RetentionCleanupResult> {
+  const days = Math.max(1, Math.floor(options?.retentionDays ?? DEFAULT_RETENTION_DAYS));
+  const cutoff = new Date(now.getTime() - days * 86_400_000);
+
+  const loginRes = await db.query('delete from login_codes where expires_at <= $1', [now]);
+  const handoffRes = await db.query('delete from desktop_auth_handoffs where expires_at <= $1', [cutoff]);
+  const latencyRes = await db.query('delete from latency_samples where at < $1', [cutoff]);
+
+  let orphanFilesDeleted = 0;
+  let orphanDirsDeleted = 0;
+
+  if (options?.filesDir) {
+    const cleaned = await purgeOrphanFiles(db, options.filesDir, cutoff.getTime());
+    orphanFilesDeleted = cleaned.orphanFilesDeleted;
+    orphanDirsDeleted = cleaned.orphanDirsDeleted;
+  }
+
+  return {
+    loginCodesDeleted: loginRes.rowCount ?? 0,
+    authHandoffsDeleted: handoffRes.rowCount ?? 0,
+    latencySamplesDeleted: latencyRes.rowCount ?? 0,
+    orphanFilesDeleted,
+    orphanDirsDeleted,
+  };
+}
+
+async function purgeOrphanFiles(
+  db: Pick<Db, 'query'>,
+  filesDir: string,
+  cutoffMs: number,
+): Promise<{ orphanFilesDeleted: number; orphanDirsDeleted: number }> {
+  let orphanFilesDeleted = 0;
+  let orphanDirsDeleted = 0;
+
+  let topEntries;
+  try {
+    topEntries = await readdir(filesDir, { withFileTypes: true });
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { orphanFilesDeleted, orphanDirsDeleted };
+    }
+    throw err;
+  }
+
+  for (const entry of topEntries) {
+    if (!entry.isDirectory() || !isUuid(entry.name)) continue;
+    const meetingDir = join(filesDir, entry.name);
+    let children;
+    try {
+      children = await readdir(meetingDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const oldKeys: { key: string; fullPath: string }[] = [];
+    for (const child of children) {
+      if (!child.isFile()) continue;
+      const fullPath = join(meetingDir, child.name);
+      try {
+        const info = await stat(fullPath);
+        if (info.mtimeMs < cutoffMs) {
+          oldKeys.push({ key: `${entry.name}/${child.name}`, fullPath });
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    if (oldKeys.length > 0) {
+      const { rows } = await db.query<{ key: string }>(
+        'select key from files where key = any($1::text[])',
+        [oldKeys.map((item) => item.key)],
+      );
+      const tracked = new Set(rows.map((row) => row.key));
+      for (const item of oldKeys) {
+        if (tracked.has(item.key)) continue;
+        await rm(item.fullPath, { force: true });
+        orphanFilesDeleted += 1;
+      }
+    }
+
+    // Remove empty UUID directory only if it is older than cutoff and has no tracked rows.
+    try {
+      const remaining = await readdir(meetingDir);
+      if (remaining.length === 0) {
+        const dirInfo = await stat(meetingDir);
+        if (dirInfo.mtimeMs < cutoffMs) {
+          const { rows } = await db.query<{ key: string }>(
+            'select key from files where meeting_id = $1 limit 1',
+            [entry.name],
+          );
+          if (rows.length === 0) {
+            await rmdir(meetingDir);
+            orphanDirsDeleted += 1;
+          }
+        }
+      }
+    } catch {
+      // Ignore races with concurrent uploads/deletes.
+    }
+  }
+
+  return { orphanFilesDeleted, orphanDirsDeleted };
 }
 
 /** Closes active meetings silent for the configured time (reason silence); returns how many. */
@@ -30,6 +166,7 @@ export interface StartJobsOptions {
   db: Db;
   log: Logger;
   filesDir?: string;
+  retentionDays?: number;
   embeddingProvider?: EmbeddingProvider;
   semanticIndexIntervalMs?: number;
 }
@@ -39,8 +176,10 @@ export function startJobs(a: StartJobsOptions): { stop(): Promise<void> } {
   const stop = new AbortController();
   const active = new Map<string, Promise<void>>();
   const provider = a.embeddingProvider?.enabled ? a.embeddingProvider : undefined;
+  const retentionDays = a.retentionDays ?? cfg.retentionDays;
   const jobs: [string, number, (db: Db, now: Date) => Promise<unknown>][] = [
     ['cleanup', 10 * 60_000, runCleanup],
+    ['retention', RETENTION_INTERVAL_MS, (db, now) => runRetentionCleanup(db, now, { retentionDays, filesDir: a.filesDir })],
     ['silence', 5 * 60_000, runSilenceClose],
     ['medians', 10 * 60_000, runMedians],
     [
