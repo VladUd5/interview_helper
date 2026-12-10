@@ -50,6 +50,10 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Install ripgrep for offline deploy checks
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends ripgrep
       - run: npm ci
       - run: bash deploy/test/beta-edge.sh
       - run: bash deploy/test/health-alert.sh
@@ -66,8 +70,8 @@ jobs:
           workspaces: apps/desktop
       - name: Install Linux Tauri system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
