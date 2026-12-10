@@ -198,13 +198,19 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
     a.hooks.onRequest(m, index);
     let first = false;
     let usage: { in: number; out: number } | null = null;
+    const attempt = new AbortController();
+    const signal = AbortSignal.any([a.signal, attempt.signal]);
+    const firstTimer = m.firstTokenDeadlineMs > 0
+      ? setTimeout(() => attempt.abort(new FirstTokenTimeout()), m.firstTokenDeadlineMs)
+      : undefined;
     try {
       const request = {
         model: m.model, reasoning: m.reasoning, system: a.body.system, messages: a.body.messages,
-        maxTokens: a.body.maxTokens, signal: a.signal,
+        maxTokens: a.body.maxTokens, signal,
       };
       if (a.answerSections) {
         const sections = await a.answerSections(request);
+        if (firstTimer) clearTimeout(firstTimer);
         if (a.signal.aborted || a.canServe?.() === false) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
         first = true;
         a.hooks.onFirst(m, index);
@@ -215,7 +221,11 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
       } else {
         for await (const ev of a.providers(m.provider).stream(request)) {
           if (ev.type === 'delta') {
-            if (!first) { first = true; a.hooks.onFirst(m, index); }
+            if (!first) {
+              first = true;
+              if (firstTimer) clearTimeout(firstTimer);
+              a.hooks.onFirst(m, index);
+            }
             a.hooks.onDelta(ev.text, 'detail');
           } else usage = { in: ev.in, out: ev.out };
         }
@@ -225,6 +235,9 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
       if (first) return { outcome: 'cut', model: m.key, fallbackIndex: index, usage: null };
       a.hooks.onFailure?.(m, index, err);
       continue;
+    } finally {
+      if (firstTimer) clearTimeout(firstTimer);
+      attempt.abort();
     }
     if (a.signal.aborted) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
     if (first) return { outcome: 'done', model: m.key, fallbackIndex: index, usage };

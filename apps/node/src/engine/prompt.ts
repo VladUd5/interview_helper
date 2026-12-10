@@ -46,10 +46,16 @@ function transcriptSection(items: TranscriptItem[], limit: number): string {
   return taken.map((t) => `${t.lane === 'them' ? 'Собеседник' : 'Я'}: ${t.text}`).join('\n');
 }
 
+const MAX_QA_QUESTION_CHARS = 1000;
+
 function qaSection(qa: QaPair[], pairs: number, answerChars: number): string {
   if (pairs <= 0) return '';
   return qa.slice(-pairs)
-    .map((p) => `В: ${p.question}\nО: ${p.answer.length > answerChars ? `${p.answer.slice(0, answerChars)}…` : p.answer}`)
+    .map((p) => {
+      const q = p.question.length > MAX_QA_QUESTION_CHARS ? `${p.question.slice(0, MAX_QA_QUESTION_CHARS)}…` : p.question;
+      const a = p.answer.length > answerChars ? `${p.answer.slice(0, answerChars)}…` : p.answer;
+      return `В: ${q}\nО: ${a}`;
+    })
     .join('\n');
 }
 

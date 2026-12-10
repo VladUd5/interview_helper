@@ -548,7 +548,11 @@ export class MeetingEngine {
 
   /** The meeting in memory, or one restored from the core; concurrent calls for one meeting share one core call. */
   private async resume(meetingId: string, userId: string): Promise<MeetingRec> {
-    if (this.meetings.has(meetingId)) return this.get(meetingId, userId);
+    if (this.meetings.has(meetingId)) {
+      const existing = this.get(meetingId, userId);
+      if (existing.session) throw new CoreError('not_resumable');
+      return existing;
+    }
     this.checkRunning();
     let pending = this.resuming.get(meetingId);
     if (!pending) {
@@ -560,13 +564,28 @@ export class MeetingEngine {
     if (snapshot.userId !== userId) throw new EngineError('session_not_active');
     if (!this.acceptsSpeech(snapshot)) throw new EngineError('restarting', 'Распознавание речи недоступно для выбранного профиля');
     const other = this.byUser.get(userId);
-    if (!this.meetings.has(meetingId) && this.meetings.size - (other && other !== meetingId ? 1 : 0) >= this.deps.config.maxMeetings) {
-      throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
+    if (!this.meetings.has(meetingId)) {
+      if (this.meetings.size - (other && other !== meetingId ? 1 : 0) >= this.deps.config.maxMeetings) {
+        throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
+      }
+      if (!this.hasSpeechCapacityFor(other && other !== meetingId ? other : undefined)) {
+        throw new EngineError('limit', 'Достигнут предел подключений распознавания речи на сервере (limit)');
+      }
     }
     while (this.byUser.has(userId) && this.byUser.get(userId) !== meetingId) await this.closeActiveMeeting(userId);
     this.checkRunning();
     // another caller of the same meeting may have registered it while this one waited
-    if (this.meetings.has(meetingId)) return this.get(meetingId, userId);
+    if (this.meetings.has(meetingId)) {
+      const existing = this.get(meetingId, userId);
+      if (existing.session) throw new CoreError('not_resumable');
+      return existing;
+    }
+    if (this.meetings.size >= this.deps.config.maxMeetings) {
+      throw new EngineError('limit', 'Достигнут предел встреч на сервере (limit)');
+    }
+    if (!this.hasSpeechCapacityFor()) {
+      throw new EngineError('limit', 'Достигнут предел подключений распознавания речи на сервере (limit)');
+    }
     const rec = this.register(snapshot, autoAnswerFrom(events), events);
     this.service(meetingId, 'lane_reconnect', { reason: 'node_restart' });
     this.deps.log.info({ meetingId, userId }, 'meeting restored');

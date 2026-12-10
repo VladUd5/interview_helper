@@ -53,7 +53,7 @@ class DeepgramStream implements SpeechStream {
     this.ws = new WebSocket(`${a.url ?? DEFAULT_URL}?${q.toString()}`, { headers: { Authorization: `Token ${a.apiKey}` }, handshakeTimeout: a.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS });
     this.ws.on('open', () => this.onOpen());
     this.ws.on('message', (d, isBinary) => { this.awaitingSince = null; if (!isBinary) this.onMessage(d.toString()); });
-    this.ws.on('error', (e) => this.finish(this.closing ? undefined : new Error(`Deepgram connection failed ${(e as NodeJS.ErrnoException).code ?? e.message}`)));
+    this.ws.on('error', (e) => this.finish(this.closing ? undefined : this.safeError(e)));
     this.ws.on('close', (code) => this.finish(this.closing ? undefined : new Error(`Deepgram connection closed with code ${code}`)));
     this.timer = setInterval(() => this.keepAlive(), KEEPALIVE_CHECK_MS);
     this.timer.unref();
@@ -150,6 +150,12 @@ class DeepgramStream implements SpeechStream {
       }
     }
     if (m.speech_final) this.o.onSignal({ kind: 'pause' });
+  }
+
+  private safeError(error: Error): Error {
+    const code = (error as NodeJS.ErrnoException).code;
+    const status = (error as Error & { statusCode?: number }).statusCode;
+    return new Error(`Deepgram connection failed${status ? ` (HTTP ${status})` : code ? ` (${code})` : ''}`);
   }
 
   private finish(error?: Error): void {

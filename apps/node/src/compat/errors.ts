@@ -53,6 +53,9 @@ export function toGrpcError(err: unknown): grpc.ServiceError {
     return err as grpc.ServiceError; // already a grpc error raised by a handler
   }
   const unexpected = err instanceof Error ? err : new Error(String(err));
-  errorLog.warn({ errName: unexpected.name, stack: unexpected.stack }, 'unexpected error in handler');
+  const errCode = typeof (err as { code?: unknown } | null)?.code === 'string'
+    ? (err as { code: string }).code
+    : undefined;
+  errorLog.warn({ errName: unexpected.name, ...(errCode ? { errCode } : {}) }, 'unexpected error in handler');
   return grpcError(grpc.status.INTERNAL, 'Внутренняя ошибка');
 }

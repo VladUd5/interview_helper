@@ -60,8 +60,13 @@ describe('generate', () => {
   });
   it('отмена обрывает запрос', async () => {
     fake.behaviors['smart-model'] = { hang: true };
-    const p = run(); await vi.advanceTimersByTimeAsync(100); ac.abort();
-    expect((await p).result.outcome).toBe('aborted'); expect(fake.calls[0]?.aborted).toBe(true);
+    const p = generate({
+      choice, body: { system: 's', messages: [{ role: 'user', parts: [{ type: 'text', text: 'q' }] }] },
+      providers: () => fake, signal: ac.signal, raceOnDeadline: false,
+      hooks: { onRequest: () => {}, onFirst: () => {}, onDelta: () => {} },
+    });
+    await vi.advanceTimersByTimeAsync(100); ac.abort();
+    expect((await p).outcome).toBe('aborted'); expect(fake.calls[0]?.aborted).toBe(true);
   });
   it('отмена до начала — aborted без запросов', async () => {
     ac.abort();
@@ -82,8 +87,15 @@ describe('generate', () => {
   });
   it('onFailure не вызывается при отмене и при обрыве после первых слов', async () => {
     fake.behaviors['smart-model'] = { hang: true };
-    const p = run(); await vi.advanceTimersByTimeAsync(100); ac.abort();
-    expect((await p).failures).toEqual([]);
+    const failures: [string, number, string][] = [];
+    const p = generate({
+      choice, body: { system: 's', messages: [{ role: 'user', parts: [{ type: 'text', text: 'q' }] }] },
+      providers: () => fake, signal: ac.signal, raceOnDeadline: false,
+      hooks: { onRequest: () => {}, onFirst: () => {}, onDelta: () => {}, onFailure: (m, i, err) => failures.push([m.key, i, (err as Error).constructor.name]) },
+    });
+    await vi.advanceTimersByTimeAsync(100); ac.abort();
+    await p;
+    expect(failures).toEqual([]);
     ac = new AbortController(); fake.behaviors['smart-model'] = { text: 'раз два три', failAfterChars: 4 };
     expect((await run()).failures).toEqual([]);
   });

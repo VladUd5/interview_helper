@@ -36,14 +36,15 @@ describe('EngineError mapping', () => {
     const rs = toGrpcError(new EngineError('restarting'));
     expect([rs.code, rs.details]).toEqual([14, 'Сервер перезапускается']);
   });
-  it('непредвиденная ошибка идёт в журнал с именем и стеком и становится кодом 13', () => {
+  it('непредвиденная ошибка идёт в журнал только с именем (без стека и сообщения) и становится кодом 13', () => {
     const lines: Record<string, any>[] = [];
     setErrorLogger(pino({ level: 'info' }, new Writable({ write(c, _e, cb) { lines.push(JSON.parse(String(c))); cb(); } })));
     try {
       expect(toGrpcError(new TypeError('boom')).code).toBe(13);
       expect(lines).toHaveLength(1);
       expect(lines[0]).toMatchObject({ level: 40, errName: 'TypeError' });
-      expect(lines[0]!.stack).toContain('boom');
+      expect(lines[0]!.stack).toBeUndefined();
+      expect(JSON.stringify(lines[0])).not.toContain('boom');
       toGrpcError(new EngineError('limit'));
       expect(lines).toHaveLength(1);
     } finally {

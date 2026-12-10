@@ -136,6 +136,10 @@ export class CheckGate {
       guarded(onSettled);
     }).catch((err: unknown) => {
       this.log?.warn({ error: err instanceof Error ? err.constructor.name : typeof err }, 'model check failed');
+      if (check.settled) return;
+      check.settled = true;
+      if (this.cur === check) this.cur = null;
+      guarded(onSettled);
     });
   }
 
