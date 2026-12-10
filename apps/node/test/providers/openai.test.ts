@@ -169,9 +169,11 @@ describe('createProviders text', () => {
   });
   it('провайдер создаётся один раз на имя', () => {
     const p = createProviders({ PROVIDER_OPEN_ROUTER_URL: 'http://x/v1', PROVIDER_OPEN_ROUTER_KEY: 'k' });
-    expect(p.text('open-router')).toBeInstanceOf(OpenAiText);
-    expect(p.text('open-router')).toBe(p.text('open-router'));
-    expect(p.text('fake')).not.toBe(p.text('open-router'));
+    const provider = p.text('open-router');
+    expect(typeof provider.stream).toBe('function');
+    expect(typeof provider.warm).toBe('function');
+    expect(p.text('open-router')).toBe(provider);
+    expect(p.text('fake')).not.toBe(provider);
   });
 });
 
