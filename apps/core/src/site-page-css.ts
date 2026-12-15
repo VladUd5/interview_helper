@@ -98,7 +98,7 @@ h1 { font-size: clamp(40px,4.25vw,64px); line-height: 1.1; font-weight: 720; let
   background: radial-gradient(ellipse 66% 85% at 50% 30%,#18243f,#101527 83%);
   box-shadow: 0 27px 75px #0002,0 0 64px #436ab21c,inset 0 1px 0 #6f80b419;
 }
-.mascot { position: absolute; width: clamp(130px,14.4vw,189px); bottom: calc(100% - 15px); right: 3.5%; transform: rotate(7deg); pointer-events: none; filter: drop-shadow(0 10px 22px #309cf938); }
+.mascot { position: absolute; width: clamp(130px,14.4vw,189px); bottom: calc(100% - 15px); right: 3.5%; transform: rotate(7deg); pointer-events: none; image-rendering: pixelated; filter: drop-shadow(0 10px 22px #309cf938); }
 .demo-head { gap: 16px; min-height: 65px; border-bottom: 1px solid var(--stroke); color: #c4cfe2; font-size: 12px; line-height: 1.4; }
 .lights { display: flex; gap: 8px; }
 .lights i { width: 10px; height: 10px; }
