@@ -99,8 +99,8 @@ check_external() {
     return
   fi
   # Ignore curlrc and proxies: verify the public endpoint itself with standard TLS validation.
-  if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 5 --max-time 15 \
-      --output /dev/null --write-out '%{http_code}' "https://$ip/api/v1/audio/capabilities" 2>/dev/null) ||
+  if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 10 --max-time 20 \
+      --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}' "https://$ip/api/v1/audio/capabilities" 2>/dev/null) ||
      [[ $status != 200 ]]; then
     alert https-unavailable 'The public beta HTTPS capabilities endpoint did not return HTTP 200 over trusted TLS.'
   fi
@@ -112,8 +112,8 @@ check_external() {
     alert tls-expiring 'The public beta TLS certificate expires in less than 48 hours.'
   fi
   if [[ -n $domain ]]; then
-    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 5 --max-time 15 \
-        --output /dev/null --write-out '%{http_code}' "https://$domain/cabinet/" 2>/dev/null) ||
+    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 10 --max-time 20 \
+        --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}' "https://$domain/cabinet/" 2>/dev/null) ||
        [[ $status != 200 ]]; then
       alert domain-https-unavailable "The domain endpoint https://${domain}/cabinet/ did not return HTTP 200."
     fi
