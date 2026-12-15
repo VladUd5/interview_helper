@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CoreError } from '@ia/shared';
 import type { PoolClient } from 'pg';
 import type { Db } from './db.js';
+import { requireEntitlement } from './entitlements.js';
 import { isUuid } from './ids.js';
 import {
   collectReferencedEventIds,
@@ -61,6 +62,12 @@ import {
   reconstructChunkSegments,
   reconstructReferencedCoveredSegments,
 } from './evidence-review-chunks.js';
+import {
+  COMMERCIAL_REVIEW_MAX_CHUNKS, commercialReview, hasReviewDispatch, hasReviewUsage,
+  lockReviewOwner, reserveReviewRun, reviewCandidateGuard, type EvidenceReviewWorkerIdentity,
+} from './review-usage.js';
+
+export { authorizeEvidenceReviewCall, evidenceReviewWorkerClaimSchema } from './review-usage.js';
 
 export {
   REVIEW_VERSION_V1,
@@ -138,7 +145,7 @@ async function transaction<T>(db: Db, run: (client: PoolClient) => Promise<T>): 
 async function ownerState(db: QueryDb, a: Scope): Promise<OwnerStateRow> {
   const { rows: [row] } = await db.query<OwnerStateRow>(
     `select m.state, m.ended_at::text as closed_at, m.evidence_revision::text as revision,
-       j.state as job_state, j.review_version, j.processing_stage,
+       j.state as job_state, j.review_version, j.processing_stage, j.usage_id,
        j.total_eligible_events, j.excluded_events, j.planned_chunks, j.completed_chunks,
        j.covered_events, j.covered_segments, j.total_segments, j.max_chunks_budget,
        j.failure_code,
@@ -288,7 +295,20 @@ export async function readEvidenceReview(
   enabled: boolean,
   options?: ReadEvidenceReviewOptions,
 ): Promise<ReviewStatus> {
-  return publicState(db, await ownerState(db, a), enabled, options);
+  const row = await ownerState(db, a);
+  if (commercialReview(db) && row.current && row.job_state === 'pending') {
+    const { rowCount } = await db.query(
+      `select 1 from usage_reservations r join access_grants g on g.id=r.grant_id
+         where r.id=$1 and r.user_id=$2 and r.state='settled'
+           and g.revoked_at is null and g.starts_at<=clock_timestamp() and g.ends_at>clock_timestamp()`,
+      [row.usage_id, a.userId],
+    );
+    if (!rowCount) {
+      row.job_state = 'failed';
+      row.failure_code = 'access_denied';
+    }
+  }
+  return publicState(db, row, enabled, options);
 }
 
 /** Read paginated validated per-chunk details for a v2 review (so early sections are never lost to global caps). */
@@ -350,6 +370,13 @@ export async function readEvidenceReviewChunks(
   };
 }
 
+async function flagUnfundedReview(db: Db, client: QueryDb, row: OwnerStateRow, userId: string): Promise<void> {
+  if (row.current && row.job_state === 'pending' && !(await hasReviewUsage(db, client, userId, row.usage_id))) {
+    row.job_state = 'failed';
+    row.failure_code = 'access_denied';
+  }
+}
+
 export async function requestEvidenceReview(
   db: Db,
   a: Scope,
@@ -359,21 +386,26 @@ export async function requestEvidenceReview(
   // Preserve exact legacy v1 behavior when called with the 3-argument signature.
   if (!options || options.version === REVIEW_VERSION_V1) {
     return transaction(db, async (client) => {
+      await lockReviewOwner(db, client, a.meetingId);
       await client.query('select id from meetings where id = $1 and user_id = $2 for update', [a.meetingId, a.userId]);
       const row = await ownerState(client, a);
+      await flagUnfundedReview(db, client, row, a.userId);
       const status = await publicState(client, row, enabled);
       if (!enabled || status.state === 'ready' || status.state === 'pending' || status.state === 'not_applicable') return status;
+      await requireEntitlement(db, client, a.userId);
       if (!(await sourceV1(client, a.meetingId)).events.length) return { state: 'empty' };
+      const usageId = await reserveReviewRun(db, client, a.userId,
+        row.current && row.review_version === REVIEW_VERSION_V1 ? row.usage_id : null);
       await client.query('delete from evidence_review_chunks where meeting_id = $1', [a.meetingId]);
       await client.query(
-        `insert into evidence_review_jobs (meeting_id, closed_at, input_revision, state, review_version, processing_stage)
-         values ($1, $2, $3, 'pending', 1, 'legacy') on conflict (meeting_id) do update
+        `insert into evidence_review_jobs (meeting_id, closed_at, input_revision, state, review_version, processing_stage, usage_id)
+         values ($1, $2, $3, 'pending', 1, 'legacy', $4) on conflict (meeting_id) do update
          set closed_at = excluded.closed_at, input_revision = excluded.input_revision, state = 'pending',
-             review_version = 1, processing_stage = 'legacy',
+             review_version = 1, processing_stage = 'legacy', usage_id = excluded.usage_id,
              attempts = 0, available_at = clock_timestamp(), lease_token = null, lease_until = null,
              result = null, failure_code = null, total_eligible_events = 0, excluded_events = 0,
              planned_chunks = 0, completed_chunks = 0, covered_events = 0, covered_segments = 0, total_segments = 0`,
-        [a.meetingId, row.closed_at, row.revision],
+        [a.meetingId, row.closed_at, row.revision, usageId],
       );
       return { state: 'pending' };
     });
@@ -381,11 +413,13 @@ export async function requestEvidenceReview(
 
   // Review v2 flow.
   return transaction(db, async (client) => {
+    await lockReviewOwner(db, client, a.meetingId);
     await client.query('select id from meetings where id = $1 and user_id = $2 for update', [a.meetingId, a.userId]);
     const row = await ownerState(client, a);
     if (row.state !== 'closed') return { state: 'not_applicable' };
     if (!enabled) return { state: 'unavailable' };
 
+    await flagUnfundedReview(db, client, row, a.userId);
     const isCurrentV2 = row.current && row.review_version === REVIEW_VERSION_V2;
     const isActivePendingV2 = isCurrentV2 && row.job_state === 'pending' && !row.expired && !row.has_failed_chunk;
     if (isActivePendingV2) {
@@ -397,6 +431,8 @@ export async function requestEvidenceReview(
     if (isCurrentV2 && row.job_state === 'partial' && !options.continuePartial && row.result) {
       return row.result;
     }
+
+    await requireEntitlement(db, client, a.userId);
 
     // Worker availability check (required by default for v2 new/continued requests).
     const requireWorkerOnline = options.requireWorkerOnline !== false;
@@ -421,36 +457,39 @@ export async function requestEvidenceReview(
       }
     }
 
+    const maxBudget = commercialReview(db) ? COMMERCIAL_REVIEW_MAX_CHUNKS : MAX_CHUNKS_BUDGET_LIMIT;
     const requestedBudget = Math.max(
       1,
-      Math.min(MAX_CHUNKS_BUDGET_LIMIT, Math.floor(options.maxChunksBudget ?? DEFAULT_MAX_CHUNKS_BUDGET)),
+      Math.min(maxBudget, Math.floor(options.maxChunksBudget ?? DEFAULT_MAX_CHUNKS_BUDGET)),
     );
 
     // Case A: User-controlled continuation of a partial v2 review without losing completed chunks.
     if (isCurrentV2 && row.job_state === 'partial' && options.continuePartial) {
       const addChunks = Math.max(
         1,
-        Math.min(MAX_CHUNKS_BUDGET_LIMIT, Math.floor(options.additionalChunks ?? requestedBudget)),
+        Math.min(maxBudget, Math.floor(options.additionalChunks ?? requestedBudget)),
       );
       const currentBudget = row.max_chunks_budget ?? DEFAULT_MAX_CHUNKS_BUDGET;
       const plannedChunks = row.planned_chunks ?? 0;
-      const nextBudget = Math.min(plannedChunks, Math.min(MAX_CHUNKS_BUDGET_LIMIT, currentBudget + addChunks));
+      const nextBudget = Math.min(plannedChunks, Math.min(maxBudget, currentBudget + addChunks));
       if (nextBudget <= currentBudget && row.result) {
         return row.result;
       }
 
+      const usageId = await reserveReviewRun(db, client, a.userId);
       await client.query(
         `update evidence_review_jobs
          set state = 'pending',
              processing_stage = 'chunking',
              max_chunks_budget = $2,
+             usage_id = $3,
              attempts = 0,
              available_at = clock_timestamp(),
              lease_token = null,
              lease_until = null,
              failure_code = null
          where meeting_id = $1`,
-        [a.meetingId, nextBudget],
+        [a.meetingId, nextBudget, usageId],
       );
       return publicState(client, await ownerState(client, a), enabled, {
         heartbeatTtlSeconds: options.heartbeatTtlSeconds,
@@ -466,7 +505,10 @@ export async function requestEvidenceReview(
         [a.meetingId, row.closed_at, row.revision],
       );
       if ((chunkMeta?.cnt ?? 0) > 0) {
-        const effectiveBudget = Math.max(row.max_chunks_budget ?? DEFAULT_MAX_CHUNKS_BUDGET, requestedBudget);
+        const effectiveBudget = commercialReview(db)
+          ? Math.min(maxBudget, row.max_chunks_budget ?? requestedBudget)
+          : Math.max(row.max_chunks_budget ?? DEFAULT_MAX_CHUNKS_BUDGET, requestedBudget);
+        const usageId = await reserveReviewRun(db, client, a.userId, row.usage_id);
         await client.query(
           `update evidence_review_chunks
            set state = 'pending',
@@ -484,13 +526,14 @@ export async function requestEvidenceReview(
            set state = 'pending',
                processing_stage = case when completed_chunks > 0 then 'chunking' else 'queued' end,
                max_chunks_budget = $2,
+               usage_id = $3,
                attempts = 0,
                available_at = clock_timestamp(),
                lease_token = null,
                lease_until = null,
                failure_code = null
            where meeting_id = $1`,
-          [a.meetingId, effectiveBudget],
+          [a.meetingId, effectiveBudget, usageId],
         );
         return publicState(client, await ownerState(client, a), enabled, {
           heartbeatTtlSeconds: options.heartbeatTtlSeconds,
@@ -504,15 +547,16 @@ export async function requestEvidenceReview(
       return { state: 'empty', excludedEvents: plan.excludedEvents };
     }
 
+    const usageId = await reserveReviewRun(db, client, a.userId);
     await client.query('delete from evidence_review_chunks where meeting_id = $1', [a.meetingId]);
     await client.query(
       `insert into evidence_review_jobs (
          meeting_id, closed_at, input_revision, state, review_version, processing_stage,
          total_eligible_events, excluded_events, planned_chunks, completed_chunks,
          covered_events, covered_segments, total_segments, max_chunks_budget,
-         attempts, available_at, lease_token, lease_until, result, failure_code
+         attempts, available_at, lease_token, lease_until, result, failure_code, usage_id
        )
-       values ($1, $2, $3, 'pending', 2, 'queued', $4, $5, $6, 0, 0, 0, $7, $8, 0, clock_timestamp(), null, null, null, null)
+       values ($1, $2, $3, 'pending', 2, 'queued', $4, $5, $6, 0, 0, 0, $7, $8, 0, clock_timestamp(), null, null, null, null, $9)
        on conflict (meeting_id) do update
          set closed_at = excluded.closed_at,
              input_revision = excluded.input_revision,
@@ -527,6 +571,7 @@ export async function requestEvidenceReview(
              covered_segments = 0,
              total_segments = excluded.total_segments,
              max_chunks_budget = excluded.max_chunks_budget,
+             usage_id = excluded.usage_id,
              attempts = 0,
              available_at = clock_timestamp(),
              lease_token = null,
@@ -542,6 +587,7 @@ export async function requestEvidenceReview(
         plan.chunks.length,
         plan.totalSegments,
         requestedBudget,
+        usageId,
       ],
     );
 
@@ -617,19 +663,22 @@ export function continueEvidenceReview(
 }
 
 /** Legacy v1 worker claim: MUST NOT claim v2 jobs or chunks. */
-export async function claimEvidenceReview(db: Db) {
+export async function claimEvidenceReview(db: Db, identity?: EvidenceReviewWorkerIdentity) {
+  const commercial = commercialReview(db);
+  const guard = reviewCandidateGuard(db, identity, 3);
   return transaction(db, async (client) => {
     const { rows: [job] } = await client.query<{ meetingId: string; closureId: string; inputRevision: string }>(
       `select m.id as "meetingId", j.closed_at::text as "closureId", j.input_revision::text as "inputRevision"
        from evidence_review_jobs j join meetings m on m.id = j.meeting_id
-       join users u on u.id = m.user_id join allowed_emails ae on ae.email = u.email
+       join users u on u.id = m.user_id left join allowed_emails ae on ae.email = u.email
        where m.state = 'closed' and m.ended_at = j.closed_at and m.evidence_revision = j.input_revision
          and j.review_version = 1
          and j.state = 'pending' and j.available_at <= clock_timestamp() and j.attempts < $1
          and (j.lease_until is null or j.lease_until <= clock_timestamp())
          and greatest(m.ended_at, m.last_event_at) <= clock_timestamp() - $2::int * interval '1 second'
-       order by j.available_at, m.id limit 1 for update of m skip locked`,
-      [MAX_ATTEMPTS, QUIET_SECONDS],
+       ${guard.sql}
+       order by j.available_at, m.id limit 1 ${commercial ? 'for no key update of u' : 'for update of m'} skip locked`,
+      [MAX_ATTEMPTS, QUIET_SECONDS, ...guard.params],
     );
     if (!job) return { job: null };
     const token = randomUUID();
@@ -644,7 +693,7 @@ export async function claimEvidenceReview(db: Db) {
       [job.meetingId, token, LEASE_SECONDS, MAX_ATTEMPTS, job.inputRevision],
     );
     if (!lease.rowCount) return { job: null };
-    return { job: { ...job, token, reviewVersion: REVIEW_VERSION_V1, ...await sourceV1(client, job.meetingId) } };
+    return { job: { ...job, token, ...(commercial ? { authorizationRequired: true as const } : {}), reviewVersion: REVIEW_VERSION_V1, ...await sourceV1(client, job.meetingId) } };
   });
 }
 
@@ -655,19 +704,24 @@ type FinishV1 = { meetingId: string; token: string } & (
 /** Legacy v1 worker finish: scoped strictly to review_version = 1. */
 export async function finishEvidenceReview(db: Db, a: FinishV1): Promise<{ accepted: boolean }> {
   return transaction(db, async (client) => {
+    const owner = await lockReviewOwner(db, client, a.meetingId);
     await client.query('select id from meetings where id = $1 for update', [a.meetingId]);
-    const { rows: [job] } = await client.query<{ closureId: string; inputRevision: string; attempts: number }>(
-      `select j.closed_at::text as "closureId", j.input_revision::text as "inputRevision", j.attempts
+    const { rows: [job] } = await client.query<{ closureId: string; inputRevision: string; attempts: number; usage_id: string | null }>(
+      `select j.usage_id, j.closed_at::text as "closureId", j.input_revision::text as "inputRevision", j.attempts
        from evidence_review_jobs j join meetings m on m.id = j.meeting_id
-       join users u on u.id = m.user_id join allowed_emails ae on ae.email = u.email
-       where m.id = $1 and m.state = 'closed' and m.ended_at = j.closed_at and m.evidence_revision = j.input_revision
+       join users u on u.id = m.user_id left join allowed_emails ae on ae.email = u.email
+       where ($3::boolean or ae.email is not null) and m.id = $1 and m.state = 'closed' and m.ended_at = j.closed_at and m.evidence_revision = j.input_revision
          and j.review_version = 1
          and j.state = 'pending' and j.lease_token = $2 and j.lease_until > clock_timestamp()`,
-      [a.meetingId, a.token],
+      [a.meetingId, a.token, commercialReview(db)],
     );
-    if (!job) return { accepted: false };
+    if (!job || (commercialReview(db) && (!owner || !(await hasReviewUsage(db, client, owner, job.usage_id))))) {
+      return { accepted: false };
+    }
     let result: ReadyV1 | null = null;
     if (a.outcome === 'completed') {
+      if (commercialReview(db) && job.usage_id && !(await hasReviewDispatch(client, job.usage_id, a.token))) return { accepted: false };
+
       const { events, coverage } = await sourceV1(client, a.meetingId);
       const items = validateReviewItems(a.items, events);
       if (items) {
@@ -696,8 +750,11 @@ export async function finishEvidenceReview(db: Db, a: FinishV1): Promise<{ accep
 /** Review v2 worker claim: claims either next pending/expired chunk within budget, or final synthesis. */
 export async function claimEvidenceReviewV2(
   db: Db,
-  options?: ClaimEvidenceReviewV2Options,
+  options?: ClaimEvidenceReviewV2Options & { identity?: EvidenceReviewWorkerIdentity },
 ): Promise<{ job: ClaimedJobV2 | null }> {
+  const commercial = commercialReview(db);
+  const guard = reviewCandidateGuard(db, options?.identity, 3);
+  const authorization = commercial ? { authorizationRequired: true as const } : {};
   const quietSeconds = Math.max(0, Math.floor(options?.quietSeconds ?? QUIET_SECONDS));
   return transaction(db, async (client) => {
     // 1. Try claiming next eligible chunk within budget (including expired processing leases).
@@ -733,7 +790,7 @@ export async function claimEvidenceReviewV2(
        join evidence_review_jobs j on j.meeting_id = c.meeting_id
        join meetings m on m.id = j.meeting_id
        join users u on u.id = m.user_id
-       join allowed_emails ae on ae.email = u.email
+       left join allowed_emails ae on ae.email = u.email
        where m.state = 'closed'
          and m.ended_at = j.closed_at
          and m.evidence_revision = j.input_revision
@@ -758,10 +815,11 @@ export async function claimEvidenceReviewV2(
              and (f.state = 'failed' or (f.state = 'processing' and f.attempts >= $1 and f.lease_until <= clock_timestamp()))
          )
          and greatest(m.ended_at, m.last_event_at) <= clock_timestamp() - $2::int * interval '1 second'
+       ${guard.sql}
        order by c.available_at asc, c.meeting_id asc, c.ordinal asc
        limit 1
-       for update of c skip locked`,
-      [MAX_ATTEMPTS, quietSeconds],
+       ${commercial ? 'for no key update of u' : 'for update of c'} skip locked`,
+      [MAX_ATTEMPTS, quietSeconds, ...guard.params],
     );
 
     if (chunkCandidate) {
@@ -812,6 +870,7 @@ export async function claimEvidenceReviewV2(
         const segments = await reconstructChunkSegments(client, chunkCandidate.meetingId, chunkCandidate);
         return {
           job: {
+            ...authorization,
             reviewVersion: 2,
             stage: 'chunk',
             meetingId: chunkCandidate.meetingId,
@@ -859,7 +918,7 @@ export async function claimEvidenceReviewV2(
        from evidence_review_jobs j
        join meetings m on m.id = j.meeting_id
        join users u on u.id = m.user_id
-       join allowed_emails ae on ae.email = u.email
+       left join allowed_emails ae on ae.email = u.email
        where m.state = 'closed'
          and m.ended_at = j.closed_at
          and m.evidence_revision = j.input_revision
@@ -888,10 +947,11 @@ export async function claimEvidenceReviewV2(
              and c.ordinal < j.max_chunks_budget
              and c.state = 'ready'
          )
+       ${guard.sql}
        order by j.available_at asc, m.id asc
        limit 1
-       for update of j skip locked`,
-      [MAX_ATTEMPTS, quietSeconds],
+       ${commercial ? 'for no key update of u' : 'for update of j'} skip locked`,
+      [MAX_ATTEMPTS, quietSeconds, ...guard.params],
     );
 
     if (!synthCandidate) return { job: null };
@@ -936,6 +996,7 @@ export async function claimEvidenceReviewV2(
 
     return {
       job: {
+        ...authorization,
         reviewVersion: 2,
         stage: 'synthesis',
         meetingId: synthCandidate.meetingId,
@@ -973,11 +1034,12 @@ export async function finishEvidenceReviewChunk(
 ): Promise<{ accepted: boolean }> {
   const input = finishEvidenceReviewChunkSchema.parse(rawInput);
   return transaction(db, async (client) => {
+    const owner = await lockReviewOwner(db, client, input.meetingId);
     await client.query('select id from meetings where id = $1 for update', [input.meetingId]);
     const { rows: [chunk] } = await client.query<
-      ChunkBoundaryRow & { chunkId: string; attempts: number; closureId: string; inputRevision: string }
+      ChunkBoundaryRow & { chunkId: string; attempts: number; usage_id: string | null; closureId: string; inputRevision: string }
     >(
-      `select c.id as "chunkId", c.ordinal, c.attempts,
+      `select j.usage_id, c.id as "chunkId", c.ordinal, c.attempts,
               j.closed_at::text as "closureId", j.input_revision::text as "inputRevision",
               c.start_at::text, c.start_event_id, c.start_segment_offset,
               c.end_at::text, c.end_event_id, c.end_segment_offset,
@@ -986,8 +1048,8 @@ export async function finishEvidenceReviewChunk(
        join evidence_review_jobs j on j.meeting_id = c.meeting_id
        join meetings m on m.id = j.meeting_id
        join users u on u.id = m.user_id
-       join allowed_emails ae on ae.email = u.email
-       where m.id = $1
+       left join allowed_emails ae on ae.email = u.email
+       where ($6::boolean or ae.email is not null) and m.id = $1
          and m.state = 'closed'
          and m.ended_at = j.closed_at
          and m.evidence_revision = j.input_revision
@@ -1002,11 +1064,15 @@ export async function finishEvidenceReviewChunk(
          and c.state = 'processing'
          and c.lease_token = $5
          and c.lease_until > clock_timestamp()`,
-      [input.meetingId, input.closureId, input.inputRevision, input.ordinal, input.token],
+      [input.meetingId, input.closureId, input.inputRevision, input.ordinal, input.token, commercialReview(db)],
     );
-    if (!chunk) return { accepted: false };
+    if (!chunk || (commercialReview(db) && (!owner || !(await hasReviewUsage(db, client, owner, chunk.usage_id))))) {
+      return { accepted: false };
+    }
 
     if (input.outcome === 'completed') {
+      if (commercialReview(db) && chunk.usage_id && !(await hasReviewDispatch(client, chunk.usage_id, input.token))) return { accepted: false };
+
       const segments = await reconstructChunkSegments(client, input.meetingId, chunk);
       const validated = validateReviewV2Output(input.output, segments);
       if (validated) {
@@ -1107,24 +1173,25 @@ export async function finishEvidenceReviewSynthesis(
 ): Promise<{ accepted: boolean }> {
   const input = finishEvidenceReviewSynthesisSchema.parse(rawInput);
   return transaction(db, async (client) => {
+    const owner = await lockReviewOwner(db, client, input.meetingId);
     await client.query('select id from meetings where id = $1 for update', [input.meetingId]);
     const { rows: [job] } = await client.query<{
       closureId: string;
       inputRevision: string;
-      attempts: number;
+      attempts: number; usage_id: string | null;
       total_eligible_events: number;
       excluded_events: number;
       planned_chunks: number;
       total_segments: number;
       max_chunks_budget: number;
     }>(
-      `select j.closed_at::text as "closureId", j.input_revision::text as "inputRevision", j.attempts,
+      `select j.usage_id, j.closed_at::text as "closureId", j.input_revision::text as "inputRevision", j.attempts,
               j.total_eligible_events, j.excluded_events, j.planned_chunks, j.total_segments, j.max_chunks_budget
        from evidence_review_jobs j
        join meetings m on m.id = j.meeting_id
        join users u on u.id = m.user_id
-       join allowed_emails ae on ae.email = u.email
-       where m.id = $1
+       left join allowed_emails ae on ae.email = u.email
+       where ($5::boolean or ae.email is not null) and m.id = $1
          and m.state = 'closed'
          and m.ended_at = j.closed_at
          and m.evidence_revision = j.input_revision
@@ -1134,9 +1201,11 @@ export async function finishEvidenceReviewSynthesis(
          and j.input_revision::text = $3
          and j.lease_token = $4
          and j.lease_until > clock_timestamp()`,
-      [input.meetingId, input.closureId, input.inputRevision, input.token],
+      [input.meetingId, input.closureId, input.inputRevision, input.token, commercialReview(db)],
     );
-    if (!job) return { accepted: false };
+    if (!job || (commercialReview(db) && (!owner || !(await hasReviewUsage(db, client, owner, job.usage_id))))) {
+      return { accepted: false };
+    }
 
     if (input.outcome === 'completed') {
       const { rows: allChunks } = await client.query<ChunkBoundaryRow>(
@@ -1181,6 +1250,14 @@ export async function finishEvidenceReviewSynthesis(
         return { accepted: fail.rowCount === 1 };
       }
 
+      const hasFindings = (value: ValidatedReviewV2Output | null | undefined) =>
+        value && Object.values(value).some(items => items.length > 0);
+      if (commercialReview(db) && job.usage_id
+          && (hasFindings(validated) || budgetedChunks.some(chunk => hasFindings(chunk.result)))
+          && !(await hasReviewDispatch(client, job.usage_id, input.token))) {
+        return { accepted: false };
+      }
+
       const exact = computeExactCoverage(allChunks);
       const isComplete = exact.completedChunks === job.planned_chunks && exact.coveredSegments === job.total_segments;
       const isPartial = !isComplete;
@@ -1193,7 +1270,7 @@ export async function finishEvidenceReviewSynthesis(
         inputRevision: job.inputRevision,
         reviewVersion: 2,
         legacy: false,
-        canContinue: isPartial && job.max_chunks_budget < MAX_CHUNKS_BUDGET_LIMIT,
+        canContinue: isPartial && job.max_chunks_budget < (commercialReview(db) ? COMMERCIAL_REVIEW_MAX_CHUNKS : MAX_CHUNKS_BUDGET_LIMIT),
         coverage: {
           totalEligibleEvents: job.total_eligible_events,
           coveredEvents: exact.coveredEvents,

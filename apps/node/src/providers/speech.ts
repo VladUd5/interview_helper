@@ -13,7 +13,12 @@ export type SpeechSignal =
   | { kind: 'closed'; error?: Error; billedMs?: number };              // connection closed; optional provider-reported billing duration
 
 /** Audio is PCM 16 kHz mono 16 bit: 32 000 bytes per second. */
-export interface SpeechStream { write(pcm: Buffer): void; close(): void }
+export interface SpeechStream {
+  write(pcm: Buffer): void;
+  close(): void;
+  /** Immediate cutoff for revoked/expired authorization, without sending buffered audio. */
+  abort?(): void;
+}
 
 /** startSec/endSec of a piece are positions in the audio sent over this connection. */
 export interface SpeechOpen { lane: Lane; model: string; language: string; terms: string[]; onSignal(s: SpeechSignal): void }

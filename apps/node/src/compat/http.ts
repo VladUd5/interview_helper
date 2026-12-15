@@ -7,11 +7,15 @@ function wantsPrometheus(query: unknown, accept: string | undefined): boolean {
   return accept.includes('text/plain') || accept.includes('application/openmetrics-text');
 }
 
-export function createHttpServer(a: { health(): object; metrics?(): Metrics }): FastifyInstance {
+export function createHttpServer(a: { health(): object; ready?(): Promise<boolean>; metrics?(): Metrics }): FastifyInstance {
   const app = Fastify({ logger: false });
   // devices/save may carry any body; accept everything as a raw buffer
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
   app.get('/healthz', async () => a.health());
+  if (a.ready) app.get('/readyz', async (_req, reply) => {
+    const ready = await a.ready!();
+    return reply.code(ready ? 200 : 503).send({ ready });
+  });
   if (a.metrics) {
     app.get('/metrics', async (req, reply) => {
       const snapshot = a.metrics!();

@@ -8,12 +8,24 @@ pub enum Status {
     Verified,
     Unsupported,
     Lost,
+    Visible,
 }
 
 #[derive(Clone, Copy, Serialize)]
 pub struct State {
     pub status: Status,
     pub generation: u64,
+}
+
+impl State {
+    pub fn allows_account(self, generation: u64) -> bool {
+        self.generation == generation && matches!(self.status, Status::Verified | Status::Visible)
+    }
+
+    pub fn accept_visible(self, generation: u64) -> Option<Self> {
+        (self.generation == generation && matches!(self.status, Status::Unsupported | Status::Lost))
+            .then(|| Self { status: Status::Visible, generation: self.generation + 1 })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -82,4 +94,27 @@ pub async fn native_action(_window: &WebviewWindow, _action: &'static str) -> bo
 
 pub async fn inspect(window: &WebviewWindow, apply: bool) -> bool {
     native_action(window, if apply { "apply" } else { "check" }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_acknowledgement_never_verifies_and_is_generation_bound() {
+        for status in [Status::Unsupported, Status::Lost] {
+            let unprotected = State { status, generation: 7 };
+            assert!(!unprotected.allows_account(7));
+            assert!(unprotected.accept_visible(6).is_none());
+            let visible = unprotected.accept_visible(7).expect("acknowledgement of current result");
+            assert!(visible.status == Status::Visible);
+            assert!(visible.allows_account(8));
+            assert!(!visible.allows_account(7));
+            assert!(visible.accept_visible(8).is_none());
+        }
+        for status in [Status::Checking, Status::Verified] {
+            assert!(State { status, generation: 7 }.accept_visible(7).is_none());
+        }
+        assert!(State { status: Status::Verified, generation: 7 }.allows_account(7));
+    }
 }

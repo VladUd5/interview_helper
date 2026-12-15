@@ -89,11 +89,21 @@ async function readResponse(body: NonNullable<Response['body']>, signal: AbortSi
   }
 }
 
-function decodeResponse(buffer: Buffer | null): unknown {
+const providerUsage = z.object({
+  prompt_tokens: z.number().int().min(0).max(10_000_000),
+  completion_tokens: z.number().int().min(0).max(10_000_000),
+});
+
+function decodeResponse(buffer: Buffer | null, onUsage: Parameters<ReviewModel>[0]['onUsage']): unknown {
   if (buffer !== null) {
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
-      const parsed = completion.safeParse(JSON.parse(text));
+      const raw: unknown = JSON.parse(text);
+      if (onUsage && raw && typeof raw === 'object' && 'usage' in raw) {
+        const usage = providerUsage.safeParse(raw.usage);
+        if (usage.success) onUsage({ inputTokens: usage.data.prompt_tokens, outputTokens: usage.data.completion_tokens });
+      }
+      const parsed = completion.safeParse(raw);
       if (parsed.success) {
         const content: unknown = JSON.parse(parsed.data.choices[0].message.content);
         if (content !== null && typeof content === 'object' && !Array.isArray(content)) return content;
@@ -117,7 +127,7 @@ function createOpenAiReviewModel(options: {
   }
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  const generate = async ({ instructions, source, outputSchema }: Parameters<ReviewModel>[0],
+  const generate = async ({ instructions, source, outputSchema, maxOutputTokens = MAX_OUTPUT_TOKENS, onUsage }: Parameters<ReviewModel>[0],
     signal: AbortSignal, fetch: ReviewFetch): Promise<unknown> => {
     signal.throwIfAborted();
     const init = {
@@ -133,7 +143,7 @@ function createOpenAiReviewModel(options: {
           { role: 'user', content: source },
         ],
         stream: false,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: Math.min(maxOutputTokens, MAX_OUTPUT_TOKENS),
         response_format: {
           type: 'json_schema',
           json_schema: { name: 'evidence_review', strict: true, schema: outputSchema },
@@ -165,7 +175,7 @@ function createOpenAiReviewModel(options: {
       throw new Error(UNAVAILABLE);
     }
     signal.throwIfAborted();
-    return decodeResponse(buffer);
+    return decodeResponse(buffer, onUsage);
   };
 
   return async (request, signal) => {

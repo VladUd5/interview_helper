@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as grpc from '@grpc/grpc-js';
 import { newId, type Lane } from '@ia/shared';
 import { EngineError, type LaneHandle, type MeetingEngine, type UtteranceOut } from '../../engine/engine.js';
@@ -39,7 +40,7 @@ export function audioHandlers(engine: MeetingEngine, verifier: Verifier): Handle
         try { acquired?.close(); } catch { /* already released */ }
       };
       const cleanup = () => {
-        call.removeListener('data', onData);
+        call.removeListener('data', onAuthorizedData);
         call.removeListener('end', onEnd);
         call.removeListener('cancelled', onCancel);
         call.removeListener('close', onCancel);
@@ -162,7 +163,8 @@ export function audioHandlers(engine: MeetingEngine, verifier: Verifier): Handle
       }
 
       if (call.cancelled) { finished = true; return; }
-      call.on('data', onData);
+      const onAuthorizedData = AsyncLocalStorage.bind(onData);
+      call.on('data', onAuthorizedData);
       call.on('end', onEnd);
       call.on('cancelled', onCancel);
       call.on('close', onCancel);

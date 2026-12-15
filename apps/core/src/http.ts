@@ -2,12 +2,18 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyReply } from 'fastify';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, verifyToken, type ActiveSession, type UserDto } from '@ia/shared';
+import { CORE_ERROR_STATUS, CoreError, DESKTOP_SUMMARY_MAX_CHARS, meetingEventSchema, verifyToken, type ActiveSession } from '@ia/shared';
 import { readDbPoolStats, type Db } from './db.js';
 import { createCoreMetrics, formatCoreMetricsPrometheus } from './metrics.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
-import { confirmCode, requestCode } from './auth/codes.js';
+import { commercialAuthIp, confirmLogin, deliverLoginCode } from './auth/codes.js';
+import { assertAccountAccess, authenticateAccount, bearerToken, readAccessibleAccount, type AccountSigner } from './account-access.js';
+import { setCommercialPolicy } from './commercial-policy.js';
+import { desktopPasswordPlugin } from './account-password.js';
+import { syncCommercialPlans } from './entitlements.js';
+import { createYooKassa, type YooKassa } from './billing-yookassa.js';
+import { registerPaymentWebhook } from './billing-routes.js';
 import { listCatalog } from './catalog.js';
 import { clearContext, getContext, setContextText } from './contexts.js';
 import { getLanguage, setLanguage } from './settings.js';
@@ -26,6 +32,8 @@ import { searchDesktopDocuments } from './desktop-documents.js';
 import { DEFAULT_DESKTOP_SEMANTIC_BUDGET_MS } from './document-retrieval.js';
 import { claimDesktopSummary, finishDesktopSummary } from './desktop-summaries.js';
 import {
+  authorizeEvidenceReviewCall,
+  evidenceReviewWorkerClaimSchema,
   claimEvidenceReview,
   claimEvidenceReviewV2,
   finishEvidenceReview,
@@ -48,6 +56,9 @@ import {
 } from './embedding-provider.js';
 import { classifyRateLimitRoute, extractCandidateToken, RateLimiter, resolveClientIp } from './rate-limit.js';
 import { downloadsPlugin } from './downloads.js';
+import { DesktopRelease } from './desktop-release.js';
+import { registerRuntimeUsage } from './runtime-usage.js';
+import { registerPracticeWorkerRoutes } from './practice-routes.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 const ACTIVE_SESSION_CACHE_MAX = 512;
@@ -55,6 +66,11 @@ const ACTIVE_SESSION_VERSION_MAX = 2_048;
 
 const uuid = z.string().refine(isUuid, 'must be a uuid');
 const email = z.string().min(1).max(320);
+const commercialEmail = email.trim().email();
+const otpConfirmation = z.string().trim().regex(/^\d{6}$/);
+const authClientIp = z.string().min(1).max(64).optional();
+
+class InvalidNodeAccount extends Error {}
 const userParams = z.object({ id: uuid });
 const samples = z.object({
   samples: z.array(z.object({ model: z.string().min(1), firstTokenMs: z.number().min(0).max(2_147_483_647), at: z.number().min(0).max(8_640_000_000_000_000) })),
@@ -63,8 +79,9 @@ const samples = z.object({
 const digest = (s: string): Buffer => createHash('sha256').update(s).digest();
 
 export interface CoreAppOptions {
+  paymentProvider?: YooKassa;
   db: Db;
-  signer: { sign(u: UserDto): Promise<string>; jwks(): { keys: object[] } };
+  signer: AccountSigner;
   mailer: Mailer;
   config: CoreConfig;
   log: Logger;
@@ -75,6 +92,8 @@ export interface CoreAppOptions {
 export function createCoreApp(a: CoreAppOptions) {
   const { db, signer, mailer, config, log } = a;
   const nowMs = a.now ?? (() => Date.now());
+  setCommercialPolicy(db, config.commercial);
+  const commercial = config.commercial.mode === 'commercial';
   const ownedEmbeddingProvider = !a.embeddingProvider;
   const embeddingProvider = a.embeddingProvider
     ?? (config.embedding ? createEmbeddingProvider(config.embedding) : createDisabledEmbeddingProvider());
@@ -84,6 +103,15 @@ export function createCoreApp(a: CoreAppOptions) {
 
   // Request bodies carry meeting texts: Fastify's request log lists only method and url, and no handler logs a body.
   const app = Fastify({ loggerInstance: log, bodyLimit: FILE_BODY_LIMIT });
+  const paymentStop = new AbortController();
+  const billing = {
+    db, policy: config.commercial, now: () => new Date(nowMs()),
+    provider: config.commercial.billingEnabled
+      ? a.paymentProvider ?? createYooKassa({ ...config.commercial, signal: paymentStop.signal })
+      : undefined,
+  };
+  app.addHook('onReady', async () => syncCommercialPlans(db, config.commercial));
+  app.addHook('preClose', async () => { paymentStop.abort(); });
   const activeSessionCache = new Map<string, { value: ActiveSession; expiresAt: number }>();
   let globalActiveSessionVersion = 0;
   const userActiveSessionVersion = new Map<string, number>();
@@ -174,6 +202,9 @@ export function createCoreApp(a: CoreAppOptions) {
   app.addContentTypeParser(/^image\//, { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
+    if (err instanceof InvalidNodeAccount) {
+      return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
+    }
     if (err instanceof CoreError) {
       const status = CORE_ERROR_STATUS[err.code];
       if (status) return reply.code(status).send({ error: err.code, message: err.message });
@@ -218,9 +249,12 @@ export function createCoreApp(a: CoreAppOptions) {
   });
 
   void app.register(cabinetPage);
-  void app.register(sitePage, { db });
+  void app.register(async gateway => registerPaymentWebhook(gateway, billing));
+  const release = new DesktopRelease(config.downloadsDir, config.desktopRelease, commercial);
+  void app.register(sitePage, { db, release });
   if (config.downloadsDir) {
     void app.register(downloadsPlugin, {
+      release,
       downloadsDir: config.downloadsDir,
       maxConcurrent: config.downloadMaxConcurrent,
       maxConcurrentPerIp: config.downloadMaxConcurrentPerIp,
@@ -228,24 +262,32 @@ export function createCoreApp(a: CoreAppOptions) {
     });
   }
   const desktopPluginOpts = {
+    billing,
     prefix: DESKTOP_ACCOUNT_PREFIX,
     db,
     signer,
     evidenceReviewEnabled: reviewSecret !== null,
     embeddingProvider,
     reviewWorkerHeartbeatTtlSeconds: reviewHeartbeatTtlSeconds,
+    now: nowMs,
     onInvalidateActiveSession: invalidateActiveSession,
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
   };
   void app.register(desktopAccountPlugin, desktopPluginOpts);
+  void app.register(desktopPasswordPlugin, {
+    prefix: DESKTOP_ACCOUNT_PREFIX + '/auth', db, signer, config, now: nowMs,
+    logSerializers: desktopPluginOpts.logSerializers,
+  });
   void app.register(desktopBrowserAuthPlugin, {
     prefix: DESKTOP_BROWSER_AUTH_PREFIX,
+    now: nowMs,
     db,
     signer,
     config,
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
   });
   const cabinetPluginOpts = {
+    billing,
     prefix: CABINET_PREFIX,
     db,
     signer,
@@ -254,6 +296,7 @@ export function createCoreApp(a: CoreAppOptions) {
     evidenceReviewEnabled: reviewSecret !== null,
     embeddingProvider,
     reviewWorkerHeartbeatTtlSeconds: reviewHeartbeatTtlSeconds,
+    now: nowMs,
     onInvalidateActiveSession: invalidateActiveSession,
     // Do not log query strings, headers or bodies on browser-facing routes.
     logSerializers: { req: (req: { method: string; url: string }) => `${req.method} ${req.url.split('?')[0]}` },
@@ -268,9 +311,11 @@ export function createCoreApp(a: CoreAppOptions) {
         return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
       }
     });
+    registerPracticeWorkerRoutes(worker, db);
+    worker.post('/authorize', { bodyLimit: 1024, logLevel: 'warn' }, async req => authorizeEvidenceReviewCall(db, req.body));
     worker.post('/claim', { bodyLimit: 1024, logLevel: 'warn' }, async (req) => {
-      z.strictObject({}).parse(req.body ?? {});
-      return claimEvidenceReview(db);
+      const input = evidenceReviewWorkerClaimSchema.parse(req.body ?? {});
+      return claimEvidenceReview(db, input.identity);
     });
     worker.post('/finish', { bodyLimit: 450_000 }, async (req) => {
       const job = { meetingId: uuid, token: uuid };
@@ -287,8 +332,8 @@ export function createCoreApp(a: CoreAppOptions) {
       return { ok: true };
     });
     worker.post('/v2/claim', { bodyLimit: 1024, logLevel: 'warn' }, async (req) => {
-      z.strictObject({}).parse(req.body ?? {});
-      return claimEvidenceReviewV2(db);
+      const input = evidenceReviewWorkerClaimSchema.parse(req.body ?? {});
+      return claimEvidenceReviewV2(db, { identity: input.identity });
     });
     worker.post('/v2/finish-chunk', { bodyLimit: 500_000 }, async (req) => {
       const input = finishEvidenceReviewChunkSchema.parse(req.body);
@@ -302,6 +347,32 @@ export function createCoreApp(a: CoreAppOptions) {
 
   const secret = digest(config.nodeSecret);
   const hasNodeSecret = (given: unknown) => config.nodeSecret !== '' && typeof given === 'string' && timingSafeEqual(digest(given), secret);
+  registerRuntimeUsage(app, { db, jwks: () => signer.jwks(), hasNodeSecret, now: () => new Date(nowMs()) });
+
+  async function verifyNodeAccount(authorization: string | undefined, userId: string, requireConsent = false) {
+    const account = await authenticateAccount(db, signer.jwks(), bearerToken(authorization), new Date(nowMs()));
+    if (!account || account.user.id !== userId) throw new InvalidNodeAccount();
+    if (requireConsent) await assertAccountAccess(db, userId, { requireConsent: true });
+    return account;
+  }
+
+  async function assertNodeAccount(authorization: string | undefined, userId: string, requireConsent = false) {
+    if (!commercial) return;
+    try {
+      return await verifyNodeAccount(authorization, userId, requireConsent);
+    } catch (error) {
+      invalidateActiveSession(userId);
+      throw error;
+    }
+  }
+
+  async function assertNodeMeeting(authorization: string | undefined, meetingId: string, requireConsent = false): Promise<void> {
+    if (!commercial) return;
+    if (!isUuid(meetingId)) throw new CoreError('not_found');
+    const { rows: [meeting] } = await db.query<{ user_id: string }>('select user_id from meetings where id = $1', [meetingId]);
+    if (!meeting) throw new CoreError('not_found');
+    await assertNodeAccount(authorization, meeting.user_id, requireConsent);
+  }
 
   app.get('/internal/metrics', { logLevel: 'warn' }, async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -342,9 +413,9 @@ export function createCoreApp(a: CoreAppOptions) {
       budgetMs: z.number().int().min(20).max(5_000).optional(),
     }).strict().parse(req.body);
     const { rows: [meeting] } = await db.query<{ user_id: string }>(
-      `select m.user_id from meetings m join users u on u.id = m.user_id
-       join allowed_emails a on a.email = u.email where m.id = $1 and m.state = 'active'`, [meetingId]);
-    if (!meeting) return { fragments: [] };
+      "select user_id from meetings where id = $1 and state = 'active'", [meetingId]);
+    if (!meeting || !(await readAccessibleAccount(db, meeting.user_id, { requireConsent: true }))) return { fragments: [] };
+    await assertNodeAccount(req.headers.authorization, meeting.user_id, true);
     const semanticBudgetMs = Math.max(
       15,
       Math.min(
@@ -378,29 +449,38 @@ export function createCoreApp(a: CoreAppOptions) {
     });
 
     const assertSessionOwnerAllowed = async (userId: string): Promise<void> => {
-      const { rowCount } = await db.query(
-        'select 1 from users u join allowed_emails a on a.email = u.email where u.id = $1',
-        [userId],
-      );
-      if (rowCount !== 1) {
+      try {
+        await assertAccountAccess(db, userId, { requireConsent: true });
+      } catch (error) {
         invalidateActiveSession(userId);
-        throw new CoreError('access_denied');
+        throw error;
       }
     };
 
-    r.post('/auth/start', async (req) => {
-      const { email: addr } = z.object({ email }).parse(req.body);
-      const { code } = await requestCode(db, addr, new Date(nowMs()), config.devFixedCode);
-      await mailer.sendCode(addr, code);
+    r.post('/auth/start', { bodyLimit: 1024 }, async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { email: addr, clientIp } = z.object({ email: commercial ? commercialEmail : email, clientIp: authClientIp }).strict().parse(req.body);
+      if (commercial && !config.smtpUrl) return reply.code(503).send({ error: 'unavailable', message: 'Почта недоступна' });
+      await deliverLoginCode(db, mailer, addr, new Date(nowMs()),
+        commercialAuthIp(clientIp ?? req.ip, undefined), config.devFixedCode);
       return { ok: true };
     });
-    r.post('/auth/confirm', async (req) => {
-      const b = z.object({ email, code: z.string().min(1).max(32) }).parse(req.body);
-      const user = await confirmCode(db, b.email, b.code, new Date(nowMs()));
-      invalidateActiveSession(user.id);
-      return { token: await signer.sign(user), user };
+    r.post('/auth/confirm', { bodyLimit: 1024 }, async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const b = z.object({ email: commercial ? commercialEmail : email,
+        code: commercial ? otpConfirmation : z.string().min(1).max(32), clientIp: authClientIp }).strict().parse(req.body);
+      const result = await confirmLogin(db, b.email, b.code, new Date(nowMs()), {
+        signer, tokenTtlMs: config.tokenTtlMs, ip: commercialAuthIp(b.clientIp ?? req.ip, undefined),
+      });
+      invalidateActiveSession(result.user.id);
+      return result;
     });
     r.get('/auth/jwks', async () => signer.jwks());
+    r.post('/auth/verify', { bodyLimit: 1024, logLevel: 'warn' }, async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { userId, requireConsent } = z.object({ userId: uuid, requireConsent: z.boolean().optional() }).strict().parse(req.body);
+      return { user: (await verifyNodeAccount(req.headers.authorization, userId, requireConsent)).user };
+    });
 
     r.post('/desktop/document-search', { bodyLimit: 24000 }, async (req, reply) => {
       const input = z.object({
@@ -409,6 +489,7 @@ export function createCoreApp(a: CoreAppOptions) {
         query: z.string().trim().min(1).max(2000),
         budgetMs: z.number().int().min(20).max(5_000).optional(),
       }).strict().parse(req.body);
+      await assertNodeAccount(req.headers.authorization, input.userId, true);
       const semanticBudgetMs = Math.max(
         15,
         Math.min(
@@ -442,17 +523,20 @@ export function createCoreApp(a: CoreAppOptions) {
     r.post('/desktop/summary/claim', async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
       const input = z.object({ userId: uuid, meetingId: uuid }).strict().parse(req.body);
+      await assertNodeAccount(req.headers.authorization, input.userId, true);
       return claimDesktopSummary(db, input);
     });
     r.post('/desktop/summary/finish', async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
       const input = z.object({ userId: uuid, meetingId: uuid, token: uuid,
         text: z.string().trim().min(1).max(DESKTOP_SUMMARY_MAX_CHARS).nullable() }).strict().parse(req.body);
+      await assertNodeAccount(req.headers.authorization, input.userId, true);
       return finishDesktopSummary(db, input);
     });
     r.get('/desktop/active', { logLevel: 'warn' }, async (req, reply) => {
       const { userId } = z.object({ userId: uuid }).strict().parse(req.query);
       reply.header('Cache-Control', 'no-store');
+      await assertNodeAccount(req.headers.authorization, userId, true);
       const ttlMs = config.activeSessionCacheTtlMs;
       if (ttlMs > 0) {
         const cached = activeSessionCache.get(userId);
@@ -514,8 +598,9 @@ export function createCoreApp(a: CoreAppOptions) {
         contextRevision: z.string().min(1).max(256), replaceExpectedId: uuid.optional(),
         runtimeId: uuid,
       }).strict().parse(req.body);
+      const account = await assertNodeAccount(req.headers.authorization, input.userId, true);
       invalidateActiveSession(input.userId);
-      try { return await startSession(db, input, config.nodeSecret, new Date(nowMs())); }
+      try { return await startSession(db, input, config.nodeSecret, new Date(nowMs()), account); }
       finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/resume', async (req) => {
@@ -524,8 +609,9 @@ export function createCoreApp(a: CoreAppOptions) {
         commandLease: z.string().min(1).max(2048), opId: uuid, runtimeId: uuid,
         contextRevision: z.string().min(1).max(200),
       }).strict().parse(req.body);
+      const account = await assertNodeAccount(req.headers.authorization, input.userId, true);
       invalidateActiveSession(input.userId);
-      try { return await resumeSession(db, input, config.nodeSecret, new Date(nowMs())); }
+      try { return await resumeSession(db, input, config.nodeSecret, new Date(nowMs()), account); }
       finally { invalidateActiveSession(input.userId); }
     });
     r.post('/desktop/runtime-close', async (req) => {
@@ -542,38 +628,54 @@ export function createCoreApp(a: CoreAppOptions) {
         userId: uuid, meetingId: uuid, expectedEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         commandLease: z.string().min(1).max(4096), opId: uuid,
       }).strict().parse(req.body);
+      await assertNodeAccount(req.headers.authorization, input.userId, false);
       invalidateActiveSession(input.userId);
       try { return await endSession(db, input, config.nodeSecret, new Date(nowMs())); }
       finally { invalidateActiveSession(input.userId); }
     });
 
-    r.get('/users/:id/language', async (req) => ({ language: await getLanguage(db, userParams.parse(req.params).id) }));
+    r.get('/users/:id/language', async (req) => {
+      const { id } = userParams.parse(req.params);
+      await assertNodeAccount(req.headers.authorization, id);
+      return { language: await getLanguage(db, id) };
+    });
     r.put('/users/:id/language', async (req) => {
       const { id } = userParams.parse(req.params);
+      await assertNodeAccount(req.headers.authorization, id);
       await setLanguage(db, id, z.object({ language: z.string() }).parse(req.body).language);
       return { ok: true };
     });
 
-    r.get('/users/:id/context', async (req) => getContext(db, userParams.parse(req.params).id));
+    r.get('/users/:id/context', async (req) => {
+      const { id } = userParams.parse(req.params);
+      await assertNodeAccount(req.headers.authorization, id);
+      return getContext(db, id);
+    });
     r.put('/users/:id/context', async (req) => {
       const { id } = userParams.parse(req.params);
+      await assertNodeAccount(req.headers.authorization, id);
       await setContextText(db, id, z.object({ text: z.string() }).parse(req.body).text);
       return { ok: true };
     });
     r.delete('/users/:id/context', async (req) => {
-      await clearContext(db, userParams.parse(req.params).id);
+      const { id } = userParams.parse(req.params);
+      await assertNodeAccount(req.headers.authorization, id);
+      await clearContext(db, id);
       return { ok: true };
     });
 
     r.post('/meetings', async (req) => {
       const b = z.object({ userId: uuid, title: z.string() }).parse(req.body);
+      await assertNodeAccount(req.headers.authorization, b.userId, true);
       invalidateActiveSession(b.userId);
       try { return await openMeeting(db, { ...b, now: new Date(nowMs()) }); }
       finally { invalidateActiveSession(b.userId); }
     });
     r.get('/meetings/:id/resume', async (req) => {
+      const { id } = z.object({ id: z.string() }).parse(req.params);
+      await assertNodeMeeting(req.headers.authorization, id, true);
       invalidateActiveSession();
-      try { return await resumeMeeting(db, z.object({ id: z.string() }).parse(req.params).id, new Date(nowMs())); }
+      try { return await resumeMeeting(db, id, new Date(nowMs())); }
       finally { invalidateActiveSession(); }
     });
     r.post('/meetings/:id/close', async (req) => {

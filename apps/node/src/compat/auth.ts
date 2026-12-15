@@ -30,7 +30,8 @@ const kidOf = (token: string): string | undefined => {
  * names an unknown kid, but never more often than once a minute. A failed refresh keeps the previous keys, so a core
  * outage does not log users out; only a node that never loaded any keys answers 14.
  */
-export function createVerifier(core: CoreApi, now: () => number = Date.now, log: Logger = pino({ level: 'silent' })): Verifier {
+export function createVerifier(core: CoreApi, now: () => number = Date.now, log: Logger = pino({ level: 'silent' }),
+  remote?: (userId: string, token: string, expiresAt: number) => Promise<void>): Verifier {
   let keys: { keys: object[] } | null = null;
   let fetchedAt = 0;
   let lastAttempt = -Infinity;
@@ -88,7 +89,13 @@ export function createVerifier(core: CoreApi, now: () => number = Date.now, log:
       const known = () => (keys!.keys as { kid?: string }[]).some((k) => k.kid === kid);
       if (!known() && (inflight || gapPassed())) await load();
       if (!known()) throw new Error('unknown key id');
-      return verifyToken(keys!, token, Math.floor(now() / 1000));
+      const user = await verifyToken(keys!, token, Math.floor(now() / 1000));
+      if (remote) {
+        // The shared verifier already validated this exact signed payload and its exp claim.
+        const { exp } = JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as { exp: number };
+        await remote(user.userId, token, exp * 1000);
+      }
+      return user;
     },
   };
 }

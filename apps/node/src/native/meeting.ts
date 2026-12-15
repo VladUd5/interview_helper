@@ -18,7 +18,7 @@ type StreamCall = grpc.ServerWritableStream<any, { textDelta: string; turnId?: s
 
 const TRUSTED_GRPC_MESSAGES: ReadonlyMap<grpc.status, ReadonlySet<string>> = new Map([
   [grpc.status.UNAUTHENTICATED, new Set(['Unauthenticated'])],
-  [grpc.status.PERMISSION_DENIED, new Set(['Access denied'])],
+  [grpc.status.PERMISSION_DENIED, new Set(['Access denied', 'Обновите приложение GhostTalk'])],
   [grpc.status.NOT_FOUND, new Set(['Meeting not found'])],
   [grpc.status.FAILED_PRECONDITION, new Set(['Meeting state changed'])],
   [grpc.status.INVALID_ARGUMENT, new Set(['Invalid request'])],
@@ -36,7 +36,9 @@ export function failure(error: unknown): grpc.ServiceError {
       case 'session_not_active': return grpcError(grpc.status.NOT_FOUND, 'Meeting not found');
       case 'limit': return grpcError(grpc.status.RESOURCE_EXHAUSTED, 'Resource limit reached');
       case 'access_denied': return grpcError(grpc.status.PERMISSION_DENIED, 'Access denied');
+      case 'access_unavailable': return grpcError(grpc.status.UNAVAILABLE, 'Service unavailable');
       case 'bad_request': return grpcError(grpc.status.INVALID_ARGUMENT, 'Invalid request');
+      case 'upgrade_required': return grpcError(grpc.status.PERMISSION_DENIED, 'Обновите приложение GhostTalk');
       case 'unsupported': return grpcError(grpc.status.UNIMPLEMENTED, 'Safe lifecycle unavailable');
       case 'restarting': return grpcError(grpc.status.UNAVAILABLE, 'Service unavailable');
     }

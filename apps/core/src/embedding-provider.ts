@@ -79,13 +79,22 @@ export interface EmbeddingResult {
   usage?: EmbeddingUsage;
 }
 
+export interface EmbeddingCallOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  // Recheck the paid permit at dispatch, after waiting for a transport slot.
+  beforeDispatch?: () => Promise<void>;
+  onDispatch?: () => void;
+}
+
 export interface EmbeddingProvider {
   readonly enabled: boolean;
+  readonly reportsDispatch?: true;
   readonly modelKey: string;
   readonly dimensions: number;
   readonly maxBatchSize: number;
   readonly budgetLimits: EmbeddingBudgetLimits;
-  embed(inputs: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<EmbeddingResult>;
+  embed(inputs: readonly string[], options?: EmbeddingCallOptions): Promise<EmbeddingResult>;
   close(): void;
 }
 
@@ -469,6 +478,8 @@ export function createEmbeddingProvider(
     maxBatchSize: MAX_EMBEDDING_BATCH_SIZE,
     budgetLimits,
 
+    reportsDispatch: true,
+
     async embed(inputs, options) {
       if (closed) {
         throw new EmbeddingError('embedding_aborted', 'Embedding provider closed');
@@ -503,6 +514,10 @@ export function createEmbeddingProvider(
         if (options?.signal?.aborted || closed) {
           throw new EmbeddingError('embedding_aborted', 'Embedding request aborted');
         }
+        await options?.beforeDispatch?.();
+        if (callController.signal.aborted || closed) {
+          throw new EmbeddingError('embedding_aborted', 'Embedding request aborted');
+        }
         reserveLocalBudget(cleaned);
 
         const headers: Record<string, string> = {
@@ -515,6 +530,7 @@ export function createEmbeddingProvider(
 
         let response: Response;
         try {
+          options?.onDispatch?.();
           response = await fetchFn(endpoint, {
             method: 'POST',
             headers,

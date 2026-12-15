@@ -1,3 +1,5 @@
+import { runtimeBearer } from '../core/runtime-authorization.js';
+import type { RuntimeUsage } from '../core/runtime-usage.js';
 import type { ServerUnaryCall, sendUnaryData } from '@grpc/grpc-js';
 import { DESKTOP_SUMMARY_MAX_CHARS, type CoreApi, type DesktopSummaryResult } from '@ia/shared';
 import type { Verifier } from '../compat/auth.js';
@@ -11,7 +13,7 @@ const SUMMARY_TIMEOUT_MS = 18_000;
 const SUMMARY_MAX_TOKENS = 650;
 
 export function nativeSummaryHandlers(a: {
-  core: CoreApi; verifier: Verifier; text: TextProviders; shutdown: AbortSignal;
+  core: CoreApi; runtimeUsage?: RuntimeUsage; verifier: Verifier; text: TextProviders; shutdown: AbortSignal;
 }): Handlers {
   return {
     summarizeSession: (call: ServerUnaryCall<{ meetingId: string }, DesktopSummaryResult>, callback: sendUnaryData<DesktopSummaryResult>) => {
@@ -28,13 +30,16 @@ export function nativeSummaryHandlers(a: {
         const claim = await a.core.claimDesktopSummary(scope, requestSignal);
         if ('summary' in claim) return claim.summary;
         const { job } = claim;
+        const token = runtimeBearer();
+        if (a.runtimeUsage && !token) throw new EngineError('access_denied');
+        const meter = token && a.runtimeUsage ? a.runtimeUsage.summary({ ...scope, summaryToken: job.token }, token) : undefined;
         const limit = new AbortController();
         const signal = AbortSignal.any([requestSignal, limit.signal, AbortSignal.timeout(SUMMARY_TIMEOUT_MS)]);
         let text = '';
         let result: string | null = null;
         try {
           const answer = await generate({
-            choice: job.choice, providers: a.text, signal, raceOnDeadline: false,
+            choice: job.choice, meter, providers: a.text, signal, raceOnDeadline: false,
             body: {
               system: `Составь краткую сводку завершённой встречи на ${job.language === 'en' ? 'английском' : 'русском'} языке. `
                 + 'Перечисли обсуждённые темы и вопросы, на которые есть или нет сохранённых ответов. '

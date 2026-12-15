@@ -1,4 +1,4 @@
-import { createReadStream, promises as fs } from 'node:fs';
+import { openDownload, type DesktopRelease } from './desktop-release.js';
 import path from 'node:path';
 import { Transform, type TransformCallback } from 'node:stream';
 import type { FastifyPluginAsync } from 'fastify';
@@ -9,6 +9,7 @@ const STREAM_CHUNK_BYTES = 64 * 1024;
 
 export interface DownloadsPluginOptions {
   downloadsDir: string;
+  release?: DesktopRelease;
   maxConcurrent: number;
   maxConcurrentPerIp: number;
   maxBytesPerSec: number;
@@ -96,83 +97,54 @@ export const downloadsPlugin: FastifyPluginAsync<DownloadsPluginOptions> = async
   const resolvedRoot = path.resolve(rootDir);
   const guard = new DownloadConcurrencyGuard(opts.maxConcurrent, opts.maxConcurrentPerIp);
 
-  const handler = async (req: { params: { file?: string }; ip: string; headers: Record<string, string | string[] | undefined>; method: string }, reply: {
-    code: (n: number) => any;
-    header: (k: string, v: string) => any;
-    send: (payload?: unknown) => any;
-    hijack: () => void;
-    raw: NodeJS.EventEmitter & { writeHead: (code: number, headers: Record<string, string>) => void; end: () => void };
-  }) => {
-    const file = req.params.file ?? '';
-    if (!isSafeDownloadFilename(file)) {
-      return reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
+  app.get<{ Params: { file: string } }>('/downloads/:file', { logLevel: 'warn' }, async (req, reply) => {
+    const file = req.params.file;
+    const missing = () => reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
+    if (!isSafeDownloadFilename(file)) return missing();
+    const ip = resolveClientIp(req.ip, req.headers['x-forwarded-for']);
+    const release = guard.acquire(ip);
+    if (!release) {
+      return reply.header('Retry-After', '10').code(429).send({
+        error: 'download_busy', message: 'Слишком много одновременных загрузок. Попробуйте позже.',
+      });
     }
-    const target = path.resolve(resolvedRoot, file);
-    if (!target.startsWith(`${resolvedRoot}${path.sep}`)) {
-      return reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
-    }
-
-    let stat;
-    let realTarget: string;
+    const handle = await openDownload(path.join(resolvedRoot, file)).catch(() => undefined);
+    if (!handle) { release(); return missing(); }
+    let streaming = false;
     try {
-      stat = await fs.lstat(target);
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        return reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
-      }
-      const realRoot = await fs.realpath(resolvedRoot);
-      realTarget = await fs.realpath(target);
-      if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
-        return reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
-      }
-    } catch {
-      return reply.code(404).send({ error: 'not_found', message: 'Файл не найден.' });
-    }
-
-    reply
-      .header('Content-Type', 'application/octet-stream')
-      .header('Content-Length', String(stat.size))
-      .header('Content-Disposition', `attachment; filename="${file}"`)
-      .header('X-Content-Type-Options', 'nosniff')
-      .header('Cache-Control', 'public, max-age=3600');
-
-    if (req.method === 'HEAD') {
-      reply.hijack();
-      reply.raw.writeHead(200, {
+      const current = await opts.release?.current({ handle, name: file });
+      if (opts.release && !current) return missing();
+      const size = current?.bytes ?? (await handle.stat()).size;
+      const headers = {
         'Content-Type': 'application/octet-stream',
-        'Content-Length': String(stat.size),
+        'Content-Length': String(size),
         'Content-Disposition': `attachment; filename="${file}"`,
         'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'public, max-age=3600',
-      });
-      reply.raw.end();
-      return reply;
+        'Cache-Control': 'no-store',
+      };
+      if (req.method === 'HEAD') {
+        reply.hijack();
+        reply.raw.writeHead(200, headers);
+        reply.raw.end();
+        return reply;
+      }
+
+      const fileStream = handle.createReadStream({ start: 0, highWaterMark: STREAM_CHUNK_BYTES });
+      const throttle = new BandwidthThrottleStream(opts.maxBytesPerSec);
+      const cleanup = () => {
+        release();
+        if (!fileStream.destroyed) fileStream.destroy();
+        if (!throttle.destroyed) throttle.destroy();
+      };
+      fileStream.once('error', (error) => throttle.destroy(error));
+      throttle.once('close', cleanup);
+      throttle.once('error', cleanup);
+      reply.raw.once('close', cleanup);
+      streaming = true;
+      if (reply.raw.destroyed) { cleanup(); return; }
+      return reply.headers(headers).send(fileStream.pipe(throttle));
+    } finally {
+      if (!streaming) { release(); await handle.close(); }
     }
-
-    const clientIp = resolveClientIp(req.ip, req.headers['x-forwarded-for']);
-    const release = guard.acquire(clientIp);
-    if (!release) {
-      reply.header('Retry-After', '10');
-      return reply.code(429).send({
-        error: 'download_busy',
-        message: 'Слишком много одновременных загрузок. Попробуйте позже.',
-      });
-    }
-
-    const fileStream = createReadStream(realTarget, { highWaterMark: STREAM_CHUNK_BYTES });
-    const throttle = new BandwidthThrottleStream(opts.maxBytesPerSec);
-    const cleanup = () => {
-      release();
-      if (!fileStream.destroyed) fileStream.destroy();
-      if (!throttle.destroyed) throttle.destroy();
-    };
-    fileStream.once('error', cleanup);
-    throttle.once('close', release);
-    throttle.once('finish', release);
-    throttle.once('error', cleanup);
-    reply.raw.once('close', cleanup);
-
-    return reply.send(fileStream.pipe(throttle));
-  };
-
-  app.get<{ Params: { file: string } }>('/downloads/:file', { logLevel: 'warn' }, handler as any);
+  });
 };

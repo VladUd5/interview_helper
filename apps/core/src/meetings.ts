@@ -2,7 +2,9 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { CoreError, type MeetingEvent, type Snapshot } from '@ia/shared';
 import type { Db } from './db.js';
-import { isAllowed } from './auth/codes.js';
+import { assertAccountAccess, type AuthenticatedAccount } from './account-access.js';
+import { checkMeetingPermission } from './meeting-permissions.js';
+import { commercialPolicy } from './commercial-policy.js';
 import { buildPinnedSnapshot, buildSnapshot } from './snapshot.js';
 import { readDesktopContext } from './desktop-account.js';
 import type { ActiveSession, EndSessionInput, SessionMeetingRef, StartedSession, StartSessionInput, ResumeSessionInput, ResumedSession, RuntimeCloseInput } from '@ia/shared';
@@ -16,14 +18,12 @@ const closeActive = (c: PoolClient, userId: string, now: Date) => c.query(
   [userId, now]);
 
 export async function openMeeting(db: Db, a: { userId: string; title: string; now: Date }): Promise<Snapshot> {
-  const user = await db.query('select email from users where id = $1', [a.userId]);
-  const email = user.rows[0]?.email as string | undefined;
-  if (!email || !(await isAllowed(db, email))) throw new CoreError('access_denied', 'Доступ закрыт');
+  if (commercialPolicy(db).mode === 'commercial') throw new CoreError('access_denied');
   const id = crypto.randomUUID();
   const client = await db.connect();
   try {
     await client.query('begin');
-    await client.query('select 1 from users where id = $1 for update', [a.userId]);
+    await assertAccountAccess(db, a.userId, { client, lock: true, requireConsent: true });
     await closeActive(client, a.userId, a.now);
     await client.query(
       `insert into meetings (id, user_id, title, started_at, state, last_event_at) values ($1, $2, $3, $4, 'active', $4)`,
@@ -42,14 +42,14 @@ export async function openMeeting(db: Db, a: { userId: string; title: string; no
 
 export async function resumeMeeting(db: Db, meetingId: string, now: Date): Promise<{ snapshot: Snapshot; events: MeetingEvent[] }> {
   const notResumable = new CoreError('not_resumable', 'Встречу нельзя продолжить');
-  if (!isUuid(meetingId)) throw notResumable;
+  if (commercialPolicy(db).mode === 'commercial' || !isUuid(meetingId)) throw notResumable;
   const found = await db.query('select user_id from meetings where id = $1', [meetingId]);
   if (!found.rows[0]) throw notResumable;
   const userId = found.rows[0].user_id as string;
   const client = await db.connect();
   try {
     await client.query('begin');
-    await client.query('select 1 from users where id = $1 for update', [userId]);
+    await assertAccountAccess(db, userId, { client, lock: true });
     const { rows } = await client.query('select state, close_reason, session_epoch from meetings where id = $1 for update', [meetingId]);
     const m = rows[0];
     if (m?.session_epoch != null) throw notResumable;
@@ -132,12 +132,6 @@ function checkLease(secret: string, value: string, owner: string, scope: string,
     || !Number.isSafeInteger(lease.expires) || lease.issued > now.getTime() || lease.expires <= now.getTime()
     || lease.expires - lease.issued !== COMMAND_WINDOW_MS || !isUuid(lease.window)) throw sessionConflict();
 }
-async function sessionOwner(db: Pick<Db, 'query'>, userId: string, lock = false): Promise<void> {
-  if (!isUuid(userId)) throw new CoreError('access_denied');
-  const { rows } = await db.query(`select email from users where id = $1${lock ? ' for update' : ''}`, [userId]);
-  const email = rows[0]?.email as string | undefined;
-  if (!email || !(await db.query('select 1 from allowed_emails where email = $1', [email])).rows[0]) throw new CoreError('access_denied');
-}
 function sessionRef(row: Record<string, any>, secret: string, now: Date): SessionMeetingRef {
   const epoch = Number(row.session_epoch ?? 0);
   return { meetingId: row.id, title: row.title, startedAtUnixMs: new Date(row.started_at).getTime(), state: row.state,
@@ -147,7 +141,7 @@ function sessionRef(row: Record<string, any>, secret: string, now: Date): Sessio
 }
 /** Owner-scoped metadata only: no snapshot rebuild, resume, registration, or timer writes. */
 export async function getActiveSession(db: Db, userId: string, secret: string, now: Date): Promise<ActiveSession> {
-  await sessionOwner(db, userId);
+  await assertAccountAccess(db, userId, { requireConsent: true });
   const { rows } = await db.query(
     `select id, user_id, title, started_at, state, session_epoch, context_revision, session_snapshot is not null as has_snapshot from meetings
      where user_id = $1 order by (state = 'active') desc, started_at desc, id desc limit 1`, [userId]);
@@ -170,7 +164,7 @@ async function recordOperation(client: PoolClient, userId: string, opId: string,
     values ($1, $2, $3, $4, $5::jsonb)`, [userId, opId, kind, digest, JSON.stringify(result)]);
 }
 /** The active-ID precondition, immutable input, effect and acknowledgement are one transaction. */
-export async function startSession(db: Db, a: StartSessionInput, secret: string, now: Date): Promise<StartedSession> {
+export async function startSession(db: Db, a: StartSessionInput, secret: string, now: Date, account?: AuthenticatedAccount): Promise<StartedSession> {
   if (!isUuid(a.opId) || !isUuid(a.runtimeId) || typeof a.contextRevision !== 'string' || !a.contextRevision
     || a.contextRevision.length > 200 || (a.replaceExpectedId !== undefined && !isUuid(a.replaceExpectedId))) throw new CoreError('invalid');
   checkLease(secret, a.commandLease, a.userId, 'start', now);
@@ -181,9 +175,14 @@ export async function startSession(db: Db, a: StartSessionInput, secret: string,
   const client = await db.connect();
   try {
     await client.query('begin');
-    await sessionOwner(client, a.userId, true);
+    await assertAccountAccess(db, a.userId, { client, lock: true, requireConsent: true });
     const previous = await previousOperation<StartedSession>(client, a.userId, a.opId, 'start', digest);
-    if (previous) { await client.query('commit'); return previous; }
+    if (previous) {
+      await checkMeetingPermission(db, client, { userId: a.userId, opId: a.opId, operation: 'start', account,
+        snapshot: previous.snapshot, now: effectTime(), replayEpoch: previous.meeting.epoch });
+      await client.query('commit');
+      return previous;
+    }
     // Existing website writers do not lock users: table SHARE locks also cover insertion of the first context/settings.
     // Keep the section short and release atomically at commit; do not change legacy write semantics.
     await client.query('lock table contexts, user_settings, documents, document_fragments, catalog_models, app_defaults in share mode');
@@ -193,6 +192,8 @@ export async function startSession(db: Db, a: StartSessionInput, secret: string,
     if (active.length > 1 || (active[0]?.id ?? null) !== (a.replaceExpectedId ?? null)) throw sessionConflict();
     const id = crypto.randomUUID();
     const snapshot = await buildPinnedSnapshot(client, a.userId, id);
+    const bind = await checkMeetingPermission(db, client, { userId: a.userId, opId: a.opId,
+      operation: 'start', snapshot, account, now: effectTime() });
     checkLease(secret, a.commandLease, a.userId, 'start', effectTime());
     if (a.replaceExpectedId) await client.query(
       "update meetings set state = 'closed', close_reason = 'user', ended_at = $3 where id = $1 and user_id = $2 and state = 'active'",
@@ -202,6 +203,7 @@ export async function startSession(db: Db, a: StartSessionInput, secret: string,
         session_snapshot, context_revision, session_epoch, session_runtime_id)
        values ($1, $2, $3, $4, 'active', $4, $5::jsonb, $6, 1, $7) returning *`,
       [id, a.userId, context.title ?? 'Встреча', now, JSON.stringify(snapshot), context.revision, a.runtimeId]);
+    await bind?.(1);
     const result: StartedSession = { meeting: sessionRef(rows[0], secret, now), snapshot, runtimeId: a.runtimeId };
     await recordOperation(client, a.userId, a.opId, 'start', digest, result);
     await client.query('commit');
@@ -219,7 +221,7 @@ export async function endSession(db: Db, a: EndSessionInput, secret: string, now
   const client = await db.connect();
   try {
     await client.query('begin');
-    await sessionOwner(client, a.userId, true);
+    await assertAccountAccess(db, a.userId, { client, lock: true });
     const previous = await previousOperation<SessionMeetingRef>(client, a.userId, a.opId, 'end', digest);
     if (previous) { await client.query('commit'); return previous; }
     const { rows } = await client.query('select * from meetings where id = $1 and user_id = $2 for update', [a.meetingId, a.userId]);
@@ -238,7 +240,7 @@ export async function endSession(db: Db, a: EndSessionInput, secret: string, now
 }
 
 /** Restore only the same owned active record, using its immutable pinned input. Never rebuild or displace another ID. */
-export async function resumeSession(db: Db, a: ResumeSessionInput, secret: string, now: Date): Promise<ResumedSession> {
+export async function resumeSession(db: Db, a: ResumeSessionInput, secret: string, now: Date, account?: AuthenticatedAccount): Promise<ResumedSession> {
   if (!isUuid(a.meetingId) || !isUuid(a.opId) || !isUuid(a.runtimeId)
     || !Number.isSafeInteger(a.expectedEpoch) || a.expectedEpoch < 1 || a.expectedEpoch >= Number.MAX_SAFE_INTEGER
     || typeof a.contextRevision !== 'string' || !a.contextRevision || a.contextRevision.length > 200) throw new CoreError('invalid');
@@ -250,15 +252,22 @@ export async function resumeSession(db: Db, a: ResumeSessionInput, secret: strin
   const client = await db.connect();
   try {
     await client.query('begin');
-    await sessionOwner(client, a.userId, true);
+    await assertAccountAccess(db, a.userId, { client, lock: true, requireConsent: true });
     const previous = await previousOperation<ResumedSession>(client, a.userId, a.opId, 'resume', digest);
-    if (previous) { await client.query('commit'); return previous; }
+    if (previous) {
+      await checkMeetingPermission(db, client, { userId: a.userId, opId: a.opId, operation: 'resume', account,
+        snapshot: previous.snapshot, now: effectTime(), replayEpoch: previous.meeting.epoch });
+      await client.query('commit');
+      return previous;
+    }
     const { rows: active } = await client.query("select * from meetings where user_id = $1 and state = 'active' for update", [a.userId]);
     const row = active[0];
     if (active.length !== 1 || row.id !== a.meetingId || Number(row.session_epoch) !== a.expectedEpoch
       || row.context_revision !== a.contextRevision || !row.session_snapshot) throw sessionConflict();
     const snapshot = row.session_snapshot as Snapshot;
     if (snapshot.meetingId !== a.meetingId || snapshot.userId !== a.userId) throw sessionConflict();
+    const bind = await checkMeetingPermission(db, client, { userId: a.userId, opId: a.opId,
+      operation: 'resume', snapshot, account, now: effectTime() });
     checkLease(secret, a.commandLease, a.userId, `${a.meetingId}:${a.expectedEpoch}`, effectTime());
     const { rows } = await client.query(
       `update meetings set session_epoch = session_epoch + 1, session_runtime_id = $5, last_event_at = $6
@@ -266,6 +275,7 @@ export async function resumeSession(db: Db, a: ResumeSessionInput, secret: strin
       [a.meetingId, a.userId, a.expectedEpoch, a.contextRevision, a.runtimeId, now]);
     if (!rows[0]) throw sessionConflict();
     const events = await feed(client, a.meetingId, RESUME_EVENTS);
+    await bind?.(a.expectedEpoch + 1);
     const result: ResumedSession = { meeting: sessionRef(rows[0], secret, effectTime()), snapshot, events, runtimeId: a.runtimeId };
     await recordOperation(client, a.userId, a.opId, 'resume', digest, result);
     await client.query('commit');

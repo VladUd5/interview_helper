@@ -44,7 +44,7 @@
 		import security_headers
 		reverse_proxy core:8090
 	}
-	@site path / /pricing /download /site/* /assets/* /api/public/status /api/public/desktop/latest
+	@site path / /pricing /download /privacy /terms /refunds /site/* /assets/* /api/public/status /api/public/desktop/latest /webhooks/yookassa
 	handle @site {
 		import security_headers
 		reverse_proxy core:8090

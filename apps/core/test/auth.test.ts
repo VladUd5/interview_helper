@@ -3,6 +3,7 @@ import { generateKeyPair, verifyToken } from '@ia/shared';
 import type { Db } from '../src/db.js';
 import { allowEmail, confirmCode, disallowEmail, isAllowed, listAllowed, normalizeEmail, requestCode } from '../src/auth/codes.js';
 import { createSigner } from '../src/auth/tokens.js';
+import { loadCoreConfig } from '../src/config.js';
 import { createMailer } from '../src/auth/mailer.js';
 import { testDb } from './helpers/db.js';
 import { captureLog } from './helpers/log.js';
@@ -112,11 +113,13 @@ describe('auth codes', () => {
 });
 
 describe('tokens and mailer', () => {
-  it('токен подписчика проверяется его же ключами и живёт 30 дней', async () => {
+  it('токен подписчика проверяется его же ключами и не действует с момента истечения TTL', async () => {
     const s = await createSigner((await generateKeyPair()).privatePem);
-    const t = await s.sign({ id: 'u1', email: 'a@b.c', role: 'user', createdAt: '' }, 1000);
-    expect(await verifyToken(s.jwks(), t, 1000 + 30 * 86400 - 1)).toMatchObject({ userId: 'u1' });
-    await expect(verifyToken(s.jwks(), t, 1000 + 30 * 86400 + 1)).rejects.toThrow();
+    const issuedAt = 1000;
+    const expiresAt = issuedAt + loadCoreConfig({}).tokenTtlMs / 1_000;
+    const t = await s.sign({ id: 'u1', email: 'a@b.c', role: 'user', createdAt: '' }, issuedAt);
+    expect(await verifyToken(s.jwks(), t, expiresAt - 1)).toMatchObject({ userId: 'u1' });
+    await expect(verifyToken(s.jwks(), t, expiresAt)).rejects.toThrow();
   });
   it('jwks не содержит закрытой части', async () => {
     const s = await createSigner((await generateKeyPair()).privatePem);

@@ -19,7 +19,10 @@
     "admin": "node --conditions=development --import tsx apps/core/src/cli.ts",
     "build": "tsc -b",
     "models:discover": "node --conditions=development --import tsx apps/node/src/model-discovery-cli.ts",
-    "models:benchmark": "node --conditions=development --import tsx apps/node/src/model-benchmark-cli.ts"
+    "models:benchmark": "node --conditions=development --import tsx apps/node/src/model-benchmark-cli.ts",
+    "release:check": "node tools/release/check-release.mjs",
+    "release:verify": "node tools/release/verify-artifact.mjs",
+    "release:sign": "node tools/release/sign-release.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

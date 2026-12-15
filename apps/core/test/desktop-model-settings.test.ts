@@ -24,8 +24,11 @@ class ModelDb {
   transportRows: object[] = [];
   async query(sql: string, params: unknown[] = []) {
     const result = (rows: object[]) => ({ rows, rowCount: rows.length });
-    if (sql.includes('select a.email is not null as allowed')) {
-      return result(this.users.has(String(params[0])) ? [{ allowed: this.users.get(String(params[0])) }] : []);
+    if (sql.includes('from users u left join allowed_emails ae')) {
+      const id = String(params[0]);
+      return result(this.users.has(id) ? [{
+        id, email: id + '@example.test', role: 'user', created_at: new Date(0), allowed: this.users.get(id),
+      }] : []);
     }
     if (sql.includes('from catalog_models m join latency_samples')) return result(this.latencyRows);
     if (sql.includes('from provider_transport_samples')) return result(this.transportRows);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as grpc from '@grpc/grpc-js';
 import type { Verifier } from '../compat/auth.js';
 import { grpcError } from '../compat/errors.js';
@@ -36,7 +37,7 @@ export function nativeAudioHandlers(engine: MeetingEngine, verifier: Verifier): 
         try { acquired?.close(); } catch { /* lane already detached */ }
       };
       const cleanup = () => {
-        call.removeListener('data', onData);
+        call.removeListener('data', onAuthorizedData);
         call.removeListener('end', onInputEnd);
         call.removeListener('cancelled', cancel);
         call.removeListener('close', cancel);
@@ -99,7 +100,7 @@ export function nativeAudioHandlers(engine: MeetingEngine, verifier: Verifier): 
               || typeof commandLease !== 'string' || !commandLease || commandLease.length > 2048)) { invalid(); return; }
             track = source; opened = true; attaching = true; call.pause();
             void engine.attachLane({
-              meetingId: id, userId: userId!, lane: track === 1 ? 'me' : 'them', activeOnly: true,
+              meetingId: id, userId: userId!, isCancelled: () => stopped || call.cancelled, lane: track === 1 ? 'me' : 'them', activeOnly: true,
               ...(scoped ? { sessionScope: { expectedEpoch, commandLease: commandLease as string } } : {}),
               onUtterance: (u) => {
                 if (stopped || inputEnded) return;
@@ -126,7 +127,8 @@ export function nativeAudioHandlers(engine: MeetingEngine, verifier: Verifier): 
       }
       let userId: string | undefined;
       call.pause();
-      call.on('data', onData);
+      const onAuthorizedData = AsyncLocalStorage.bind(onData);
+      call.on('data', onAuthorizedData);
       call.on('end', onInputEnd);
       call.on('cancelled', cancel);
       call.on('close', cancel);

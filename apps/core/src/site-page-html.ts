@@ -1,282 +1,249 @@
-export function renderPage(opts: { title: string; initialSection?: 'pricing' | 'download' }): string {
-  const sectionAttr = opts.initialSection ? ` data-initial-section="${opts.initialSection}"` : '';
+import { readFileSync } from 'node:fs';
+import type { CommercialPlan, CommercialPolicy } from './commercial-policy.js';
+import type { DesktopDownload } from './desktop-release.js';
+
+const iconNames = ['download', 'arrow-right', 'microphone', 'microphone-off', 'video', 'video-off',
+  'screen-share', 'screen-share-off', 'device-desktop-off', 'waveform', 'check', 'checklist',
+  'shield-lock', 'copy', 'refresh', 'menu-2', 'x', 'arrows-maximize', 'player-play',
+  'file-type-pdf', 'circle-check', 'arrow-left'] as const;
+// Unmodified Tabler outline icons; MIT notice in assets/tabler-LICENSE.txt.
+// Only the local library is inlined, never user input or server responses.
+const icons = new Map(iconNames.map(name => [
+  name, readFileSync(new URL('../assets/icons/' + name + '.svg', import.meta.url), 'utf8')
+    .replace('<svg', '<svg aria-hidden="true" focusable="false"'),
+]));
+const icon = (name: typeof iconNames[number]) => icons.get(name)!;
+function escape(text: string) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+}
+const brand = `<a href="/" class="brand" aria-label="GhostTalk — главная"><img src="/assets/ghosttalk-avatar.jpg" alt="" width="36" height="36">GhostTalk</a>`;
+const links = `<a href="/#overview">Обзор</a><a href="/#features">Возможности</a><a href="/#download">Скачать</a><a href="/#pricing">Тарифы</a><a href="/#status">Статус</a>`;
+const header = `<a class="skip" href="#content">К содержанию</a>
+<header class="site-header"><div class="wide header-inner">
+  ${brand}
+  <nav id="navigation" aria-label="Разделы сайта">${links}</nav>
+  <a class="btn primary small" href="/cabinet/">Войти в кабинет</a>
+  <button type="button" class="tool menu" id="menu" aria-label="Меню" aria-expanded="false" aria-controls="navigation">${icon('menu-2')}${icon('x')}</button>
+</div></header>`;
+function footer(policy: CommercialPolicy) {
+  return `<footer class="site-footer"><div class="wide">
+  <div class="footer-row">${brand}<span>© ${new Date().getFullYear()} GhostTalk</span>
+    <nav aria-label="Навигация в подвале">${links}<a class="accent" href="/cabinet/">Кабинет</a></nav>
+  </div>
+  <div class="footer-row legal-links">
+    <a href="/privacy">Конфиденциальность</a><a href="/terms">Условия использования</a><a href="/refunds">Возвраты</a>
+    ${policy.supportEmail ? `<a href="mailto:${escape(policy.supportEmail)}">Поддержка: ${escape(policy.supportEmail)}</a>` : ''}
+  </div>
+</div></footer>
+<aside id="cookie-banner" hidden aria-label="Использование cookie"><span>Для входа в кабинет нужны cookie. <a href="/privacy">Подробнее</a></span>
+<button type="button" id="cookie-banner-accept">Понятно</button></aside>`;
+}
+function documentPage(title: string, content: string, policy: CommercialPolicy, section?: string): string {
   return `<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="GhostTalk — невидимый AI-ассистент для интервью и созвонов: скрытое окно, 2-канальная речь, гибридный RAG и Evidence Review v2.">
-<title>${opts.title}</title>
+<meta name="theme-color" content="#080c14">
+<meta name="description" content="GhostTalk для Linux: подсказки во время интервью по вашим материалам, два канала речи и разбор по стенограмме в личном кабинете.">
+<title>${escape(title)} · GhostTalk</title>
+<link rel="icon" href="/assets/ghosttalk-avatar.jpg">
 <link rel="stylesheet" href="/site/style.css">
 <script src="/site/app.js" defer></script>
 </head>
-<body${sectionAttr}>
-<header class="site-header">
-  <div class="container header-inner">
-    <a href="/" class="brand" aria-label="GhostTalk — на главную">
-      <img src="/assets/ghosttalk-avatar.jpg" alt="GhostTalk" class="nav-avatar" width="36" height="36">
-      <span class="brand-name">GhostTalk</span>
-    </a>
-    <nav class="site-nav" aria-label="Основная навигация">
-      <a href="/#overview" class="nav-link">Обзор</a>
-      <a href="/#features" class="nav-link">Возможности</a>
-      <a href="/download" class="nav-link nav-link-download">Скачать</a>
-      <a href="/pricing" class="nav-link">Pricing</a>
-      <a href="/#status" class="nav-link">Статус</a>
-    </nav>
-    <div class="header-actions">
-      <a href="/cabinet/" class="btn btn-primary btn-sm">Войти в кабинет</a>
-    </div>
-  </div>
-</header>
-
-<aside id="download-popup" class="download-popup" role="dialog" aria-label="Скачать GhostTalk для Linux">
-  <div class="download-popup-head">
-    <span class="download-popup-pill">Свежая сборка · v0.1.15</span>
-    <button id="download-popup-close" type="button" class="download-popup-close" aria-label="Закрыть окно">×</button>
-  </div>
-  <p class="download-popup-title">Скачайте GhostTalk Desktop</p>
-  <p class="download-popup-text">Невидимое окно, 10-дневная сессия, новый интерфейс и гайд при первом входе.</p>
-  <div class="download-popup-actions">
-    <a href="/downloads/GhostTalk_0.1.15_amd64.deb" download class="btn btn-download-primary btn-sm">Скачать .deb (47 МБ)</a>
-    <a href="/download" class="download-popup-more">Подробнее</a>
-  </div>
-</aside>
-
-<main>
-  <section id="overview" class="hero">
-    <div class="container hero-grid">
-      <div class="hero-copy">
-        <div class="hero-kicker">
-          <span class="kicker-dot" aria-hidden="true"></span>
-          <span>Скрытый оверлей · 2 канала речи · Live AI</span>
-        </div>
-        <h1>Невидимый AI-ассистент для интервью и созвонов</h1>
-        <p class="hero-lead">
-          Подсказки в реальном времени поверх Zoom, Google Meet и Teams. Окно защищено от захвата экрана, раздельно слышит собеседника и вас, и опирается на ваши документы.
-        </p>
-        <div class="hero-cta">
-          <a href="/cabinet/" class="btn btn-primary btn-lg">Открыть кабинет</a>
-          <a href="#pricing" class="btn btn-secondary btn-lg">Посмотреть тарифы</a>
-        </div>
-        <dl class="hero-highlights">
-          <div>
-            <dt>Защита экрана</dt>
-            <dd>display-affinity</dd>
-          </div>
-          <div>
-            <dt>Ответы в эфире</dt>
-            <dd>Пословный стрим</dd>
-          </div>
-          <div>
-            <dt>Контекст</dt>
-            <dd>Гибридный RAG</dd>
-          </div>
-        </dl>
-      </div>
-
-      <div class="hero-mascot">
-        <div class="obsidian-frame">
-          <div class="frame-bar" aria-hidden="true">
-            <span class="frame-dot"></span>
-            <span class="frame-dot"></span>
-            <span class="frame-dot"></span>
-            <span class="frame-title">ghosttalk.overlay</span>
-            <span class="frame-badge">STEALTH ON</span>
-          </div>
-          <div class="mascot-stage">
-            <img src="/assets/ghosttalk-avatar.jpg" alt="16-битный призрак GhostTalk" class="hero-avatar" width="224" height="224">
-          </div>
-          <div class="pixel-bubble" role="note" aria-label="Реплика маскота">
-            <span class="pixel-star" aria-hidden="true">*</span>
-            <p class="pixel-text">Привет. На демонстрации экрана меня не видно, а подсказка к вопросу уже готова.<span class="pixel-cursor" aria-hidden="true"></span></p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section id="features" class="section">
-    <div class="container">
-      <div class="section-head">
-        <p class="section-eyebrow">Возможности</p>
-        <h2>Инструменты, которые работают тихо и точно</h2>
-        <p class="section-sub">От невидимого оверлея во время созвона до доказательного разбора интервью и аккуратных откликов.</p>
-      </div>
-      <div class="features-grid">
-        <article class="feature-card feature-card-wide">
-          <span class="feature-tag">Stealth</span>
-          <h3>Невидимое окно (display-affinity)</h3>
-          <p>Системный режим исключения из захвата экрана скрывает оверлей от демонстрации и записи в Zoom, Meet, Teams и Discord — вы видите подсказки, собеседники видят только ваш рабочий стол.</p>
-        </article>
-        <article class="feature-card">
-          <span class="feature-tag">Live Audio</span>
-          <h3>2-канальная речь и пословные ответы</h3>
-          <p>Раздельный захват микрофона и системного звука позволяет точно отличать вопросы интервьюера от ваших реплик и стримить ответ слово за словом без лишней задержки.</p>
-        </article>
-        <article class="feature-card">
-          <span class="feature-tag">Knowledge</span>
-          <h3>Гибридный RAG по документам</h3>
-          <p>Загружайте резюме, заметки о проектах, PDF и Markdown. Гибридный точный и смысловой поиск подтягивает релевантные факты из вашего опыта прямо во время ответа.</p>
-        </article>
-        <article class="feature-card">
-          <span class="feature-tag">Post-Interview</span>
-          <h3>Evidence Review v2</h3>
-          <p>Структурированный разбор прошедшего интервью с опорой на конкретные фрагменты транскрипта: сильные аргументы, пробелы в ответах и практические рекомендации.</p>
-        </article>
-        <article class="feature-card">
-          <span class="feature-tag">Job Search</span>
-          <h3>Безопасный помощник для HH.ru</h3>
-          <p>Локальное расширение браузера помогает подготовить подборку вакансий и сопроводительное письмо без передачи cookies и паролей на сервер — каждый отклик вы отправляете сами.</p>
-        </article>
-      </div>
-    </div>
-  </section>
-
-  <section id="download" class="section download-section">
-    <div class="container">
-      <div class="download-card">
-        <div class="download-card-main">
-          <span class="download-badge">Desktop · Свежая версия 0.1.15</span>
-          <h2>Скачать приложение GhostTalk</h2>
-          <p class="download-sub">Установите нативный клиент для Linux — с системным скрытием окна от демонстрации экрана, пословным стримингом ответов и 10-дневной сессией.</p>
-          <div class="download-actions">
-            <a href="/downloads/GhostTalk_0.1.15_amd64.deb" download class="btn btn-download-primary">Скачать установщик (.deb · Linux x64)</a>
-            <span class="download-meta">GhostTalk_0.1.15_amd64.deb · 47.4 МБ</span>
-          </div>
-        </div>
-        <div class="download-card-side">
-          <p class="download-install-label">Быстрая установка в терминале:</p>
-          <pre class="download-cmd"><code>sudo apt install ./GhostTalk_0.1.15_amd64.deb</code></pre>
-          <p class="download-platforms">Linux (Ubuntu / Debian x64) — доступно сейчас. Сборки для macOS и Windows — в разработке.</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section id="pricing" class="section section-alt">
-    <div class="container">
-      <div class="section-head">
-        <p class="section-eyebrow">Pricing</p>
-        <h2>Прозрачные тарифы под ваш ритм интервью</h2>
-        <p class="section-sub">Начните с базового плана и переключитесь на расширенный в любой момент в личном кабинете.</p>
-      </div>
-      <div class="pricing-grid">
-        <article class="price-card">
-          <div class="price-head">
-            <h3>Старт</h3>
-            <p class="price-desc">Для подготовки и первых технических и HR-созвонов.</p>
-            <div class="price-value">
-              <span class="price-amount">990 ₽</span>
-              <span class="price-period">/ месяц</span>
-            </div>
-          </div>
-          <ul class="price-list">
-            <li>Быстрые текстовые модели и потоковое распознавание речи</li>
-            <li>Невидимый режим окна (display-affinity)</li>
-            <li>До 5 документов в гибридном RAG</li>
-            <li>Базовый разбор встреч после созвона</li>
-            <li>Безопасный помощник откликов HH.ru</li>
-          </ul>
-          <a href="/cabinet/#billing" class="btn btn-secondary btn-block">Выбрать в кабинете</a>
-        </article>
-
-        <article class="price-card price-card-featured">
-          <div class="price-badge">Популярный</div>
-          <div class="price-head">
-            <h3>Про</h3>
-            <p class="price-desc">Для активного поиска работы и сложных системных интервью.</p>
-            <div class="price-value">
-              <span class="price-amount">2 490 ₽</span>
-              <span class="price-period">/ месяц</span>
-            </div>
-          </div>
-          <ul class="price-list">
-            <li>Все флагманские модели для текста и анализа скриншотов</li>
-            <li>Невидимый режим + 2-канальная речь с приоритетом</li>
-            <li>До 50 документов в гибридном RAG (PDF, Markdown, TXT)</li>
-            <li>Полный Evidence Review v2 по каждой встрече</li>
-            <li>Безопасный помощник откликов HH.ru</li>
-          </ul>
-          <a href="/cabinet/#billing" class="btn btn-primary btn-block">Выбрать в кабинете</a>
-        </article>
-
-        <article class="price-card">
-          <div class="price-head">
-            <h3>Команда</h3>
-            <p class="price-desc">Для менторов, карьерных центров и подготовки групп.</p>
-            <div class="price-value">
-              <span class="price-amount">6 900 ₽</span>
-              <span class="price-period">/ месяц</span>
-            </div>
-          </div>
-          <ul class="price-list">
-            <li>Все модели и повышенные лимиты на одновременные созвоны</li>
-            <li>Невидимый режим (display-affinity) для всех участников</li>
-            <li>Расширенная база документов RAG и шаблоны контекстов</li>
-            <li>Evidence Review v2 и история разборов команды</li>
-            <li>Приоритетная поддержка и онбординг</li>
-          </ul>
-          <a href="/cabinet/#billing" class="btn btn-secondary btn-block">Выбрать в кабинете</a>
-        </article>
-      </div>
-    </div>
-  </section>
-
-  <section id="status" class="section">
-    <div class="container">
-      <div class="status-panel">
-        <div class="status-header">
-          <div>
-            <p class="section-eyebrow">Мониторинг</p>
-            <h2>Статус моделей</h2>
-          </div>
-          <div class="status-meta">
-            <span id="status-location" class="location-pill">Сервер: Европа</span>
-            <button id="status-refresh" type="button" class="btn btn-secondary btn-sm">Обновить</button>
-          </div>
-        </div>
-        <div class="status-legend" aria-label="Обозначения статуса">
-          <span class="legend-item"><span class="dot dot-green" aria-hidden="true"></span>Работает (STT &lt; 1.2 с · LLM &lt; 4.5 с)</span>
-          <span class="legend-item"><span class="dot dot-yellow" aria-hidden="true"></span>Задержка (STT до 3 с · LLM до 10 с)</span>
-          <span class="legend-item"><span class="dot dot-red" aria-hidden="true"></span>Не работает — переключите</span>
-        </div>
-        <p id="status-message" class="status-message" role="status">Загружаем статус…</p>
-        <ul id="status-list" class="status-list" aria-live="polite"></ul>
-      </div>
-    </div>
-  </section>
-</main>
-
-<footer class="site-footer">
-  <div class="container footer-inner">
-    <div class="footer-brand">
-      <img src="/assets/ghosttalk-avatar.jpg" alt="" class="footer-avatar" width="24" height="24">
-      <span>GhostTalk</span>
-    </div>
-    <div class="footer-links">
-      <a href="/#overview">Обзор</a>
-      <a href="/#features">Возможности</a>
-      <a href="/download">Скачать</a>
-      <a href="/pricing">Pricing</a>
-      <a href="/#status">Статус</a>
-      <a href="/cabinet/">Кабинет</a>
-    </div>
-  </div>
-</footer>
-<div id="cookie-banner" class="cookie-banner" role="dialog" aria-live="polite" aria-label="Уведомление об использовании cookies" hidden>
-  <div class="cookie-banner-inner">
-    <p class="cookie-banner-text">
-      Мы используем технические файлы cookie для работы личного кабинета и сохранения вашей сессии.
-      Продолжая пользоваться сайтом, вы соглашаетесь с использованием cookies.
-    </p>
-    <button id="cookie-banner-accept" type="button" class="btn btn-primary btn-sm">Согласен</button>
-  </div>
-</div>
-</body>
-</html>`;
+<body${section ? ` data-initial-section="${section}"` : ''}>
+${header}
+<main id="content">${content}</main>
+${footer(policy)}
+</body></html>`;
 }
 
-export const landingHtml = renderPage({ title: 'GhostTalk — Невидимый AI-ассистент для интервью и созвонов' });
-export const pricingHtml = renderPage({ title: 'GhostTalk — Тарифы', initialSection: 'pricing' });
-export const downloadHtml = renderPage({ title: 'GhostTalk — Скачать приложение', initialSection: 'download' });
+const demo = `<section class="demo" aria-label="Интерактивный пример созвона">
+  <img class="mascot" src="/assets/mascot.webp" width="178" height="178" alt="Маскот GhostTalk — привидение в синих наушниках">
+  <header class="demo-head">
+    <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+    <span class="demo-title">Интервью · Senior Backend Engineer</span>
+    <span class="pill"><i class="dot"></i>Демо без записи</span>
+  </header>
+  <div class="call-grid" id="call-grid">
+    <div class="caller">
+      <img class="video" src="/assets/interviewer.webp" width="1337" height="1177" alt="Собеседник в демонстрационном звонке">
+      <div class="video-off" hidden>${icon('video-off')}<span>Камера выключена</span></div>
+      <span class="who">Алексей · Интервьюер</span>
+      <span class="speaking">${icon('waveform')}<span>Говорит</span></span>
+    </div>
+    <div class="shared">
+      <div class="code" aria-hidden="true">
+        <span>// System Design: Sharded PostgreSQL Cluster</span>
+        <pre><b>CREATE TABLE</b> outbox (
+  id uuid <b>PRIMARY KEY</b>,
+  tenant_id bigint <b>NOT NULL</b>,
+  event_type text <b>NOT NULL</b>,
+  payload jsonb,
+  created_at timestamptz <b>DEFAULT</b> now()
+);
+
+<b>CREATE INDEX</b> outbox_tenant_idx
+  <b>ON</b> outbox (tenant_id, created_at);</pre>
+      </div>
+      <button type="button" class="app-shot" aria-label="Увеличить окно приложения GhostTalk" aria-haspopup="dialog">
+        <img src="/assets/focus-0.webp" width="1168" height="888" alt="Режим «Фокус» в GhostTalk: вопрос про PostgreSQL, короткий и полный ответы, поле для своего вопроса">
+        <span class="zoom">${icon('arrows-maximize')}</span>
+      </button>
+      <div class="demo-caption">GhostTalk · Режим «Фокус»</div>
+    </div>
+  </div>
+  <div id="call-ended" class="call-ended" hidden><p>Демонстрация завершена</p><button type="button" class="btn primary" id="restart">${icon('player-play')}Начать заново</button></div>
+  <div class="demo-controls" id="demo-controls">
+    <div class="example-pager"><button class="tool" type="button" id="previous-example" aria-label="Предыдущий пример">${icon('arrow-left')}</button>
+      <span id="example-count" aria-live="polite">Вопрос 1 из 3</span>
+      <button class="tool" type="button" id="next-example" aria-label="Следующий пример">${icon('arrow-right')}</button></div>
+    <div class="call-tools">
+      <button type="button" class="tool toggle" id="demo-mic" aria-label="Голос собеседника в примере" aria-pressed="true" title="Показать или скрыть активность голоса">${icon('microphone')}${icon('microphone-off')}</button>
+      <button type="button" class="tool toggle" id="demo-video" aria-label="Видео в примере" aria-pressed="true" title="Показать или скрыть видео">${icon('video')}${icon('video-off')}</button>
+      <button type="button" class="tool toggle" id="demo-share" aria-label="Демонстрация кода в примере" aria-pressed="true" title="Показать или скрыть редактор кода">${icon('screen-share')}${icon('screen-share-off')}</button>
+      <button type="button" class="end" id="end-demo">Завершить</button>
+    </div>
+    <span class="device-note">Камера и микрофон не используются</span>
+  </div>
+  <dialog id="zoom-dialog" aria-label="Окно GhostTalk">
+    <header><strong>GhostTalk · Фокус</strong><button type="button" class="tool" id="close-zoom" autofocus aria-label="Закрыть">${icon('x')}</button></header>
+    <img width="1168" height="888" alt="Пример ответа GhostTalk на вопрос собеседника">
+    <button type="button" id="zoom-next" class="btn secondary">Следующий вопрос ${icon('arrow-right')}</button>
+  </dialog>
+</section>`;
+
+const features = `<section class="wide section features" id="features">
+  <div class="kicker">Возможности</div>
+  <h2>До, во время и после интервью</h2>
+  <div class="feature-grid">
+    <article class="panel feature privacy"><span class="tag">Окно</span>
+      <h3>Проверка перед показом экрана</h3>
+      <p>GhostTalk проверяет, может ли система исключить окно из захвата. Результат зависит от окружения Linux и программы для звонков.</p>
+      <div class="feature-screen">${icon('device-desktop-off')}<div><strong>Linux · X11</strong><span>Проверьте видимость перед звонком</span></div></div>
+    </article>
+    <article class="panel feature channels"><span class="tag">Речь</span>
+      <h3>Два канала звука</h3>
+      <p>Реплики собеседника и ваш голос идут раздельно. Включайте каналы по одному и читайте ответ по мере его появления.</p>
+      <div class="feature-screen tracks"><span>01 · Собеседник ${icon('waveform')}</span><span>02 · Микрофон ${icon('waveform')}</span></div>
+    </article>
+    <article class="panel feature"><span class="tag">Материалы</span>
+      <h3>Ответы по вашим файлам</h3>
+      <p>Добавьте резюме и заметки о проектах. GhostTalk найдёт фрагменты, которые помогут ответить на вопрос.</p>
+      <div class="file-list"><span>резюме.pdf</span><span>проекты.md</span></div>
+    </article>
+    <article class="panel feature"><span class="tag">Разбор</span>
+      <h3>Обратная связь с примерами</h3>
+      <p>Вернитесь к сложному вопросу и откройте в стенограмме реплику, на которой основана рекомендация.</p>
+      <span class="detail">${icon('checklist')}Вопросы и ответы в истории</span>
+    </article>
+    <article class="panel feature"><span class="tag">Поиск работы · Бета</span>
+      <h3>Помощник для hh.ru</h3>
+      <p>Сравнивайте требования вакансий с опытом из резюме. Проверяйте текст отклика перед отправкой.</p>
+      <span class="detail">${icon('shield-lock')}Вход через ваш браузер</span>
+    </article>
+  </div>
+</section>`;
+
+function downloadSection(file: DesktopDownload | null) {
+  const size = file ? (file.bytes / 1_048_576).toLocaleString('ru-RU', { maximumFractionDigits: 1 }) : '';
+  return `<section class="wide section panel download" id="download">
+    <div><span class="pill">Desktop${file ? ' · v' + file.version : ''} · Linux x64</span>
+    <h2>Скачать приложение GhostTalk</h2>
+    <p>Для Ubuntu и Debian с X11. Откройте пакет через установщик системы или выполните команду из папки загрузок.</p>
+    ${file ? `<a class="btn primary" href="${file.downloadUrl}" download>${icon('download')}Скачать .deb · ${size} МБ</a>` :
+      '<p class="not-available" role="status">Проверенный установщик пока недоступен.</p>'}</div>
+    <div class="download-side">${file ? `<div class="terminal">
+      <header>Терминал<button type="button" id="copy" class="chip">${icon('copy')}<span>Копировать</span></button></header>
+      <code id="install">sudo apt install ./${file.filename}</code></div>
+      <div class="bits"><span><i class="dot"></i>Linux x64 · X11</span><span>${file.signed ? 'Подписанный манифест' : 'Бета-версия'}</span></div>
+      <details><summary>Контрольная сумма SHA-256</summary><code>${file.sha256}</code></details>` :
+      '<div class="terminal"><header>Системные требования</header><code>Ubuntu / Debian · x86_64 · X11</code></div>'}
+      <p class="hint">Другие системы и Wayland не поддерживаются.</p>
+    </div>
+  </section>`;
+}
+
+const planNames = { trial: 'Пробный', start: 'Старт', pro: 'Про' };
+function planCard(plan: CommercialPlan, policy: CommercialPolicy) {
+  const enabled = policy.mode === 'commercial' && plan.enabled;
+  const available = enabled && (plan.key === 'trial' || policy.billingEnabled);
+  const highlight = plan.key === 'start';
+  const price = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', minimumFractionDigits: 0 }).format(plan.priceMinor / 100);
+  const limits = plan.limits;
+  const items = enabled ? [
+    'Встречи: ' + Math.floor(limits.live_seconds / 60) + ' мин ' + (limits.live_seconds % 60 ? limits.live_seconds % 60 + ' с' : ''),
+    'Тренировочные вопросы: ' + limits.practice_turns,
+    'Разборы: ' + limits.review_jobs,
+    'Документы: ' + limits.document_count,
+    'Запросы по тексту: ' + limits.text_requests,
+    'Запросы по снимку: ' + limits.vision_requests,
+    'Поиск по материалам: ' + limits.embedding_requests,
+  ] : ({
+    trial: ['Знакомство с приложением', 'Вход через личный кабинет', 'Без привязки карты'],
+    start: ['Подготовка к собеседованию', 'Подсказки во время встречи', 'Разбор ответов'],
+    pro: ['Серия собеседований', 'Работа со своими документами', 'Сравнение результатов'],
+  })[plan.key];
+  return `<article class="panel plan${highlight ? ' featured' : ''}">
+    <h3>${planNames[plan.key]}</h3>
+    <div class="price">${enabled ? `${price} <span>за ${plan.durationDays} дн.</span>` :
+      `<span>${plan.key === 'trial' && policy.mode === 'beta' ? 'Бета по приглашению' : 'Условия уточняются'}</span>`}</div>
+    <ul>${items.map(item => `<li>${icon('check')}${item}</li>`).join('')}</ul>
+    ${available || (policy.mode === 'beta' && plan.key === 'trial') ?
+      `<a class="btn ${highlight ? 'primary' : 'secondary'}" href="/cabinet/#billing">${policy.mode === 'beta' ? 'Войти в кабинет' : 'Открыть в кабинете'}</a>` :
+      '<span class="btn locked">Продажи закрыты</span>'}
+  </article>`;
+}
+
+function pricingSection(policy: CommercialPolicy) {
+  return `<section class="wide section pricing" id="pricing"><div class="kicker">Тарифы</div>
+    <h2>${policy.billingEnabled ? 'Выберите доступ для подготовки' : 'Доступ к GhostTalk'}</h2>
+    <p>${policy.billingEnabled ? 'Разовая оплата без автоматического продления.' :
+      policy.mode === 'beta' ? 'Сейчас идёт закрытая бета. Платные тарифы пока недоступны.' : 'Платные тарифы пока недоступны.'}</p>
+    <div class="plans">${Object.values(policy.plans).map(plan => planCard(plan, policy)).join('')}</div>
+  </section>`;
+}
+const statusBar = `<section class="wide section panel telemetry" id="status" aria-label="Статус моделей">
+  <header><h2 class="kicker">Статус моделей</h2><span id="status-message" role="status">Загружаем данные…</span>
+    <span id="status-location"></span>
+    <button type="button" id="status-refresh" class="chip">${icon('refresh')}Обновить</button></header>
+  <div id="status-list"></div>
+  <div class="measure-note"><span>Медиана за 15 минут · Речь — до первого слова, ответ — до первого токена. Нужно не менее 5 замеров.</span>
+  <button class="chip" id="more-models" type="button" hidden>Все модели</button></div>
+</section>`;
+
+export function renderPage(policy: CommercialPolicy, file: DesktopDownload | null, section?: 'pricing' | 'download') {
+  const title = section === 'pricing' ? 'Тарифы' : section === 'download' ? 'Скачать для Linux' : 'AI-ассистент для интервью и созвонов';
+  return documentPage(title, `<section class="hero" id="overview">
+  <div class="intro">
+    <div class="pill"><i class="dot"></i>Linux x64 · 2 канала речи · ${policy.mode === 'beta' ? 'Закрытая бета' : 'Live AI'}</div>
+    <h1>AI-ассистент для интервью <br>и рабочих созвонов</h1>
+    <p>GhostTalk различает ваш голос и голос собеседника, подсказывает ответы по вашим материалам и помогает разобрать встречу.</p>
+    <div class="actions">
+      <a class="btn primary" ${file ? `href="${file.downloadUrl}" download` : 'href="#download"'}>${icon('download')}${file ? 'Скачать для Linux (.deb)' : 'Установка на Linux'}</a>
+      <a class="btn secondary" href="/cabinet/">Открыть кабинет ${icon('arrow-right')}</a>
+    </div>
+  </div>${demo}
+</section>
+${features}
+${downloadSection(file)}
+${pricingSection(policy)}
+${statusBar}`, policy, section);
+}
+
+const legalLabels = { privacy: 'Конфиденциальность', terms: 'Условия использования', refunds: 'Возвраты' };
+export function legalPage(page: keyof typeof legalLabels, policy: CommercialPolicy) {
+  const title = legalLabels[page];
+  const beta = {
+    privacy: 'Для входа используем электронную почту и cookie сессии. Подтверждение уведомления о cookie хранится в вашем браузере. В кабинете сохраняются контексты, загруженные материалы, история встреч и разборы. Для подсказок звук, текст, фрагменты документов или выбранные снимки могут передаваться сервисам распознавания и моделям. Включайте запись только с разрешения участников. Управление своими данными доступно в кабинете.',
+    terms: 'Доступ к бета-версии предоставляется по приглашению. Используйте подсказки и передавайте данные только в тех случаях, когда это разрешено участниками и правилами встречи. Проверяйте ответы моделей самостоятельно.',
+    refunds: 'Продажи не открыты. В бета-версии плату за доступ не взимаем.',
+  };
+  return documentPage(title, `<article class="legal wide"><div class="kicker">GhostTalk · ${policy.mode === 'beta' ? 'Закрытая бета' : 'Версия ' + escape(policy.policyVersion)}</div>
+    <h1>${title}</h1>
+    ${policy.legal.operator ? `<strong>${escape(policy.legal.operator)}</strong>` : ''}
+    <p>${escape(policy.mode === 'commercial' ? policy.legal[page] : beta[page])}</p>
+    <a class="btn secondary" href="/cabinet/#privacy">Управление данными ${icon('arrow-right')}</a>
+  </article>`, policy);
+}

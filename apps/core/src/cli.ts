@@ -8,8 +8,10 @@ import { loadCoreConfig } from './config.js';
 import { createDb, type Db } from './db.js';
 import { migrate } from './migrate.js';
 import { createSigner } from './auth/tokens.js';
+import { blockAccount } from './account-access.js';
+import { setCommercialPolicy } from './commercial-policy.js';
 import {
-  allowEmail, disallowEmail, ensureUser, listAllowed, requestCode,
+  allowEmail, disallowEmail, ensureUser, listAllowed, normalizeEmail, requestCode,
 } from './auth/codes.js';
 import { listCatalog, parseCatalog, setEnabled, syncCatalog, type CatalogFile } from './catalog.js';
 import { setDualAnswer, setLanguage, setModel } from './settings.js';
@@ -416,6 +418,12 @@ function buildProgram(a: CliDeps): Command {
   });
 
   const user = group(program, 'user');
+  configure(user.command('block <email>')).action(async (email: string) => {
+    await blockAccount(db, z.string().email().max(320).parse(normalizeEmail(email)), true, now());
+  });
+  configure(user.command('unblock <email>')).action(async (email: string) => {
+    await blockAccount(db, z.string().email().max(320).parse(normalizeEmail(email)), false, now());
+  });
   configure(user.command('show <email>')).action(async (email: string) => {
     const u = await ensureUser(db, email, now());
     const { rows } = await db.query(
@@ -641,6 +649,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } else {
       const config = loadCoreConfig();
       db = createDb(config.databaseUrl, undefined, (code) => console.error(`Соединение с базой потеряно ${code ?? ''}`.trim()));
+      setCommercialPolicy(db, config.commercial);
       await migrate(db);
       const key = config.jwtPrivateKey;
       // No admin command signs a token: the key is read only if something asks for a signature.

@@ -1,10 +1,23 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { CoreError, verifyToken, type UserDto } from '@ia/shared';
+import { CoreError, type UserDto } from '@ia/shared';
 import type { Db } from './db.js';
 import type { CoreConfig } from './config.js';
 import type { Mailer } from './auth/mailer.js';
-import { confirmCode, normalizeEmail, requestCode } from './auth/codes.js';
+import { commercialAuthIp, confirmLogin, deliverLoginCode } from './auth/codes.js';
+import {
+  acceptAccountConsent, assertAccountAccess, authenticateAccount, consentBodyVersionMax, readAccountAccess, revokeAccountSessions,
+  type AccountSigner,
+} from './account-access.js';
+import {
+  AccountExportUnavailable, exportAccountData, exportMeetingData, exportPracticeData, requestAccountDeletion,
+} from './account-data.js';
+import { nextMeetingGoal, selectMeetingGoal } from './meeting-permissions.js';
+import { commercialPolicy } from './commercial-policy.js';
+import { accountPasswordSchema, hasAccountPassword, setAccountPassword } from './account-password.js';
+import { registerBillingRoutes } from './billing-routes.js';
+import { registerPracticeRoutes } from './practice-routes.js';
+import type { BillingDeps } from './billing.js';
 import { approveDesktopHandoff } from './desktop-browser-auth.js';
 import { isUuid } from './ids.js';
 import { listCabinetMeetings, readCabinetMeeting, readCabinetMeetingRecord } from './cabinet-meetings.js';
@@ -49,7 +62,9 @@ const confirmation = z.object({ email, code: z.string().trim().regex(/^\d{6}$/) 
 
 interface CabinetOptions {
   db: Db;
-  signer: { sign(user: UserDto): Promise<string>; jwks(): { keys: object[] } };
+  billing?: BillingDeps;
+  signer: AccountSigner;
+  now?: () => number;
   mailer: Mailer;
   config: CoreConfig;
   evidenceReviewEnabled: boolean;
@@ -91,7 +106,7 @@ function sessionToken(header: string | undefined): string | undefined {
 
 export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app,
-  { db, signer, mailer, config, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession },
+  { db, signer, mailer, config, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession, now = Date.now, billing },
 ) => {
   app.addHook('onRequest', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -107,45 +122,112 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
     const { email: raw } = login.parse(req.body);
     // The legacy development mailer logs codes without SMTP. Never use that fallback here.
     if (!config.smtpUrl) return reply.code(503).send({ error: 'unavailable', message: 'Почта недоступна' });
-    const addr = normalizeEmail(raw);
-    const { code } = await requestCode(db, addr, new Date(), config.devFixedCode);
-    await mailer.sendCode(addr, code);
+    await deliverLoginCode(db, mailer, raw, new Date(now()), commercialAuthIp(req.ip, req.headers['x-forwarded-for']), config.devFixedCode, true);
     return { ok: true };
   });
 
   app.post('/auth/confirm', async (req, reply) => {
     const { email: addr, code } = confirmation.parse(req.body);
-    const user = await confirmCode(db, addr, code, new Date());
-    reply.header('Set-Cookie', cookie(await signer.sign(user), config));
+    const { user, token } = await confirmLogin(db, addr, code, new Date(now()), {
+      signer, tokenTtlMs: config.tokenTtlMs, ip: commercialAuthIp(req.ip, req.headers['x-forwarded-for']), allowRegistration: true,
+    });
+    reply.header('Set-Cookie', cookie(token, config));
     return { user };
   });
 
-  app.post('/desktop-login/approve', async (req, reply) => {
+  const unauthorized = { error: 'unauthorized', message: 'Войдите в кабинет' };
+
+  const currentSession = async (cookieHeader: string | undefined) => {
+    try {
+      return await authenticateAccount(db, signer.jwks(), sessionToken(cookieHeader), new Date(now()));
+    } catch (error) {
+      if (!(error instanceof CoreError && error.code === 'access_denied')) throw error;
+    }
+  };
+
+  const currentUser = async (cookieHeader: string | undefined): Promise<UserDto | undefined> =>
+    (await currentSession(cookieHeader))?.user;
+
+  registerBillingRoutes(app, { ...(billing ?? { db, policy: commercialPolicy(db) }), currentUser });
+  registerPracticeRoutes(app, { db, requireUser: async req => (await currentUser(req.headers.cookie))?.id });
+
+  app.get('/account/goal', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    return nextMeetingGoal(db, user.id);
+  });
+  app.put('/account/goal', { bodyLimit: 1024 }, async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (!account) return reply.code(401).send(unauthorized);
+    return selectMeetingGoal(db, account, req.body, new Date(now()));
+  });
+  for (const path of ['/account/export', '/meetings/:id/export', '/practice/sessions/:id/export'] as const) {
+    app.get<{ Params: { id?: string } }>(path, async (req, reply) => {
+      const account = await currentSession(req.headers.cookie);
+      if (!account) return reply.code(401).send(unauthorized);
+      try {
+        const at = new Date(now());
+        const result = path === '/account/export' ? await exportAccountData(db, account, at)
+          : path === '/meetings/:id/export' ? await exportMeetingData(db, account, req.params.id!, at)
+          : await exportPracticeData(db, account, req.params.id!, at);
+        return reply.type('application/json; charset=utf-8')
+          .header('Content-Disposition', 'attachment; filename="' + result.filename + '"').send(result.body);
+      } catch (error) {
+        if (!(error instanceof AccountExportUnavailable)) throw error;
+        return reply.code(503).header('Retry-After', '60').send({ error: 'unavailable', message: error.message });
+      }
+    });
+  }
+  app.post('/account/delete', { bodyLimit: 1024 }, async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (!account) return reply.code(401).send(unauthorized);
+    const result = await requestAccountDeletion(db, account, req.body, new Date(now()));
+    reply.header('Set-Cookie', cookie('', config, true));
+    onInvalidateActiveSession?.(account.user.id);
+    return result;
+  });
+
+  app.post('/desktop-login/approve', async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (!account) return reply.code(401).send(unauthorized);
     const { handoffId } = z.object({ handoffId: z.string().uuid() }).strict().parse(req.body);
-    await approveDesktopHandoff(db, handoffId, user.id);
+    await approveDesktopHandoff(db, handoffId, account, new Date(now()));
     return { ok: true };
   });
 
-  const currentUser = async (cookieHeader: string | undefined): Promise<UserDto | undefined> => {
-    const token = sessionToken(cookieHeader);
-    if (!token) return;
-    let userId: string;
-    try {
-      userId = (await verifyToken(signer.jwks(), token)).userId;
-    } catch {
-      return;
-    }
-    if (!isUuid(userId)) return;
-    // Read the current profile, not stale token claims; never create a user while reading.
-    const { rows } = await db.query<{ id: string; email: string; role: UserDto['role']; created_at: Date }>(
-      `select u.id, u.email, u.role, u.created_at from users u
-       join allowed_emails a on a.email = u.email where u.id = $1`, [userId]);
-    const user = rows[0];
-    if (user) return { id: user.id, email: user.email, role: user.role, createdAt: user.created_at.toISOString() };
-  };
-  const unauthorized = { error: 'unauthorized', message: 'Войдите в кабинет' };
+  app.get('/account/access', async (req, reply) => {
+    const user = await currentUser(req.headers.cookie);
+    if (!user) return reply.code(401).send(unauthorized);
+    return { ...await readAccountAccess(db, user.id), passwordConfigured: await hasAccountPassword(db, user.id) };
+  });
+
+  app.route({
+    method: ['PUT', 'DELETE'], url: '/account/password', bodyLimit: 2048,
+    async handler(req, reply) {
+      const account = await currentSession(req.headers.cookie);
+      if (!account) return reply.code(401).send(unauthorized);
+      const password = req.method === 'DELETE' ? null : z.object({ password: accountPasswordSchema }).strict().parse(req.body).password;
+      await setAccountPassword(db, account, password, new Date(now()));
+      onInvalidateActiveSession?.(account.user.id);
+      return { passwordConfigured: password !== null };
+    },
+  });
+
+  app.post('/account/consent', { bodyLimit: 1024 }, async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (!account) return reply.code(401).send(unauthorized);
+    const { version } = z.object({ version: z.string().min(1).max(consentBodyVersionMax) }).strict().parse(req.body);
+    return acceptAccountConsent(db, account, version, new Date(now()));
+  });
+
+  app.post('/account/revoke-sessions', { bodyLimit: 1024 }, async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (!account) return reply.code(401).send(unauthorized);
+    await revokeAccountSessions(db, account, true, new Date(now()));
+    reply.header('Set-Cookie', cookie('', config, true));
+    onInvalidateActiveSession?.(account.user.id);
+    return { ok: true };
+  });
 
   void app.register(applicationRoutes, { prefix: '/applications', db, currentUser, nodeEnv: config.nodeEnv });
 
@@ -200,6 +282,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post<{ Params: { id: string } }>('/meetings/:id/review', { bodyLimit: 1024 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     if (!isUuid(req.params.id)) throw new CoreError('not_found');
     const body = req.body === undefined || req.body === null ? {} : reviewRequestBody.parse(req.body);
     const scope = { userId: user.id, meetingId: req.params.id };
@@ -218,6 +301,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post<{ Params: { id: string } }>('/meetings/:id/review/continue', { bodyLimit: 1024 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     if (!isUuid(req.params.id)) throw new CoreError('not_found');
     const body = req.body === undefined || req.body === null ? {} : continueReviewBody.parse(req.body);
     return continueEvidenceReview(db, { userId: user.id, meetingId: req.params.id }, evidenceReviewEnabled, {
@@ -370,6 +454,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post('/documents/semantic-settings', { bodyLimit: 1024 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     const { enabled, enqueueExisting } = semanticSettingsBody.parse(req.body);
     const modelKey = embeddingProvider?.enabled ? embeddingProvider.modelKey : undefined;
     const result = await setSemanticConsent(db, user.id, enabled, {
@@ -389,6 +474,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post('/documents', { bodyLimit: MAX_DOCUMENT_BASE64 + 4096 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     const { name, format, content } = z.object({
       name: z.string().transform(stripNul).pipe(z.string().trim().min(1).max(200)),
       format: z.enum(['txt', 'md', 'pdf']), content: z.string().min(1).max(MAX_DOCUMENT_BASE64),
@@ -399,6 +485,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post<{ Params: { id: string } }>('/documents/:id/reindex', { bodyLimit: 512 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     const { id } = req.params;
     if (!isUuid(id)) throw new CoreError('not_found');
     if (!embeddingProvider?.enabled) {
@@ -419,15 +506,19 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.post('/documents/search', { bodyLimit: 24_000 }, async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
+    if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     const { query } = z.object({ query: z.string().trim().min(1).max(2_000) }).strict().parse(req.body);
     const { results, mode } = await searchCabinetDocuments(db, user.id, query, { embeddingProvider });
     return { fragments: results.map(({ text }) => text), results, mode };
   });
 
-  app.post('/auth/logout', async (_req, reply) => {
-    // Client-side logout only: a copied token remains valid until its expiry.
+  app.post('/auth/logout', async (req, reply) => {
+    const account = await currentSession(req.headers.cookie);
+    if (account) {
+      await revokeAccountSessions(db, account, false, new Date(now()));
+      onInvalidateActiveSession?.(account.user.id);
+    }
     reply.header('Set-Cookie', cookie('', config, true));
-    onInvalidateActiveSession?.();
     return { ok: true };
   });
 };

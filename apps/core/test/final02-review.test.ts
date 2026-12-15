@@ -121,9 +121,14 @@ describe('FINAL-02: full chronological evidence review v2 & worker health', () =
       await syncCatalog(upgDb, devCatalog);
       await allowEmail(upgDb, 'legacy@example.com');
       const userId = await insertUser(upgDb, 'legacy');
-      const { meetingId } = await openMeeting(upgDb, { userId, title: 'Legacy v1 meeting', now: T0 });
+      // Model the historical 008 writer: current auth and lifecycle code use later tables.
+      const meetingId = randomUUID();
+      await upgDb.query("insert into meetings (id,user_id,title,started_at,state,last_event_at) values ($1,$2,'Legacy v1 meeting',$3,'active',$3)",
+        [meetingId, userId, T0]);
       const ev = utter(meetingId, +T0 + 10, 'Legacy v1 transcript phrase.');
-      await ingestEvents(upgDb, [ev], T0);
+      const { id: eventId, meetingId: _meetingId, at, type, ...payload } = ev;
+      await upgDb.query('insert into meeting_events (id,meeting_id,at,type,payload) values ($1,$2,$3,$4,$5)',
+        [eventId, meetingId, new Date(at), type, payload]);
       await closeMeeting(upgDb, meetingId, 'user', new Date(+T0 + 100));
 
       // Insert a v1 ready job before running 013_evidence_review_v2.sql.

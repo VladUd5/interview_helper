@@ -1,0 +1,49 @@
+name: Linux x64 release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_origin:
+        description: Canonical HTTPS origin of the Core service
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    environment: desktop-release-build
+    # display-affinity is provisioned by the operator on the build host.
+    runs-on: [self-hosted, Linux, X64, ghosttalk-linux-release]
+    timeout-minutes: 45
+    env:
+      RELEASE_CORE_ORIGIN: ${{ inputs.core_origin }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          clean: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          architecture: x64
+          cache: npm
+      - name: Check native dependencies
+        run: |
+          pkg-config --exists display-affinity x11 xext libpng webkit2gtk-4.1 gtk+-3.0
+          command -v dpkg-deb cc
+          rustup target list --installed | grep -x x86_64-unknown-linux-gnu
+      - run: npm ci
+      - run: bash apps/desktop/packaging/prepare.sh --commercial
+      - name: Bundle Linux package
+        working-directory: apps/desktop
+        run: cargo tauri build --config tauri.commercial.conf.json --target x86_64-unknown-linux-gnu --bundles deb --no-sign -- --locked
+      - run: node tools/release/stage-candidate.mjs --platform linux --output release-candidates
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-linux-x64
+          path: release-candidates/*
+          if-no-files-found: error
+          retention-days: 7

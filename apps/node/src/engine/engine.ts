@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CoreError, type Lane, type MeetingEvent, type Snapshot, type Verdict, type ActiveSession, type EndSessionInput, type SessionMeetingRef, type StartSessionInput, type ResumeSessionInput } from '@ia/shared';
-import type { EngineDeps } from './deps.js';
+import type { EngineDeps, RuntimeAccount, SessionMeter } from './deps.js';
 import { autoAnswerFrom } from './history.js';
 import { Meeting, type DesktopTurn } from './meeting.js';
 import { RUNTIME_DRAIN_MS, RUNTIME_LEASE_MS, RUNTIME_RENEW_MS, SessionJournal, type EventReader, type SessionCommand, type SessionScope } from './session.js';
 
-export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'bad_request' | 'restarting' | 'unsupported';
+export type EngineErrorCode = 'session_not_active' | 'limit' | 'access_denied' | 'access_unavailable' | 'bad_request' | 'restarting' | 'unsupported' | 'upgrade_required';
 export class EngineError extends Error {
   constructor(public code: EngineErrorCode, message?: string) {
     super(message ?? code);
@@ -27,8 +27,9 @@ export interface LaneHandle { audio(pcm: Buffer): void; close(): void; checkActi
 
 interface MeetingRec {
   meeting: Meeting; snapshot: Snapshot; userId: string; startedAt: number;
-  sessionEpoch?: number; session?: SessionJournal; autoLeaseTimer?: NodeJS.Timeout;
+  meter?: SessionMeter; sessionEpoch?: number; session?: SessionJournal; autoLeaseTimer?: NodeJS.Timeout;
   runtime?: { until: RuntimeDeadline; activationExpiresAt: number; abort: AbortController; timer?: NodeJS.Timeout };
+  accounts: Map<RuntimeAccount, () => void>;
   readers: Set<AnswerReader>; timers: Set<NodeJS.Timeout>; noStream: NodeJS.Timeout | null;
 }
 interface RuntimeDeadline { mono: number; wall: number }
@@ -47,8 +48,13 @@ export class MeetingEngine {
 
   constructor(private deps: EngineDeps) {}
 
+  private rejectUnscoped(): void {
+    if (this.deps.runtimeUsage) throw new EngineError('upgrade_required');
+  }
+
   async openMeeting(a: { userId: string; title: string; autoAnswer: boolean; resumeId?: string }):
     Promise<{ meetingId: string; startedAt: number }> {
+    this.rejectUnscoped();
     this.checkRunning();
     if (a.resumeId) {
       const rec = await this.resume(a.resumeId, a.userId);
@@ -80,7 +86,7 @@ export class MeetingEngine {
     }
     let rec: MeetingRec;
     try {
-      rec = this.register(snapshot, a.autoAnswer);
+      rec = await this.register(snapshot, a.autoAnswer);
     } catch (error) {
       await this.deps.core.closeMeeting(snapshot.meetingId, 'node').catch(() => {});
       throw error;
@@ -145,7 +151,7 @@ export class MeetingEngine {
         }
       }
       if (this.meetings.size >= this.deps.config.maxMeetings) return { ...current.meeting, canContinue: false };
-      this.register(result.snapshot, false, undefined, desktop);
+      await this.register(result.snapshot, false, undefined, desktop);
       this.service(result.meeting.meetingId, 'meeting_open', { autoAnswer: false });
       return this.sessionAvailability(current.meeting, a.userId);
     });
@@ -212,7 +218,7 @@ export class MeetingEngine {
         if (previous) this.release(previousId, previous, new EngineError('session_not_active'));
       }
       if (this.meetings.size >= this.deps.config.maxMeetings) return { ...current.meeting, canContinue: false };
-      const rec = this.register(result.snapshot, false, result.events, desktop);
+      const rec = await this.register(result.snapshot, false, result.events, desktop);
       rec.session!.publish({ kind: 'gap' });
       this.service(result.meeting.meetingId, 'lane_reconnect', { reason: 'session_resume' });
       return this.sessionAvailability(current.meeting, a.userId);
@@ -274,7 +280,8 @@ export class MeetingEngine {
     let current: ActiveSession;
     let until: RuntimeDeadline;
     try {
-      ({ current, until } = await this.readSessionAuthority(rec.userId, runtime.abort.signal));
+      const authority = () => this.readSessionAuthority(rec.userId, runtime.abort.signal);
+      ({ current, until } = await (rec.meter ? rec.meter.run(authority) : authority()));
     } catch (error) {
       if (error instanceof CoreError && (error.code === 'access_denied' || error.code === 'not_allowed')) {
         this.release(rec.snapshot.meetingId, rec, new EngineError('access_denied'));
@@ -298,12 +305,34 @@ export class MeetingEngine {
   }
 
   private checkRuntime(rec: MeetingRec): void {
+    this.checkAccounts(rec);
     const id = rec.snapshot.meetingId;
     if (this.meetings.get(id) !== rec || !this.runtimeValid(rec.runtime)) {
       const error = new EngineError('session_not_active');
       this.release(id, rec, error);
       throw error;
     }
+  }
+
+  private accountError(error: CoreError): EngineError {
+    return new EngineError(error.code === 'unavailable' ? 'access_unavailable' : 'access_denied');
+  }
+
+  private checkAccounts(rec: MeetingRec): void {
+    for (const account of rec.accounts.keys()) {
+      const failure = account.failure;
+      if (!failure) continue;
+      const error = this.accountError(failure);
+      this.release(rec.snapshot.meetingId, rec, error);
+      throw error;
+    }
+  }
+
+  private bindAccount(rec: MeetingRec, account = this.deps.currentAccount?.()): void {
+    this.checkAccounts(rec);
+    if (!account || rec.accounts.has(account)) return;
+    if (account.userId !== rec.userId) throw new EngineError('access_denied');
+    rec.accounts.set(account, account.watch(failure => this.release(rec.snapshot.meetingId, rec, this.accountError(failure))));
   }
 
   private armRuntimeExpiry(rec: MeetingRec): void {
@@ -418,6 +447,7 @@ export class MeetingEngine {
         epoch: a.expectedEpoch, commandLease: a.commandLease });
       this.checkRunning();
       this.checkRuntime(rec);
+      this.bindAccount(rec);
       return { rec, expiresAt };
     } catch (error) {
       if (error instanceof CoreError && (error.code === 'access_denied' || error.code === 'not_allowed')) {
@@ -448,6 +478,11 @@ export class MeetingEngine {
     return reader;
   }
 
+  async closeLegacyActiveMeeting(userId: string): Promise<void> {
+    this.rejectUnscoped();
+    await this.closeActiveMeeting(userId);
+  }
+
   async closeActiveMeeting(userId: string): Promise<void> {
     const id = this.byUser.get(userId);
     if (id) await this.closeById(id, 'user');
@@ -455,6 +490,7 @@ export class MeetingEngine {
 
   /** Close only the owned active in-memory ID; never restore or select another meeting. */
   async closeMeeting(a: { meetingId: string; userId: string }): Promise<void> {
+    this.rejectUnscoped();
     this.checkRunning();
     if (this.get(a.meetingId, a.userId).session) throw new CoreError('not_resumable');
     // No await between ownership validation and removal: a concurrent open cannot change the target.
@@ -462,24 +498,34 @@ export class MeetingEngine {
   }
 
   async setAutoAnswer(a: { meetingId: string; userId: string; on: boolean }): Promise<void> {
+    this.rejectUnscoped();
     this.checkRunning();
     const rec = await this.resume(a.meetingId, a.userId);
     if (rec.session) throw new CoreError('not_resumable');
+    this.bindAccount(rec);
     rec.meeting.setAutoAnswer(a.on);
     this.service(a.meetingId, 'auto_answer', { on: a.on });
   }
 
   async attachLane(a: {
     meetingId: string; userId: string; lane: Lane; activeOnly?: boolean;
-    sessionScope?: { expectedEpoch: number; commandLease: string };
+    sessionScope?: { expectedEpoch: number; commandLease: string }; isCancelled?(): boolean;
     onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void;
   }): Promise<LaneHandle> {
     this.checkRunning();
+    if (!a.sessionScope) this.rejectUnscoped();
     const rec = a.sessionScope
       ? (await this.authorizeSession({ userId: a.userId, meetingId: a.meetingId, ...a.sessionScope })).rec
       : a.activeOnly ? this.get(a.meetingId, a.userId) : await this.resume(a.meetingId, a.userId);
     if (rec.session && !a.sessionScope) throw new CoreError('not_resumable');
     if (!a.sessionScope && rec.sessionEpoch !== undefined) await this.validateSession(rec);
+    if (a.isCancelled?.()) throw new EngineError('session_not_active');
+    this.bindAccount(rec);
+    if (rec.meter) {
+      await rec.meter.prepareAudio();
+      this.checkRuntime(rec);
+      if (a.isCancelled?.()) throw new EngineError('session_not_active');
+    }
     let ended = false;
     const detached = (reason: string): void => {
       if (ended) return;
@@ -492,7 +538,7 @@ export class MeetingEngine {
     });
     this.deps.log.info({ meetingId: a.meetingId, userId: a.userId, lane: a.lane }, 'lane attached');
     this.armNoStream(rec);
-    const checkActive = rec.runtime ? () => this.checkRuntime(rec) : undefined;
+    const checkActive = rec.runtime ? () => this.checkRuntime(rec) : () => this.checkAccounts(rec);
     return {
       checkActive,
       audio: (pcm) => { checkActive?.(); this.deps.metrics?.chunkIn(); handle.audio(pcm); },
@@ -505,15 +551,18 @@ export class MeetingEngine {
   }
 
   async ask(a: { meetingId: string; userId: string; text: string; images: ImageIn[]; activeOnly?: boolean; reader?: AnswerReaderOptions }): Promise<AnswerReader> {
+    this.rejectUnscoped();
     this.checkRunning();
     const rec = a.activeOnly ? this.get(a.meetingId, a.userId) : await this.resume(a.meetingId, a.userId);
     if (rec.session) throw new CoreError('not_resumable');
     if (rec.sessionEpoch !== undefined) await this.validateSession(rec);
+    this.bindAccount(rec);
     const inner = rec.meeting.ask(a.text, a.images, a.reader);
     // the engine keeps a reader only while it is being read: a finished or closed one leaves the set
     const reader: AnswerReader = {
       ...(inner.turnId === undefined ? {} : { turnId: inner.turnId }),
       get currentChunk() { return inner.currentChunk; },
+      checkActive: () => this.checkAccounts(rec),
       async *[Symbol.asyncIterator]() {
         try { yield* inner; } finally { rec.readers.delete(reader); }
       },
@@ -586,7 +635,7 @@ export class MeetingEngine {
     if (!this.hasSpeechCapacityFor()) {
       throw new EngineError('limit', 'Достигнут предел подключений распознавания речи на сервере (limit)');
     }
-    const rec = this.register(snapshot, autoAnswerFrom(events), events);
+    const rec = await this.register(snapshot, autoAnswerFrom(events), events);
     this.service(meetingId, 'lane_reconnect', { reason: 'node_restart' });
     this.deps.log.info({ meetingId, userId }, 'meeting restored');
     return rec;
@@ -617,13 +666,27 @@ export class MeetingEngine {
     return speech.provider !== 'nexara';
   }
 
-  private register(snapshot: Snapshot, autoAnswer: boolean, history?: MeetingEvent[], desktop?: DesktopRegistration): MeetingRec {
+  private async register(snapshot: Snapshot, autoAnswer: boolean, history?: MeetingEvent[], desktop?: DesktopRegistration): Promise<MeetingRec> {
     // Desktop may use pinned document lookup, never the mutable legacy document search.
     const { searchDocuments: _search, ...withoutSearch } = this.deps;
     const id = snapshot.meetingId;
     const sessionEpoch = desktop?.epoch;
+    const account = this.deps.currentAccount?.();
     let rec: MeetingRec;
-    const canServe = () => this.runtimeValid(rec?.runtime) && this.meetings.get(id) === rec;
+    const meter = desktop && await this.deps.runtimeUsage?.session({
+      snapshot, epoch: desktop.epoch, runtimeId: this.runtimeId, speech: this.deps.speech,
+      onFailure: (error) => {
+        const code = error instanceof CoreError && error.code === 'access_denied' ? 'access_denied' : 'restarting';
+        if (rec) this.release(id, rec, new EngineError(code));
+      },
+    });
+    try {
+      this.checkRunning();
+      if (account && account.userId !== snapshot.userId) throw new EngineError('access_denied');
+      if (account?.failure) throw this.accountError(account.failure);
+    } catch (error) { meter?.close(); throw error; }
+    const accountActive = () => ![...rec.accounts.keys()].some(authorization => authorization.failure);
+    const canServe = () => this.runtimeValid(rec?.runtime) && this.meetings.get(id) === rec && accountActive();
     const session = sessionEpoch === undefined ? undefined : new SessionJournal(sessionEpoch, () => {
       if (rec.autoLeaseTimer) { clearTimeout(rec.autoLeaseTimer); rec.timers.delete(rec.autoLeaseTimer); rec.autoLeaseTimer = undefined; }
       if (rec.meeting.desktopAutoAnswer) {
@@ -631,19 +694,21 @@ export class MeetingEngine {
         this.service(snapshot.meetingId, 'auto_answer', { on: false });
       }
     });
-    const safeDeps = { ...withoutSearch, sink: { push: (event: Parameters<EngineDeps['sink']['push']>[0]) =>
+    const safeDeps = { ...withoutSearch, ...(meter ? { meter, speech: meter.speech } : {}), sink: { push: (event: Parameters<EngineDeps['sink']['push']>[0]) =>
       this.deps.sink.push({ ...event, epoch: sessionEpoch }) }, config: { ...withoutSearch.config, earlyStart: false, classifierEnabled: false } };
     const meeting = new Meeting({ snapshot, autoAnswer, deps: sessionEpoch === undefined ? this.deps : safeDeps, history,
+      ...(account ? { canServe: accountActive } : {}),
       ...(session ? { desktop: { canServe, onEvent: (event) => { if (canServe()) session.publish(event); } } } : {}) });
     rec = {
       ...(desktop ? { sessionEpoch: desktop.epoch, session,
         runtime: { until: desktop.until, activationExpiresAt: desktop.activationExpiresAt, abort: new AbortController() } } : {}),
-      meeting, snapshot, userId: snapshot.userId, startedAt: desktop?.startedAt ?? meeting.startedAt,
-      readers: new Set(), timers: new Set(), noStream: null,
+      meter, meeting, snapshot, userId: snapshot.userId, startedAt: desktop?.startedAt ?? meeting.startedAt,
+      accounts: new Map(), readers: new Set(), timers: new Set(), noStream: null,
     };
     this.meetings.set(id, rec);
     this.byUser.set(rec.userId, id);
     try {
+      this.bindAccount(rec, account);
       meeting.warmSpeech();
     } catch (error) {
       const err = error instanceof EngineError ? error : new EngineError('limit', 'Недостаточно свободных каналов распознавания речи');
@@ -723,6 +788,8 @@ export class MeetingEngine {
     if (this.meetings.get(id) !== rec) return;
     this.meetings.delete(id);
     if (this.byUser.get(rec.userId) === id) this.byUser.delete(rec.userId);
+    for (const unwatch of rec.accounts.values()) unwatch();
+    rec.accounts.clear();
     if (rec.runtime) {
       clearTimeout(rec.runtime.timer);
       rec.runtime.abort.abort();
@@ -732,6 +799,7 @@ export class MeetingEngine {
     }
     for (const t of rec.timers) { clearTimeout(t); clearInterval(t); }
     rec.timers.clear();
+    rec.meter?.close();
     rec.session?.close(err);
     rec.meeting.close(err);
     for (const r of [...rec.readers]) { try { r.close(err); } catch { /* already closed */ } }

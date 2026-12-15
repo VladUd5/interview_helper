@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { CoreError } from '@ia/shared';
 import type { Db } from './db.js';
+import { assertUsageGrant, requireEntitlement } from './entitlements.js';
 import { stripNul } from './nul.js';
 import {
   EmbeddingError,
@@ -15,7 +16,7 @@ import {
   type QueryVectorCache,
   type RetrievalOptions,
   defaultQueryVectorCache,
-  reserveDbEmbeddingBudget,
+  embedWithBudget,
   searchCabinetHybrid,
 } from './document-retrieval.js';
 
@@ -93,6 +94,7 @@ export async function uploadDocument(
   const client = await db.connect();
   try {
     await client.query('begin');
+    const plan = await requireEntitlement(db, client, userId);
     const { rows: [existing] } = await client.query<DocumentSummary>(
       `select id, name, format, state, created_at as "createdAt",
               semantic_state as "semanticState", semantic_model_key as "semanticModelKey",
@@ -110,7 +112,9 @@ export async function uploadDocument(
       'select count(*)::int as n from documents where user_id = $1',
       [userId],
     );
-    if ((countRow?.n ?? 0) >= quotas.maxDocumentsPerUser) {
+    const count = countRow?.n ?? 0;
+    if (plan && count >= plan.limits.document_count) throw new CoreError('access_denied', 'Превышен лимит документов для аккаунта');
+    if (count >= quotas.maxDocumentsPerUser) {
       throw new CoreError('invalid', 'Превышен лимит документов для аккаунта');
     }
 
@@ -381,6 +385,8 @@ export async function setSemanticConsent(
   const client = await db.connect();
   try {
     await client.query('begin');
+    if (enabled) await requireEntitlement(db, client, userId, { kind: 'embedding_requests' });
+    else await client.query('select 1 from users where id=$1 for no key update', [userId]);
     const { rows: [setting] } = await client.query<{ enabled: boolean; updatedAt: Date }>(
       `insert into user_embedding_settings (user_id, enabled, updated_at)
        values ($1, $2, now())
@@ -492,6 +498,7 @@ export async function requestDocumentReindex(
   const client = await db.connect();
   try {
     await client.query('begin');
+    const plan = await requireEntitlement(db, client, userId);
     const { rows: [consent] } = await client.query<{ enabled: boolean }>(
       'select enabled from user_embedding_settings where user_id = $1',
       [userId],
@@ -500,14 +507,23 @@ export async function requestDocumentReindex(
       throw new CoreError('access_denied', 'Сначала включите согласие на семантическую индексацию');
     }
 
-    const { rows: [doc] } = await client.query<{ id: string; state: DocumentExtractionState }>(
-      `select d.id, d.state
+    const { rows: [doc] } = await client.query<{
+      id: string; state: DocumentExtractionState; semantic_state: SemanticIndexState; semantic_model_key: string | null;
+    }>(
+      `select d.id, d.state, d.semantic_state, d.semantic_model_key
        from documents d
        where d.id = $1 and d.user_id = $2
        for update`,
       [documentId, userId],
     );
     if (!doc) throw new CoreError('not_found');
+    if (plan) {
+      if (doc.semantic_model_key === modelKey && ['pending', 'processing', 'ready'].includes(doc.semantic_state)) {
+        await client.query('commit');
+        return { queued: false, semanticState: doc.semantic_state };
+      }
+      await requireEntitlement(db, client, userId, { kind: 'embedding_requests' });
+    }
     const { rows: [fragRow] } = await client.query<{ n: number }>(
       'select count(*)::int as n from document_fragments where document_id = $1',
       [doc.id],
@@ -682,10 +698,12 @@ async function persistSemanticBatch(
   batch: { ordinal: number; vectorPg: string }[],
   now: Date,
   leaseMs: number,
+  ticketId?: string,
 ): Promise<boolean> {
   const client = await db.connect();
   try {
     await client.query('begin');
+    if (ticketId) await assertUsageGrant(db, client, claim.userId, ticketId, now);
     const { rows: [fenced] } = await client.query<{ id: string }>(
       `select d.id
        from documents d
@@ -733,10 +751,13 @@ async function finalizeSemanticDocument(
   db: Db,
   claim: SemanticClaim,
   now: Date,
+  ticketId?: string,
 ): Promise<boolean> {
   const client = await db.connect();
   try {
     await client.query('begin');
+    if (ticketId) await assertUsageGrant(db, client, claim.userId, ticketId, now);
+    else await requireEntitlement(db, client, claim.userId);
     const { rows: [fenced] } = await client.query<{ id: string }>(
       `select d.id
        from documents d
@@ -890,6 +911,7 @@ export async function indexNextSemanticDocument(
     return true;
   }
 
+  let ticketId: string | undefined;
   try {
     for (let offset = 0; offset < claimed.missingFragments.length; offset += batchSize) {
       if (signal.aborted) {
@@ -899,14 +921,21 @@ export async function indexNextSemanticDocument(
       const slice = claimed.missingFragments.slice(offset, offset + batchSize);
       const texts = slice.map((item) => item.text);
 
-      // Reserve durable DB budget BEFORE every paid/remote embedding call (including retries).
-      await reserveDbEmbeddingBudget(db, claimed.userId, texts, {
-        limits: provider.budgetLimits,
-        userLimits: options?.userBudgetLimits,
-        now: nowFn(),
+      const embedded = await embedWithBudget(db, claimed.userId, texts, provider, {
+        operationKey: `embedding-index:${claimed.leaseToken}:${slice[0]!.ordinal}`,
+        userLimits: options?.userBudgetLimits, now: nowFn(), signal,
+        fence: async client => {
+          const { rowCount } = await client.query(
+            `select 1 from documents where id=$1 and user_id=$2 and digest=$3
+               and semantic_state='processing' and semantic_model_key=$4 and semantic_lease_token=$5
+               and semantic_lease_until>$6 for update`,
+            [claimed.documentId, claimed.userId, claimed.digest, claimed.modelKey, claimed.leaseToken, nowFn()],
+          );
+          if (!rowCount) throw new CoreError('access_denied');
+        },
       });
-
-      const result = await provider.embed(texts, { signal });
+      const { result } = embedded;
+      ticketId = embedded.ticketId;
       if (result.vectors.length !== slice.length) {
         throw new EmbeddingError('embedding_invalid_response', 'Embedding batch cardinality mismatch');
       }
@@ -916,14 +945,14 @@ export async function indexNextSemanticDocument(
         vectorPg: formatPgVector(result.vectors[idx]!, provider.dimensions),
       }));
 
-      const persisted = await persistSemanticBatch(db, claimed, formatted, nowFn(), leaseMs);
+      const persisted = await persistSemanticBatch(db, claimed, formatted, nowFn(), leaseMs, ticketId);
       if (!persisted) {
         // Lease expired, owner opted out, document deleted/changed, or model changed — stop immediately.
         return true;
       }
     }
 
-    await finalizeSemanticDocument(db, claimed, nowFn());
+    await finalizeSemanticDocument(db, claimed, nowFn(), ticketId);
     return true;
   } catch (error) {
     const isAborted = signal.aborted || (error instanceof EmbeddingError && error.code === 'embedding_aborted');
@@ -931,7 +960,8 @@ export async function indexNextSemanticDocument(
       await releaseSemanticFailure(db, claimed, { kind: 'abort' }).catch(() => undefined);
       return true;
     }
-    const safeCode = error instanceof EmbeddingError ? error.code : 'embedding_transient';
+    const denied = error instanceof CoreError && error.code === 'access_denied';
+    const safeCode = denied ? 'embedding_budget_exceeded' : error instanceof EmbeddingError ? error.code : 'embedding_transient';
     const isTransient = error instanceof EmbeddingError ? error.transient : false;
     if (isTransient && claimed.attempts < maxAttempts) {
       const backoffMs = Math.min(maxBackoffMs, retryBaseMs * (2 ** Math.max(0, claimed.attempts - 1)));

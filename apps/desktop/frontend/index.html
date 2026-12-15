@@ -5,6 +5,7 @@
 <title>Реплика</title>
 <link rel="stylesheet" href="./style.css">
 <link rel="stylesheet" href="./guide.css">
+<link rel="stylesheet" href="./onboarding.css">
 <div class="shell">
   <header class="topbar" data-tauri-drag-region="deep">
     <strong>Реплика</strong>
@@ -30,7 +31,12 @@
       <button id="update-banner-dismiss" class="quiet" type="button" aria-label="Скрыть уведомление об обновлении">✕</button>
     </div>
   </div>
-  <main id="surface">
+  <aside id="visible-window-warning" role="status" hidden>
+    <strong>Видимое окно</strong>
+    <span>Окно может попасть в запись или демонстрацию экрана.</span>
+    <button id="visible-window-retry" type="button" class="quiet">Проверить защиту</button>
+  </aside>
+  <main id="surface" data-view="onboarding">
     <section class="page">
       <h1>Проверяем защиту окна</h1>
       <p class="muted">Личные данные не загружаются до проверки.</p>
@@ -38,32 +44,74 @@
   </main>
 </div>
 
-<template id="login-template">
-  <section class="page login-page">
-    <h1 id="login-title" tabindex="-1">Вход по почте</h1>
-    <p id="login-description" class="muted">Введите почту, для которой открыт доступ.</p>
-    <form id="email-form">
-      <label for="email">Электронная почта</label>
-      <input id="email" type="email" autocomplete="email" placeholder="name@example.test" maxlength="320" required>
-      <div class="row">
-        <button class="primary" type="submit">Получить код</button>
-        <button id="browser-login" class="quiet" type="button">Войти через браузер</button>
-      </div>
-    </form>
-    <div id="browser-login-wait" class="row" hidden>
-      <button id="cancel-browser-login" class="quiet" type="button">Отменить вход через браузер</button>
+<template id="onboarding-template">
+  <section class="onboarding" aria-label="Начало работы">
+    <div class="onboard-portrait" aria-hidden="true">
+      <img src="./mascot.png" alt="" width="1254" height="1254">
     </div>
-    <form id="code-form" hidden>
-      <label for="code">Код</label>
-      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
-      <div class="row">
-        <button class="primary" type="submit">Войти</button>
-        <button id="resend-code" class="quiet" type="button">Запросить новый код</button>
-        <button id="edit-email" class="quiet" type="button">Изменить почту</button>
+    <div id="protection-step" class="onboard-protection">
+      <p class="onboard-state" id="protection-status"></p>
+      <h1 id="protection-title" tabindex="-1">Проверяем защиту окна</h1>
+      <p id="protection-speech" class="onboard-speech"></p>
+      <p id="protection-announcement" class="sr-only" role="status"></p>
+      <div id="protection-actions" class="onboard-actions" hidden>
+        <button id="retry-protection" class="primary" type="button">Проверить снова</button>
+        <button id="accept-visible" type="button">Продолжить в видимом окне</button>
+        <details>
+          <summary>Сообщить о проблеме</summary>
+          <p class="muted">Скопируйте технический отчёт, чтобы самостоятельно отправить его поддержке. Ничего не отправляется автоматически.</p>
+          <input id="protection-report" aria-label="Технический отчёт" readonly>
+          <button id="copy-protection-report" class="quiet" type="button">Скопировать отчёт</button>
+        </details>
       </div>
-    </form>
-    <p class="muted">Вход сохраняется на 10 дней на этом устройстве.</p>
-    <p id="feedback" role="status"></p>
+      <p id="protection-feedback" class="onboard-feedback" role="status"></p>
+    </div>
+    <div id="login-step" class="onboard-login" hidden>
+      <p id="login-speech" class="onboard-speech"></p>
+      <h1 id="login-title" tabindex="-1">Войдите в Реплику</h1>
+      <p id="login-description" class="muted">Выберите способ входа в свой аккаунт.</p>
+      <div id="login-methods" class="onboard-methods" role="group" aria-label="Способ входа">
+        <button id="code-method" type="button" aria-pressed="true">Код из письма</button>
+        <button id="browser-login" type="button" aria-pressed="false">Через браузер</button>
+        <button id="password-method" type="button" aria-pressed="false">По паролю</button>
+      </div>
+      <form id="email-form">
+        <label for="email">Электронная почта</label>
+        <input id="email" type="email" autocomplete="email" placeholder="name@example.com" maxlength="320" required>
+        <button id="request-code" class="primary" type="submit">Получить код</button>
+      </form>
+      <form id="code-form" hidden>
+        <label for="code">Код из письма</label>
+        <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+        <button id="submit-code" class="primary" type="submit">Войти</button>
+        <div class="row">
+          <button id="resend-code" class="quiet" type="button">Запросить новый код</button>
+          <button id="edit-email" class="quiet" type="button">Изменить почту</button>
+        </div>
+      </form>
+      <div id="browser-login-wait" class="onboard-wait" hidden>
+        <div id="browser-link-panel" hidden>
+          <label for="browser-link">Ссылка для входа</label>
+          <input id="browser-link" type="text" readonly>
+        </div>
+        <div class="row">
+          <button id="copy-browser-link" type="button" hidden>Скопировать ссылку</button>
+          <button id="cancel-browser-login" class="quiet" type="button">Отменить ожидание</button>
+        </div>
+      </div>
+      <form id="password-form" hidden>
+        <label for="password-email">Электронная почта</label>
+        <input id="password-email" type="email" autocomplete="username" placeholder="name@example.com" maxlength="320" required>
+        <label for="account-password">Пароль, заданный в кабинете</label>
+        <input id="account-password" type="password" autocomplete="current-password" maxlength="128" required>
+        <button id="submit-password" class="primary" type="submit">Войти</button>
+      </form>
+      <p id="feedback" class="onboard-feedback" role="status"></p>
+      <div class="onboard-signup">
+        <span>Нет аккаунта?</span>
+        <button id="open-registration" class="quiet" type="button">Зарегистрироваться на сайте ↗</button>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -88,6 +136,7 @@
           <button id="start-meeting" class="primary" type="button" hidden>Начать встречу</button>
           <button id="resume-meeting" class="primary" type="button" hidden>Продолжить встречу</button>
           <button id="replace-meeting" type="button" hidden>Начать новую встречу</button>
+          <button id="authorize-capture" type="button" hidden>Разрешить захват для встречи</button>
           <button id="open-ended-history" type="button" hidden>История и разбор последней встречи</button>
         </div>
       </div>
@@ -98,7 +147,7 @@
         </div>
         <button id="auto" class="quiet signal-control" type="button" aria-label="Автоответ" aria-pressed="false" aria-describedby="auto-tooltip" disabled hidden><svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.25 1.75 3.5 9h4.25l-1 5.25L12.5 7H8.25z"/></svg></button>
         <span id="signal-wave" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i></span>
-        <span class="protection-indicator" title="Сокрытие изображения этого окна проверено"><svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75 13 3.75v4c0 3.1-2.1 5.4-5 6.5-2.9-1.1-5-3.4-5-6.5v-4z"/><path d="m5.8 8.1 1.5 1.5 3-3.1"/></svg>Сокрытие</span>
+        <span id="verified-protection" class="protection-indicator" title="Сокрытие изображения этого окна проверено"><svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75 13 3.75v4c0 3.1-2.1 5.4-5 6.5-2.9-1.1-5-3.4-5-6.5v-4z"/><path d="m5.8 8.1 1.5 1.5 3-3.1"/></svg>Сокрытие</span>
         <button id="open-settings" class="quiet" type="button" aria-label="Настройки" title="Настройки" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.25"/><path d="M13.2 9.6a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.12a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.12a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.12a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.12a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67z"/></svg></button>
         <div id="mic-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать вход микрофона и проверить уровень.</div>
         <div id="system-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать выход системного звука и проверить уровень.</div>
@@ -109,6 +158,20 @@
     <div class="focus-scroll" role="region" aria-label="Текущий ответ и реплики" tabindex="0">
       <div class="focus-scroll-content">
         <div id="focus-guide-slot" hidden><div id="focus-guide-offer"></div></div>
+        <section id="account-access-panel" class="focus-notice" aria-label="Доступ к встречам" hidden>
+          <p id="account-access-status" class="muted" role="status"></p>
+          <details id="account-limit-details" hidden>
+            <summary>Остаток лимитов</summary>
+            <dl id="account-limits" class="preflight-details"></dl>
+          </details>
+          <div class="row">
+            <button id="review-policy" class="primary" type="button" hidden>Ознакомиться с условиями</button>
+            <button id="access-billing" class="quiet" type="button">Тариф и лимиты ↗</button>
+            <button id="access-practice" class="quiet" type="button">Тренировка ↗</button>
+            <button id="access-privacy" class="quiet" type="button">Приватность ↗</button>
+            <button id="access-refresh" class="quiet" type="button">Обновить доступ</button>
+          </div>
+        </section>
         <div id="replace-confirm" class="row focus-notice" hidden>
           <p>Завершить текущую встречу и начать новую?</p>
           <button id="confirm-replace" type="button">Заменить встречу</button>
@@ -311,12 +374,57 @@
           <button id="open-cabinet-documents" type="button">Документы кабинета</button>
           <button id="open-cabinet-history" type="button">История и разбор в кабинете</button>
           <button id="refresh-context" type="button">Обновить контекст с сайта</button>
+          <button id="open-cabinet-practice" type="button">Тренировка ↗</button>
+          <button id="open-cabinet-privacy" type="button">Приватность и данные ↗</button>
+          <button id="open-cabinet-billing" type="button">Тариф и лимиты ↗</button>
           <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
         </div>
         <p id="settings-feedback" role="status"></p>
       </section>
     </dialog>
   </section>
+</template>
+
+<template id="preflight-template">
+  <dialog id="preflight" class="preflight" aria-labelledby="preflight-title">
+    <header>
+      <h2 id="preflight-title">Перед встречей</h2>
+      <button id="cancel-preflight" class="quiet" type="button">Отмена</button>
+    </header>
+    <p class="preflight-meeting-notice">Микрофон передаёт ваш голос, системный звук — звук других приложений. Если включить эти каналы, звук отправляется в сервис распознавания. Текст и только отправленные вами снимки обрабатываются внешними моделями. В истории могут сохраняться текст и ответы; условия хранения описаны в политике.</p>
+    <p class="preflight-meeting-notice">Получите необходимые разрешения всех, кого затронет запись или обработка. Ваше подтверждение не заменяет их согласия.</p>
+    <div class="row">
+      <button id="preflight-privacy" class="quiet" type="button">Политика и данные ↗</button>
+      <button id="preflight-practice" class="quiet" type="button">Вместо встречи — тренировка ↗</button>
+    </div>
+    <dl class="preflight-details preflight-meeting-notice">
+      <dt>Сервер</dt><dd id="preflight-backend">Проверяем соединение…</dd>
+      <dt>Модели</dt><dd id="preflight-models">Проверяем доступные модели…</dd>
+      <dt id="preflight-goal-label" hidden>Цель</dt><dd id="preflight-goal" hidden></dd>
+      <dt>Микрофон</dt><dd id="preflight-mic-status">Ищем доступные входы…</dd>
+      <dt>Системный звук</dt><dd id="preflight-system-status">Ищем доступные выходы…</dd>
+    </dl>
+    <div class="row preflight-mic preflight-meeting-notice">
+      <label for="preflight-mic">Микрофон для проверки</label>
+      <select id="preflight-mic" disabled></select>
+      <button id="test-preflight-mic" type="button" disabled>Проверить уровень локально</button>
+      <meter id="preflight-mic-level" aria-label="Уровень микрофона" min="0" max="1" hidden></meter>
+    </div>
+    <p class="muted preflight-meeting-notice">Этот тест не отправляет звук. Микрофон, системный звук и снимки не включаются автоматически.</p>
+    <label class="preflight-check" id="preflight-policy-row" hidden>
+      <input id="preflight-policy" type="checkbox">
+      <span id="preflight-policy-label"></span>
+    </label>
+    <label class="preflight-check preflight-meeting-notice">
+      <input id="preflight-permitted" type="checkbox">
+      <span>У меня есть необходимые разрешения на использование Реплики в этой встрече.</span>
+    </label>
+    <p id="preflight-status" class="muted" role="status"></p>
+    <footer class="row">
+      <button id="retry-preflight" class="quiet" type="button">Повторить проверку</button>
+      <button id="confirm-preflight" class="primary" type="button" disabled>Подтвердить</button>
+    </footer>
+  </dialog>
 </template>
 
 <template id="history-template">

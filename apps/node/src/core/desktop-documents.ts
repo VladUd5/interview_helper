@@ -1,3 +1,4 @@
+import { bearerHeaders } from './runtime-authorization.js';
 import type { DesktopDocumentFragment } from '@ia/shared';
 
 export type DesktopDocumentSearch = (userId: string, meetingId: string, query: string,
@@ -16,7 +17,7 @@ export function createDesktopDocumentSearch(coreUrl: string, secret: string): De
       payload.budgetMs = Math.max(20, Math.min(5_000, Math.floor(budgetMs)));
     }
     const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-node-secret': secret },
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-node-secret': secret, ...bearerHeaders() },
       body: JSON.stringify(payload), signal, redirect: 'error',
     });
     if (!response.ok) { await response.body?.cancel(); throw new Error('Document lookup unavailable'); }

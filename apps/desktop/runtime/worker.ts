@@ -10,7 +10,8 @@ import { AccountApi, PublicError, loopback } from './http.js';
 
 // Defined by the sidecar build; source-mode runs keep the normal local configuration.
 declare const __REPLIKA_BETA_HOST__: string | undefined;
-const betaHost = typeof __REPLIKA_BETA_HOST__ === 'string' ? __REPLIKA_BETA_HOST__ : undefined;
+const packagedOrigin = typeof __REPLIKA_BETA_HOST__ === 'string'
+  ? new URL(__REPLIKA_BETA_HOST__.includes('://') ? __REPLIKA_BETA_HOST__ : `https://${__REPLIKA_BETA_HOST__}`) : undefined;
 
 type Args = Record<string, unknown>;
 type Request = { id: string; op: string; args?: Args };
@@ -23,7 +24,11 @@ const INPUT_MAX_BYTES = 8 * 1024 * 1024;
 const ANSWER_REPLAY_MAX_CHARS = 256 * 1024;
 const ANSWER_REPLAY_MAX_FRAMES = 4096;
 const SESSION_TTL_MS = 10 * 86_400_000;
+const BROWSER_LOGIN_TTL_SECONDS = 300;
 type SavedSession = { email: string; token: string; expiresAt: number };
+type Access = { mode: 'beta' | 'commercial'; policyVersion: string | null; consentRequired: boolean };
+type BrowserLogin = { attemptId: string; codeVerifier: string; stop: AbortController;
+  handoffId?: string; expiresAt: number; saving?: Promise<void> };
 
 function resolveSessionPath(env: NodeJS.ProcessEnv): string | null {
   if (env.REPLIKA_DISABLE_SESSION_STORE === '1') return null;
@@ -109,13 +114,14 @@ export class DesktopRuntime {
   private readonly api: AccountApi;
   private readonly connection: NativeConnectionOptions;
   private readonly sessionPath: string | null;
-  private browserLogin: { handoffId: string; codeVerifier: string; expiresAt: number } | null = null;
+  private browserLogin: BrowserLogin | null = null;
 
   constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
     this.sessionPath = resolveSessionPath(env);
-    if (betaHost) {
-      this.connection = { addr: `${betaHost}:443`, secure: true };
-      this.api = new AccountApi(`https://${betaHost}`);
+    if (packagedOrigin) {
+      if (packagedOrigin.protocol !== 'https:') throw new PublicError('configuration', 'Сервер требует HTTPS.');
+      this.connection = { addr: `${packagedOrigin.hostname}:${packagedOrigin.port || '443'}`, secure: true };
+      this.api = new AccountApi(packagedOrigin.origin);
       return;
     }
     const addr = env.IA_DESKTOP_NODE_ADDR ?? '127.0.0.1:50051';
@@ -128,7 +134,7 @@ export class DesktopRuntime {
 
   async handle(request: Request): Promise<void> {
     if (this.pending.has(request.id)) return;
-    if (this.pending.size >= 32 && !['cancel', 'sign-out', 'shutdown'].includes(request.op)) {
+    if (this.pending.size >= 32 && !['cancel', 'browser-login-cancel', 'sign-out', 'shutdown'].includes(request.op)) {
       this.emit({ id: request.id, event: 'error', value: { code: 'limit', message: 'Слишком много одновременных операций.' } });
       return;
     }
@@ -182,6 +188,32 @@ export class DesktopRuntime {
     try { await rm(this.sessionPath, { force: true }); } catch { /* Ignore cleanup failure. */ }
   }
 
+  private async accountAccess(client: NativeClient, signal: AbortSignal): Promise<Access & { legacy?: true }> {
+    try {
+      return await this.api.get('/desktop/v1/account/access', client.getAccessToken(), signal) as Access;
+    } catch (error) {
+      if (!(error instanceof PublicError) || error.code !== 'not_found') throw error;
+      return { mode: 'beta', policyVersion: null, consentRequired: false, legacy: true };
+    }
+  }
+
+  private async preflight(client: NativeClient, op: 'start' | 'resume' | 'authorize-capture', args: Args, pending: Pending): Promise<void> {
+    if (args.permittedUse !== true || (args.version !== null && typeof args.version !== 'string')) {
+      throw new PublicError('permission-required', 'Подтвердите разрешённое использование перед встречей.');
+    }
+    const signal = pending.stop.signal;
+    const access = await this.accountAccess(client, signal);
+    if (access.consentRequired || access.policyVersion !== args.version) {
+      throw new PublicError('consent-required', 'Условия изменились. Откройте проверку ещё раз.');
+    }
+    if (access.legacy || op === 'authorize-capture') return;
+    const response = await this.api.post('/desktop/v1/account/preflight', client.getAccessToken(), signal, {
+      operation: op, opId: text(args.opId, 128), version: args.version,
+      ...(op === 'start' && args.goalId !== undefined ? { goalId: text(args.goalId, 64) } : {}),
+    }) as { ok?: unknown };
+    if (response?.ok !== true) throw new PublicError('protocol', 'Не удалось сохранить подтверждение.');
+  }
+
   private authenticate(): NativeClient {
     if (!this.client || !this.signedIn) throw new PublicError('unauthorized', 'Сначала войдите в аккаунт.');
     return this.client;
@@ -225,16 +257,31 @@ export class DesktopRuntime {
       return { cancelled: true };
     }
     if (op === 'sign-out' || op === 'shutdown') {
+      const token = op === 'sign-out' && this.signedIn ? this.authenticate().getAccessToken() : null;
+      const saving = this.browserLogin?.saving;
       ++this.generation;
       pending.generation = this.generation;
       for (const item of this.pending.values()) if (item !== pending) item.stop.abort();
       this.signedIn = false;
+      this.browserLogin?.stop.abort();
       this.browserLogin = null;
       this.client?.close(); this.client = undefined;
       await this.stopMedia();
-      if (op === 'sign-out') await this.clearSavedSession();
+      if (op === 'sign-out') {
+        await saving;
+        await this.clearSavedSession();
+        if (token) {
+          try {
+            await this.api.post('/desktop/v1/account/logout', token,
+              AbortSignal.any([pending.stop.signal, AbortSignal.timeout(4_000)]));
+          } catch (error) {
+            const serverRevoked = error instanceof PublicError && ['unauthorized', 'forbidden'].includes(error.code);
+            const legacy = error instanceof PublicError && error.code === 'not_found';
+            if (!serverRevoked && !legacy) return { signedIn: false, serverRevoked: false };
+          }
+        }
+      }
       if (op === 'shutdown') this.stopped = true;
-      // Local sign-out deliberately does not mutate or close a server meeting.
       return { signedIn: false };
     }
     if (op === 'check-update') {
@@ -310,36 +357,59 @@ export class DesktopRuntime {
     if (op === 'browser-login-start') {
       if (this.signedIn) throw new PublicError('conflict', 'Сначала выйдите из аккаунта.');
       if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      this.browserLogin?.stop.abort();
       const codeVerifier = randomBytes(32).toString('base64url');
+      const current: BrowserLogin = {
+        attemptId: text(args.attemptId, 64), codeVerifier, stop: new AbortController(), expiresAt: 0,
+      };
+      this.browserLogin = current;
       const codeChallenge = createHash('sha256').update(codeVerifier, 'utf8').digest('base64url');
-      const response = await this.api.postPublic('/desktop/v1/auth/browser/start', pending.stop.signal, { codeChallenge }) as {
+      const signal = AbortSignal.any([pending.stop.signal, current.stop.signal]);
+      const response = await this.api.postPublic('/desktop/v1/auth/browser/start', signal, { codeChallenge }) as {
         handoffId?: unknown; expiresInSec?: unknown;
       };
       this.check(pending);
+      if (current.stop.signal.aborted) throw new PublicError('cancelled', 'Вход отменён.');
       if (typeof response.handoffId !== 'string' || !response.handoffId) {
         throw new PublicError('protocol', 'Неверный ответ сервера.');
       }
-      const expiresInSec = typeof response.expiresInSec === 'number' && response.expiresInSec > 0 ? response.expiresInSec : 300;
-      this.browserLogin = {
-        handoffId: response.handoffId,
-        codeVerifier,
-        expiresAt: Date.now() + expiresInSec * 1000,
-      };
+      const expiresInSec = typeof response.expiresInSec === 'number' && Number.isFinite(response.expiresInSec) && response.expiresInSec > 0
+        ? Math.min(response.expiresInSec, BROWSER_LOGIN_TTL_SECONDS) : BROWSER_LOGIN_TTL_SECONDS;
+      current.handoffId = response.handoffId;
+      current.expiresAt = Date.now() + expiresInSec * 1000;
       return { handoffId: response.handoffId, expiresInSec };
     }
-    if (op === 'browser-login-poll') {
-      if (this.signedIn) return { status: 'approved' };
+    if (op === 'browser-login-cancel') {
       const current = this.browserLogin;
-      if (!current || current.expiresAt <= Date.now()) {
-        this.browserLogin = null;
+      if (!current || current.attemptId !== args.attemptId) return { cancelled: false };
+      this.browserLogin = null;
+      current.stop.abort();
+      if (current.saving) {
+        const token = this.signedIn ? this.authenticate().getAccessToken() : null;
+        this.signedIn = false;
+        this.client?.close(); this.client = undefined;
+        await current.saving;
+        await this.clearSavedSession();
+        if (token) await this.api.post('/desktop/v1/account/logout', token,
+          AbortSignal.any([pending.stop.signal, AbortSignal.timeout(4_000)])).catch(() => undefined);
+      }
+      return { cancelled: true };
+    }
+    if (op === 'browser-login-poll') {
+      const current = this.browserLogin;
+      if (!current || current.attemptId !== args.attemptId || !current.handoffId || current.expiresAt <= Date.now()) {
         throw new PublicError('expired', 'Срок входа через браузер истёк. Попробуйте снова.');
       }
+      if (this.signedIn && current.saving) return { status: 'approved' };
+      if (this.transition || this.signedIn) return { status: 'pending' };
       try {
-        const response = await this.api.postPublic('/desktop/v1/auth/browser/poll', pending.stop.signal, {
+        const signal = AbortSignal.any([pending.stop.signal, current.stop.signal]);
+        const response = await this.api.postPublic('/desktop/v1/auth/browser/poll', signal, {
           handoffId: current.handoffId,
           codeVerifier: current.codeVerifier,
         }) as { status?: unknown; token?: unknown; user?: { email?: unknown } };
         this.check(pending);
+        if (current.stop.signal.aborted) throw new PublicError('cancelled', 'Вход отменён.');
         if (response.status === 'pending') return { status: 'pending' };
         if (response.status !== 'approved' || typeof response.token !== 'string' || !response.token) {
           throw new PublicError('protocol', 'Неверный ответ сервера.');
@@ -350,19 +420,50 @@ export class DesktopRuntime {
           const client = this.client ??= new NativeClient(this.connection);
           client.restoreToken(response.token);
           this.signedIn = true;
-          this.browserLogin = null;
+          current.codeVerifier = '';
           const email = typeof response.user?.email === 'string' ? response.user.email : '';
-          await this.saveSession(email, response.token, pending.generation);
-          return { status: 'approved', email };
+          current.saving = this.saveSession(email, response.token, pending.generation);
+          await current.saving;
+          if (current.stop.signal.aborted) throw new PublicError('cancelled', 'Вход отменён.');
+          return { status: 'approved' };
         } finally {
           this.transition = false;
         }
       } catch (error) {
         if (error instanceof PublicError && (error.code === 'expired' || error.code === 'not_found' || error.code === 'forbidden')) {
-          this.browserLogin = null;
+          if (this.browserLogin === current) this.browserLogin = null;
         }
         throw error;
       }
+    }
+    if (op === 'password-login') {
+      if (this.signedIn || this.transition || this.browserLogin) throw new PublicError('busy', 'Дождитесь завершения входа.');
+      this.transition = true;
+      try {
+        const email = text(args.email, 320);
+        const { password } = args;
+        if (typeof password !== 'string' || !password.length || password.length > 128) {
+          throw new PublicError('invalid', 'Проверьте почту и пароль.');
+        }
+        const response = await this.api.postPublic('/desktop/v1/auth/password', pending.stop.signal, { email, password }) as {
+          token?: unknown; user?: { email?: unknown };
+        };
+        this.check(pending);
+        if (typeof response?.token !== 'string' || !response.token) throw new PublicError('protocol', 'Неверный ответ сервера.');
+        const client = this.client ??= new NativeClient(this.connection);
+        client.restoreToken(response.token);
+        this.signedIn = true;
+        await this.saveSession(typeof response.user?.email === 'string' ? response.user.email : email, response.token, pending.generation);
+        return { signedIn: true };
+      } catch (error) {
+        if (error instanceof PublicError && error.code === 'unauthorized') {
+          throw new PublicError('invalid-credentials', 'Неверная почта или пароль. Если пароль не создан, войдите по коду.');
+        }
+        if (error instanceof PublicError && error.code === 'not_found') {
+          throw new PublicError('unsupported', 'Сервер не поддерживает вход по паролю. Войдите по коду или через браузер.');
+        }
+        throw error;
+      } finally { this.transition = false; }
     }
     if (op === 'request-code' || op === 'confirm-code' || op === 'start' || op === 'end' || op === 'resume') {
       if (this.transition || (op === 'start' && this.modelWrite)) throw new PublicError('busy', 'Дождитесь завершения операции.');
@@ -387,6 +488,12 @@ export class DesktopRuntime {
           return { signedIn: true };
         }
         const client = this.authenticate();
+        // Older source-mode workers are also used by protocol fixtures. The
+        // Tauri host requires confirmation; commercial Core independently
+        // requires the recorded operation before creating or resuming it.
+        if ((op === 'start' || op === 'resume') && (packagedOrigin || args.permittedUse !== undefined)) {
+          await this.preflight(client, op, args, pending);
+        }
         await this.stopMedia();
         this.check(pending);
         if (op === 'start') return await client.startSession({
@@ -418,6 +525,22 @@ export class DesktopRuntime {
       } finally { if (this.levels.get(track)?.stop === stop) this.levels.delete(track); }
     }
     const client = this.authenticate();
+    if (this.browserLogin?.saving) this.browserLogin = null;
+    if (op === 'account-access') return await this.accountAccess(client, pending.stop.signal);
+    if (op === 'account-consent') return await this.api.post('/desktop/v1/account/consent', client.getAccessToken(), pending.stop.signal,
+      { version: text(args.version, 160) });
+    if (op === 'account-goal') return await this.api.get('/desktop/v1/account/goal', client.getAccessToken(), pending.stop.signal);
+    if (op === 'billing') return await this.api.get('/desktop/v1/billing', client.getAccessToken(), pending.stop.signal);
+    if (op === 'authorize-capture') {
+      await this.preflight(client, op, args, pending);
+      const expected = scope(args);
+      const { meeting } = await client.getActiveMeeting();
+      this.check(pending);
+      if (!meeting?.canContinue || meeting.meetingId !== expected.meetingId || meeting.epoch !== expected.expectedEpoch) {
+        throw new PublicError('conflict', 'Состояние встречи изменилось. Откройте проверку ещё раз.');
+      }
+      return meeting;
+    }
     if (op === 'active') {
       const generation = this.meetingGeneration;
       const result = await client.getActiveMeeting();
@@ -608,6 +731,8 @@ export class DesktopRuntime {
   async shutdown(): Promise<void> {
     this.stopped = true;
     ++this.generation;
+    this.browserLogin?.stop.abort();
+    this.browserLogin = null;
     for (const pending of this.pending.values()) pending.stop.abort();
     this.client?.close(); this.client = undefined; this.signedIn = false;
     await this.stopMedia();
@@ -628,8 +753,8 @@ function emit(event: Event): void {
   if (process.stdout.writableLength > 1024 * 1024) { stop(); return; }
   process.stdout.write(JSON.stringify(event) + '\n');
 }
-// An inherited Node development setting must not turn off HTTPS verification in the beta.
-if (betaHost) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+// An inherited Node development setting must not turn off HTTPS verification.
+if (packagedOrigin) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 try { runtime = new DesktopRuntime(emit); }
 catch {
   // Do not include environment, paths, addresses, token or raw exception diagnostics.

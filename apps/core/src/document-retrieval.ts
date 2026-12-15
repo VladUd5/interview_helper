@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { CoreError } from '@ia/shared';
+import { inAccountTransaction } from './account-access.js';
+import { commercialPolicy } from './commercial-policy.js';
+import { assertUsageGrant, reserveInTransaction, settleUsage, type UsageTicket } from './entitlements.js';
 import type { Db } from './db.js';
 import {
   EmbeddingError,
   type EmbeddingBudgetLimits,
   type EmbeddingProvider,
+  type EmbeddingResult,
   estimateEmbeddingCostMicros,
   estimateEmbeddingTokens,
   formatPgVector,
@@ -247,6 +253,9 @@ export function fuseRankedCandidates(
   return { results, mode };
 }
 
+type QueryDb = Pick<Db, 'query'>;
+const COMMERCIAL_EMBEDDING_TIMEOUT_MS = 10_000;
+
 export interface DbBudgetReservationOptions {
   limits: EmbeddingBudgetLimits;
   userLimits?: Partial<EmbeddingBudgetLimits>;
@@ -262,6 +271,15 @@ export async function reserveDbEmbeddingBudget(
   userId: string,
   texts: readonly string[],
   options: DbBudgetReservationOptions,
+): Promise<void> {
+  await inAccountTransaction(db, async client => {
+    await lockEmbeddingOwner(client, userId);
+    await reserveDbEmbeddingBudgetInTransaction(client, userId, texts, options);
+  });
+}
+
+async function reserveDbEmbeddingBudgetInTransaction(
+  client: QueryDb, userId: string, texts: readonly string[], options: DbBudgetReservationOptions,
 ): Promise<void> {
   const now = options.now ?? new Date();
   const day = now.toISOString().slice(0, 10);
@@ -283,47 +301,113 @@ export async function reserveDbEmbeddingBudget(
     },
   ];
 
-  const client = await db.connect();
+  for (const entry of scopes) {
+    const result = await client.query(
+      `insert into embedding_usage_daily (day,scope,requests,estimated_tokens,estimated_cost_micros)
+       select $1::date,$2::text,1,$3::bigint,$4::bigint
+       where $5::int >= 1 and $3::bigint <= $6::bigint and $4::bigint <= $7::bigint
+       on conflict (day,scope) do update set requests=embedding_usage_daily.requests+1,
+         estimated_tokens=embedding_usage_daily.estimated_tokens+excluded.estimated_tokens,
+         estimated_cost_micros=embedding_usage_daily.estimated_cost_micros+excluded.estimated_cost_micros,
+         updated_at=now()
+       where embedding_usage_daily.requests+1 <= $5
+         and embedding_usage_daily.estimated_tokens+excluded.estimated_tokens <= $6
+         and embedding_usage_daily.estimated_cost_micros+excluded.estimated_cost_micros <= $7`,
+      [day, entry.scope, estTokens, estCost, entry.maxReq, entry.maxTok, entry.maxCost],
+    );
+    if (!result.rowCount) throw new EmbeddingError('embedding_budget_exceeded', 'Embedding daily budget limit reached');
+  }
+}
+
+async function lockEmbeddingOwner(client: QueryDb, userId: string): Promise<void> {
+  const { rowCount } = await client.query('select 1 from users where id=$1 for no key update', [userId]);
+  const { rows: [account] } = await client.query<{ state: string }>(
+    'select state from account_access where user_id=$1', [userId],
+  );
+  if (!rowCount || account?.state === 'deleting') throw new CoreError('access_denied');
+}
+
+async function embeddingConsent(client: QueryDb, userId: string, expected?: string): Promise<string> {
+  const { rows: [setting] } = await client.query<{ enabled: boolean; revision: string }>(
+    'select enabled,updated_at::text as revision from user_embedding_settings where user_id=$1', [userId],
+  );
+  if (!setting?.enabled || (expected && setting.revision !== expected)) throw new CoreError('access_denied');
+  return setting.revision;
+}
+
+type EmbeddingFence = (client: QueryDb) => Promise<void>;
+
+export async function embedWithBudget(
+  db: Db,
+  userId: string,
+  texts: readonly string[],
+  provider: EmbeddingProvider,
+  options: Omit<DbBudgetReservationOptions, 'limits'> & {
+    operationKey: string; signal: AbortSignal; timeoutMs?: number; fence?: EmbeddingFence;
+  },
+): Promise<{ result: EmbeddingResult; ticketId?: string; consentRevision?: string }> {
+  const now = options.now ?? new Date();
+  const commercial = commercialPolicy(db).mode === 'commercial';
+  const budget = { ...options, now, limits: provider.budgetLimits };
+  let ticket: UsageTicket | undefined;
+  let consentRevision: string | undefined;
+  if (commercial) {
+    ({ ticket, consentRevision } = await inAccountTransaction(db, async client => {
+      const reservation = await reserveInTransaction(db, client, {
+        userId, kind: 'embedding_requests', operationKey: options.operationKey,
+        // Embedding model IDs aren't selectable chat/speech catalog keys.
+        provider: provider.modelKey,
+      }, now);
+      if (!reservation || reservation.duplicate) throw new CoreError('access_denied');
+      const consentRevision = await embeddingConsent(client, userId);
+      await options.fence?.(client);
+      options.signal.throwIfAborted();
+      await reserveDbEmbeddingBudgetInTransaction(client, userId, texts, budget);
+      options.signal.throwIfAborted();
+      return { ticket: reservation, consentRevision };
+    }));
+  } else {
+    await reserveDbEmbeddingBudget(db, userId, texts, budget);
+  }
+
+  let dispatched = false;
+  const verify = async (permit: UsageTicket) => {
+    await inAccountTransaction(db, async client => {
+      await assertUsageGrant(db, client, userId, permit.id);
+      await embeddingConsent(client, userId, consentRevision);
+      await options.fence?.(client);
+    });
+  };
   try {
-    await client.query('begin');
-    for (const entry of scopes) {
-      await client.query(
-        `insert into embedding_usage_daily (day, scope, requests, estimated_tokens, estimated_cost_micros)
-         values ($1::date, $2, 0, 0, 0)
-         on conflict (day, scope) do nothing`,
-        [day, entry.scope],
-      );
-      const { rows: [current] } = await client.query<{
-        requests: number;
-        estimated_tokens: string;
-        estimated_cost_micros: string;
-      }>(
-        `select requests, estimated_tokens::text, estimated_cost_micros::text
-         from embedding_usage_daily
-         where day = $1::date and scope = $2
-         for update`,
-        [day, entry.scope],
-      );
-      const nextReq = (current?.requests ?? 0) + 1;
-      const nextTok = Number(current?.estimated_tokens ?? '0') + estTokens;
-      const nextCost = Number(current?.estimated_cost_micros ?? '0') + estCost;
-      if (nextReq > entry.maxReq || nextTok > entry.maxTok || nextCost > entry.maxCost) {
-        await client.query('rollback');
-        throw new EmbeddingError('embedding_budget_exceeded', 'Embedding daily budget limit reached');
-      }
-      await client.query(
-        `update embedding_usage_daily
-         set requests = $3, estimated_tokens = $4, estimated_cost_micros = $5, updated_at = now()
-         where day = $1::date and scope = $2`,
-        [day, entry.scope, nextReq, nextTok, nextCost],
-      );
+    options.signal.throwIfAborted();
+    let signal = options.signal;
+    const permit = ticket;
+    if (permit) {
+      const remainingMs = Math.min(COMMERCIAL_EMBEDDING_TIMEOUT_MS, Date.parse(permit.expiresAt) - Date.now());
+      if (remainingMs <= 0) throw new CoreError('access_denied');
+      signal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
+      // Injected transports must also be fenced even if they don't implement the dispatch hook.
+      if (!provider.reportsDispatch) await verify(permit);
+      signal.throwIfAborted();
     }
-    await client.query('commit');
-  } catch (error) {
-    await client.query('rollback').catch(() => undefined);
-    throw error;
+    dispatched = !provider.reportsDispatch;
+    const result = await provider.embed(texts, { signal, timeoutMs: options.timeoutMs,
+      ...(permit ? {
+        beforeDispatch: () => verify(permit),
+        onDispatch: () => { dispatched = true; },
+      } : {}),
+    });
+    signal.throwIfAborted();
+    if (ticket) {
+      const actualTokens = result.usage?.totalTokens ?? result.usage?.promptTokens;
+      if (actualTokens !== undefined && Number.isSafeInteger(actualTokens) && actualTokens >= 0) {
+        await db.query('update usage_reservations set actual_input_tokens=$3 where id=$1 and user_id=$2',
+          [ticket.id, userId, actualTokens]);
+      }
+    }
+    return { result, ticketId: ticket?.id, consentRevision };
   } finally {
-    client.release();
+    if (ticket) await settleUsage(db, userId, ticket.id, dispatched ? 1 : 0);
   }
 }
 
@@ -352,9 +436,10 @@ export async function resolveQueryEmbeddingWithinBudget(
     signal?: AbortSignal;
     userBudgetLimits?: Partial<EmbeddingBudgetLimits>;
     now?: Date;
+    fence?: EmbeddingFence;
   },
 ): Promise<string | undefined> {
-  if (!provider.enabled) return undefined;
+  if (!provider.enabled || options.signal?.aborted) return undefined;
   const trimmed = query.trim();
   if (!trimmed) return undefined;
 
@@ -362,33 +447,42 @@ export async function resolveQueryEmbeddingWithinBudget(
   if (cached) {
     return formatPgVector(cached, provider.dimensions);
   }
-  if (options.signal?.aborted) return undefined;
-
   const deadline = new AbortController();
   const onParentAbort = () => deadline.abort();
   options.signal?.addEventListener('abort', onParentAbort, { once: true });
   const timer = setTimeout(() => deadline.abort(), Math.max(15, options.budgetMs));
   timer.unref?.();
 
-  try {
-    await reserveDbEmbeddingBudget(db, userId, [trimmed], {
-      limits: provider.budgetLimits,
-      userLimits: options.userBudgetLimits,
-      now: options.now,
-    });
-    if (deadline.signal.aborted) return undefined;
-    const result = await provider.embed([trimmed], {
-      signal: deadline.signal,
-      timeoutMs: Math.max(50, options.budgetMs),
+  const compute = async () => {
+    const { result, ticketId, consentRevision } = await embedWithBudget(db, userId, [trimmed], provider, {
+      operationKey: `embedding-query:${randomUUID()}`,
+      signal: deadline.signal, timeoutMs: Math.max(50, options.budgetMs),
+      userLimits: options.userBudgetLimits, now: options.now, fence: options.fence,
     });
     const vector = validateEmbeddingVector(result.vectors[0], provider.dimensions);
-    options.queryCache.set(userId, provider.modelKey, trimmed, vector);
+    await inAccountTransaction(db, async client => {
+      if (ticketId) await assertUsageGrant(db, client, userId, ticketId);
+      else await lockEmbeddingOwner(client, userId);
+      await embeddingConsent(client, userId, consentRevision);
+      if (ticketId) await options.fence?.(client);
+      deadline.signal.throwIfAborted();
+      options.queryCache.set(userId, provider.modelKey, trimmed, vector);
+    });
     return formatPgVector(vector, provider.dimensions);
+  };
+  let finishOnAbort: () => void = () => {};
+  const aborted = new Promise<undefined>(resolve => {
+    finishOnAbort = () => resolve(undefined);
+    deadline.signal.addEventListener('abort', finishOnAbort, { once: true });
+  });
+  try {
+    return await Promise.race([compute(), aborted]);
   } catch {
     // Graceful degradation to lexical fallback; never leak provider errors or content.
     return undefined;
   } finally {
     clearTimeout(timer);
+    deadline.signal.removeEventListener('abort', finishOnAbort);
     options.signal?.removeEventListener('abort', onParentAbort);
   }
 }
@@ -524,7 +618,7 @@ export async function searchCabinetSemantic(
   }
 }
 
-async function hasCabinetSemanticScope(db: Db, userId: string, modelKey: string): Promise<boolean> {
+async function hasCabinetSemanticScope(db: QueryDb, userId: string, modelKey: string): Promise<boolean> {
   const { rows } = await db.query<{ ok: boolean }>(
     `select true as ok
      from documents d
@@ -574,6 +668,9 @@ export async function searchCabinetHybrid(
       signal: options?.signal,
       userBudgetLimits: options?.userBudgetLimits,
       now: options?.now,
+      fence: async client => {
+        if (!(await hasCabinetSemanticScope(client, userId, provider.modelKey))) throw new CoreError('access_denied');
+      },
     });
     if (queryVectorPg) {
       try {
@@ -686,7 +783,7 @@ export async function searchDesktopPinnedLexical(
 }
 
 async function hasDesktopPinnedSemanticScope(
-  db: Db,
+  db: QueryDb,
   input: { userId: string; meetingId: string; modelKey: string },
 ): Promise<boolean> {
   const { rows } = await db.query<{ ok: boolean }>(
@@ -846,6 +943,11 @@ export async function searchDesktopPinnedHybrid(
         signal: options?.signal,
         userBudgetLimits: options?.userBudgetLimits,
         now: options?.now,
+        fence: async client => {
+          if (!(await hasDesktopPinnedSemanticScope(client, { ...input, modelKey: provider.modelKey }))) {
+            throw new CoreError('access_denied');
+          }
+        },
       });
       if (queryVectorPg && !options?.signal?.aborted) {
         try {

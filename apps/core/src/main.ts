@@ -10,6 +10,7 @@ import { createCoreApp } from './http.js';
 import { startJobs } from './jobs.js';
 import { createEmbeddingProvider, type EmbeddingProvider } from './embedding-provider.js';
 import { defaultQueryVectorCache } from './document-retrieval.js';
+import { validateCommercialCatalog } from './entitlements.js';
 
 const TEST_PROVIDERS = new Set(['fake', 'codex-local']);
 const REQUIRED_DEFAULT_KINDS = [
@@ -143,6 +144,7 @@ async function runMain(): Promise<void> {
   try {
     await migrate(db);
     await validateStartupCatalog(db, config, log);
+    await validateCommercialCatalog(db, config.commercial);
 
     // Server-only embedding transport; disabled by default unless RAG_EMBEDDING_ENABLED=true.
     embeddingProvider = createEmbeddingProvider(config.embedding);

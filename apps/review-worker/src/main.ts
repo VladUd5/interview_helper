@@ -3,6 +3,8 @@ import { ReviewWorkerClient } from './client.js';
 import { createDirectReviewTransport } from './direct-http.js';
 import { createLocalReviewModel, createRemoteReviewModel, validateReviewCoreOrigin, validateReviewLoopbackOrigin } from './local-model.js';
 import { createReviewGenerator, createReviewV2Generator } from './model-generator.js';
+import { practiceIdentity } from './practice-contracts.js';
+import { createPracticeIteration } from './practice-worker.js';
 import { EvidenceReviewWorker, createReviewWorker } from './worker.js';
 
 const stop = new AbortController();
@@ -51,7 +53,12 @@ try {
         url: modelUrl, model: modelName, fetch: transport.fetch,
       });
     }
-    const client = new ReviewWorkerClient({ coreUrl, secret: process.env.REVIEW_WORKER_SECRET ?? '', fetch: transport.fetch });
+    const modelKey = process.env.REVIEW_MODEL_KEY?.trim();
+    const provider = process.env.REVIEW_MODEL_PROVIDER?.trim();
+    const reviewIdentity = modelKey && provider ? { modelKey, provider, modelName } : undefined;
+    const client = new ReviewWorkerClient({
+      coreUrl, secret: process.env.REVIEW_WORKER_SECRET ?? '', fetch: transport.fetch, reviewIdentity,
+    });
     const worker = protocolVersion === 2
       ? createReviewWorker({
         client,
@@ -64,7 +71,13 @@ try {
         generate: createReviewGenerator(model),
         ...(idlePollMs !== undefined ? { idlePollMs } : {}),
       });
-    await worker.run(stop.signal);
+    const practice = process.env.PRACTICE_ENABLED === 'true' ? practiceIdentity.safeParse({
+      workerId, modelKey: process.env.PRACTICE_MODEL_KEY, provider: process.env.PRACTICE_MODEL_PROVIDER, modelName,
+    }) : undefined;
+    if (practice && !practice.success) process.stderr.write('Тренировки отключены: настройки воркера неполны.\n');
+    await worker.run(stop.signal, practice?.success
+      ? createPracticeIteration(client, practice.data, model, { allowTestOnly: process.env.NODE_ENV === 'test' })
+      : undefined);
   } finally {
     await transport.close();
   }

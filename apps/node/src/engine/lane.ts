@@ -99,7 +99,7 @@ export class AudioLane {
     return [...this.pieces.map((p) => p.text), ...(this.draft ? [this.draft] : [])].join(' ');
   }
 
-  close(): void {
+  close(abort = false): void {
     if (this.closed) return;
     this.closed = true;
     this.gen++;
@@ -107,7 +107,8 @@ export class AudioLane {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     const s = this.stream;
     this.stream = null;
-    s?.close();
+    if (abort && s?.abort) s.abort();
+    else s?.close();
   }
 
   private active(): boolean {

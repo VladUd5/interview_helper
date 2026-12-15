@@ -178,6 +178,8 @@ class NexaraStream implements SpeechStream {
     this.drainTimer.unref();
   }
 
+  abort(): void { this.finish(); }
+
   shutdown(): Promise<void> { this.close(); return this.donePromise; }
 
   private connect(): void {

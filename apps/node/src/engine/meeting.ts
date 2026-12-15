@@ -105,12 +105,12 @@ export class Meeting {
       const question = a.history?.findLast((event) => event.type === 'utterance' && event.lane === 'them' && event.verdict === 'question');
       if (question?.type === 'utterance') this.desktopQuestion = { id: question.questionId ?? question.id, text: question.text };
     }
-    warmProviders(this.snapshot, this.deps.text, this.deps.log);
+    if (!this.deps.meter) warmProviders(this.snapshot, this.deps.text, this.deps.log);
 
   }
 
   warmSpeech(): void {
-    if (!this.deps.speech.authoritativeTurns || this.closed) return;
+    if (this.deps.meter || !this.deps.speech.authoritativeTurns || this.closed) return;
     const missing = (['me', 'them'] as const).filter((lane) => !this.lanes.has(lane));
     if (missing.length === 0) return;
     const capacityAware = this.deps.speech as SpeechProvider & { canOpenLanes?(count: number): boolean };
@@ -149,7 +149,11 @@ export class Meeting {
     if (old) { lr.audio.resetInput(); this.end(old); }
     return {
       audio: (pcm) => { if (lr.stream === stream) lr.audio.write(pcm); },
-      close: () => { if (lr.stream === stream) { lr.stream = null; } },
+      close: () => {
+        if (lr.stream !== stream) return;
+        lr.stream = null;
+        if (this.deps.meter) { lr.audio.close(); this.lanes.delete(lane); }
+      },
     };
   }
 
@@ -248,7 +252,8 @@ export class Meeting {
     if (!this.desktop || this.desktop.canServe()) this.flushWaiting(waiting);
     for (const s of this.savings) s.flush(); // the request events go out with the files stored so far
     if (this.prep.hidden?.held) { const h = this.prep.hidden; this.prep.hidden = null; this.settleHeld(h, 'cancelled'); }
-    for (const rec of this.lanes.values()) { rec.audio.close(); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
+    const abortAudio = err?.code === 'access_denied' || err?.code === 'access_unavailable';
+    for (const rec of this.lanes.values()) { rec.audio.close(abortAudio); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
   }
 
@@ -503,7 +508,9 @@ export class Meeting {
   private generation(run: Run, images: ImageIn[] = []): void {
     if (this.desktop) {
       if (!this.desktop.canServe()) { this.finish(run, 'cancelled'); return; }
-      const search = this.deps.desktopSearchDocuments;
+      const lookup = this.deps.desktopSearchDocuments;
+      const meter = this.deps.meter;
+      const search: typeof lookup = lookup && meter ? (...args) => meter.run(() => lookup(...args)) : lookup;
       const query = run.turn.question.trim();
       if (!query || !search) {
         this.generateAnswer(run, images, undefined, [], query ? 'unavailable' : 'not_requested');
@@ -602,14 +609,14 @@ export class Meeting {
     };
     const choice = run.kind === 'screenshot' ? this.snapshot.models.vision : this.snapshot.models.text;
     let answerSections: TextProvider['answerSections'];
-    if (desktop) {
+    if (desktop && !this.deps.meter) {
       try {
         const provider = this.deps.text(choice.primary.provider);
         answerSections = provider.answerSections?.bind(provider);
       } catch { /* The regular generation path still handles unavailable providers and fallbacks. */ }
     }
     const common = { providers: this.deps.text, canServe: desktop?.canServe,
-      signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks };
+      signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks, meter: this.deps.meter?.text };
     const dualRequested = !answerSections && this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
     const budget = this.deps.config.llmBudget;
     const dual = dualRequested && !budget;
@@ -626,7 +633,7 @@ export class Meeting {
           body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },
         },
       })
-      : generate({ ...common, choice, body, answerSections, budget })
+      : generate({ ...common, choice, body, answerSections, budget, modelKind: run.kind === 'screenshot' ? 'vision' : 'text' })
     ).then((r) => {
       if (desktop && !desktop.canServe()) { this.finish(run, 'cancelled'); return; }
       run.model = r.model; run.fallbackIndex = r.fallbackIndex; run.usage = r.usage;

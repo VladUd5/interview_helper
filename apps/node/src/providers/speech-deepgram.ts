@@ -93,6 +93,13 @@ class DeepgramStream implements SpeechStream {
     this.closeTimer.unref();
   }
 
+  abort(): void {
+    if (this.done) return;
+    this.closing = true;
+    this.finish();
+    this.ws.terminate();
+  }
+
   private onOpen(): void {
     if (this.closing || this.done) return;
     this.opened = true;

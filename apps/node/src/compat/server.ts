@@ -1,3 +1,4 @@
+import { withRuntimeBearer } from '../core/runtime-authorization.js';
 import * as grpc from '@grpc/grpc-js';
 import { grpcError } from './errors.js';
 import { interviewService } from './proto.js';
@@ -13,7 +14,7 @@ const unimplemented = (name: string): grpc.UntypedHandleCall =>
     else call.emit('error', err);
   }) as grpc.UntypedHandleCall;
 
-export function createGrpcServer(handlers: Handlers, nativeHandlers?: Handlers): grpc.Server {
+export function createGrpcServer(handlers: Handlers, nativeHandlers?: Handlers, forwardBearer = false): grpc.Server {
   const server = new grpc.Server({
     'grpc.max_receive_message_length': 33554432,
     'grpc.keepalive_permit_without_calls': 1,
@@ -24,7 +25,15 @@ export function createGrpcServer(handlers: Handlers, nativeHandlers?: Handlers):
     const impl: grpc.UntypedServiceImplementation = {};
     for (const [name, def] of Object.entries(service)) {
       const key = def.originalName ?? name.charAt(0).toLowerCase() + name.slice(1);
-      impl[key] = (serviceHandlers[key] ?? unimplemented(key)) as grpc.UntypedHandleCall;
+      const handle = serviceHandlers[key] ?? unimplemented(key);
+      impl[key] = forwardBearer ? ((call: any, callback: any) => {
+        const fields = call.metadata?.get('authorization');
+        const token = fields?.length === 1 && typeof fields[0] === 'string'
+          ? /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(fields[0])?.[1] : undefined;
+        const run = () => (handle as any)(call, callback);
+        if (token && token.length <= 4096) return withRuntimeBearer(token, run);
+        return run();
+      }) as grpc.UntypedHandleCall : handle;
     }
     server.addService(service, impl);
   };

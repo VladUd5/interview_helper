@@ -1,8 +1,12 @@
 import path from 'node:path';
 import * as grpc from '@grpc/grpc-js';
 import type { Logger } from 'pino';
-import type { CoreApi } from '@ia/shared';
-import { loadConfig, repoRoot } from './config.js';
+import { CoreError, type CoreApi } from '@ia/shared';
+import { HttpCore } from './core/http-core.js';
+import { AccountLeases } from './core/account-lease.js';
+import { RuntimeUsage } from './core/runtime-usage.js';
+import { runtimeBearer } from './core/runtime-authorization.js';
+import { accessMode, loadConfig, repoRoot } from './config.js';
 import { createGrpcServer } from './compat/server.js';
 import { createHttpServer } from './compat/http.js';
 import { buildHandlers } from './compat/handlers/index.js';
@@ -29,6 +33,34 @@ const SERVER_STOP_CAP_MS = 5000;
 /** The whole node on top of a core client: providers, event queue, engine, auth and the two servers. */
 export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logger }) {
   const { env, log } = a;
+  const mode = accessMode(env);
+  const commercial = mode === 'commercial';
+  const transport = a.core instanceof HttpCore ? a.core : undefined;
+  if (commercial && !transport) throw new Error('Commercial Node requires HttpCore');
+  const nativeShutdown = new AbortController();
+  let checkedAt = -Infinity;
+  let modeCheck: Promise<void> | undefined;
+  let modeMatches = !transport;
+  let versionedCore = false;
+  let legacyCore = false;
+  function ensureMode(fresh = false): Promise<void> {
+    if (!transport) return Promise.resolve();
+    if (!fresh && modeMatches && performance.now() - checkedAt < 2_500) return Promise.resolve();
+    modeCheck ??= transport.readRuntimeMode(nativeShutdown.signal).then(remote => {
+      if (remote) versionedCore = true;
+      legacyCore = !versionedCore && remote === undefined && !commercial;
+      modeMatches = remote === mode || legacyCore;
+      checkedAt = performance.now();
+      if (!modeMatches) throw new CoreError('access_denied', 'Режимы работы Node и Core не совпадают');
+    }).finally(() => { modeCheck = undefined; });
+    return modeCheck;
+  }
+  const accounts = transport ? new AccountLeases(async (userId, token, signal) => {
+    await ensureMode();
+    if (signal.aborted) throw new CoreError('unavailable');
+    if (!legacyCore) await transport.verifyRuntimeAccount(userId, token, commercial, signal);
+  }, nativeShutdown.signal, !commercial) : undefined;
+  const currentAccount = () => accounts?.get(runtimeBearer());
   const localPreview = env.REPLIKA_CODEX_BIN?.trim() || env.SPEECH_PROVIDER?.trim() === 'vosk';
   const bindHost = localPreview && env.NODE_ENV !== 'production' ? '127.0.0.1' : '0.0.0.0';
   const tracked = trackCore(a.core);
@@ -37,6 +69,10 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   setErrorLogger(log);
   const speechProvider = env.SPEECH_PROVIDER?.trim() || 'fake';
   const speechConnections = createSpeechConnections(speechProvider === 'deepgram' || speechProvider === 'nexara' ? speechProvider : 'fake');
+  if (commercial && speechProvider !== 'deepgram' && speechProvider !== 'nexara') {
+    throw new Error('Commercial Node requires a commercial speech provider');
+  }
+  const runtimeUsage = commercial && transport ? new RuntimeUsage(transport, speechProvider) : undefined;
   const metrics = createMetrics();
   const providers = createProviders(env, {
     config: cfg.engine,
@@ -70,22 +106,26 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   const engine = new MeetingEngine({
     core, config: cfg.engine, log, speech: providers.speech, text: providers.text, sink,
     prompts: loadPrompts(env.PROMPTS_DIR?.trim() || path.resolve(repoRoot(), 'apps/node/prompts')),
-    metrics,
+    metrics, runtimeUsage,
+    ...(accounts ? { currentAccount } : {}),
     ...(searchDocuments ? { searchDocuments } : {}),
     ...(desktopSearchDocuments ? { desktopSearchDocuments } : {}),
   });
-  const probes = startProbes({ core, text: providers.text, config: cfg.engine, log,
+  const probes = commercial ? undefined : startProbes({ core, text: providers.text, config: cfg.engine, log,
     allowInference: env.RUN_PAID_LATENCY_PROBES === '1' });
-  const stopTransportProbes = startTransportProbes({ core, text: providers.text, log });
-  const verifier = createVerifier(core, Date.now, log);
-  const nativeShutdown = new AbortController();
+  const stopTransportProbes = commercial ? undefined : startTransportProbes({ core, text: providers.text, log });
+  const verifier = createVerifier(core, Date.now, log, accounts ? async (userId, token, expiresAt) => {
+    if (runtimeBearer() !== token) throw new CoreError('access_denied');
+    await accounts.verifyToken(userId, token, expiresAt);
+  } : undefined);
   const grpcServer = createGrpcServer(buildHandlers(core, cfg, verifier, engine, log), {
     ...nativeAuthHandlers(core),
     ...nativeMeetingHandlers(engine, verifier),
     ...nativeAudioHandlers(engine, verifier),
-    ...nativeSummaryHandlers({ core, verifier, text: providers.text, shutdown: nativeShutdown.signal }),
-  });
+    ...nativeSummaryHandlers({ core, runtimeUsage, verifier, text: providers.text, shutdown: nativeShutdown.signal }),
+  }, Boolean(transport));
   const http = createHttpServer({
+    ...(commercial ? { ready: () => ensureMode(true).then(() => true, () => false) } : {}),
     health: () => ({ ok: true, meetings: engine.activeMeetings().length, core: tracked.state(), outbox: outbox.size() }),
     metrics: () => ({ ...metrics.read({ meetings: engine.activeMeetings().length, lanes: engine.activeLanes(), outbox: outbox.size() }), speechConnections: speechConnections.read() }),
   });
@@ -94,6 +134,8 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   return {
     engine, outbox, providers, config: cfg,
     async start(): Promise<{ addr: string; grpcPort: number; httpPort: number }> {
+      // Reject a known configuration mismatch. A beta node still starts during Core downtime.
+      await ensureMode(true).catch(error => { if (commercial || (error instanceof CoreError && error.code === 'access_denied')) throw error; });
       await verifier.start();
       const grpcPort = await new Promise<number>((resolve, reject) =>
         grpcServer.bindAsync(`${bindHost}:${cfg.grpcPort}`, grpc.ServerCredentials.createInsecure(), (e, p) => (e ? reject(e) : resolve(p))));
@@ -106,10 +148,12 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
     stop(): Promise<void> {
       return (stopping ??= (async () => {
         nativeShutdown.abort();
-        probes.stop();
+        probes?.stop();
         await verifier.stop();
-        const finishProbes = stopTransportProbes();
+        const finishProbes = stopTransportProbes?.();
         await engine.shutdown();
+        accounts?.close();
+        await runtimeUsage?.stop();
         await Promise.all([providers.closeText(), providers.speech.shutdown?.()]);
         await finishProbes;
         metrics.close();

@@ -24,7 +24,7 @@ export function sessionHandlers(engine: MeetingEngine, verifier: Verifier): Hand
       };
     }),
     completeSession: unary(async (userId) => {
-      await engine.closeActiveMeeting(userId);
+      await engine.closeLegacyActiveMeeting(userId);
       return {};
     }),
     updateSessionSettings: unary(async (userId, r: { sessionId: string; autoDetectionEnabled: boolean }) => {

@@ -2,9 +2,13 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+if [[ "${1:-}" == --commercial && ( "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ) ]]; then
+  echo "Commercial packages require a native Linux x64 host." >&2
+  exit 1
+fi
 mkdir -p web-build/fonts packaging/resources
 node ../../node_modules/typescript/bin/tsc -p frontend/tsconfig.json
-cp frontend/{index.html,style.css,guide.css} web-build/
+cp frontend/{index.html,style.css,guide.css,onboarding.css,mascot.png} web-build/
 cp frontend/fonts/*.woff2 web-build/fonts/
 if [[ "$(uname -s)" == Linux ]]; then
   library_dir=$(pkg-config --variable=libdir display-affinity)

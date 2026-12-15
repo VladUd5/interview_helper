@@ -1,10 +1,17 @@
+import { nextMeetingGoal, preflightMeeting } from './meeting-permissions.js';
 import { createHash } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { CoreError, verifyToken, type DesktopContext, type DesktopHistoryResponse,
+import { CoreError, type DesktopContext, type DesktopHistoryResponse,
   type DesktopHistoryDetailResponse, type DesktopMeetingSummary, type MeetingEvent } from '@ia/shared';
 import type { Db } from './db.js';
 import { isUuid } from './ids.js';
+import {
+  acceptAccountConsent, assertAccountAccess, authenticateAccount, bearerToken, consentBodyVersionMax, readAccountAccess,
+  revokeAccountSessions, type AuthenticatedAccount,
+} from './account-access.js';
+import { commercialPolicy } from './commercial-policy.js';
+import { readDesktopBilling, type BillingDeps } from './billing.js';
 import { readDesktopSummary } from './desktop-summaries.js';
 import {
   MAX_CHUNKS_BUDGET_LIMIT,
@@ -53,9 +60,11 @@ export interface ModelReconciliationNotice {
 }
 
 export interface DesktopAccountPluginOptions {
+  billing?: BillingDeps;
   db: Db;
   evidenceReviewEnabled: boolean;
   signer: { jwks(): { keys: object[] } };
+  now?: () => number;
   embeddingProvider?: EmbeddingProvider;
   reviewWorkerHeartbeatTtlSeconds?: number;
   onInvalidateActiveSession?: (userId?: string) => void;
@@ -250,21 +259,38 @@ export async function readDesktopHistoryEvent(db: QueryDb, ownerId: string, meet
 }
 
 export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOptions> =
-  async (app, { db, signer, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession }) => {
-    app.decorateRequest('desktopOwnerId', '');
+  async (app, { db, signer, evidenceReviewEnabled, embeddingProvider, reviewWorkerHeartbeatTtlSeconds, onInvalidateActiveSession, now = Date.now, billing }) => {
+    app.decorateRequest('desktopAccount', null);
     app.addHook('onRequest', async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
-      const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(req.headers.authorization ?? '');
-      let ownerId: string | undefined;
-      try { if (match) ownerId = (await verifyToken(signer.jwks(), match[1]!)).userId; } catch { /* No token details in logs. */ }
-      if (!ownerId || !isUuid(ownerId)) return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
-      const { rows: [user] } = await db.query<{ allowed: boolean }>(
-        `select a.email is not null as allowed from users u left join allowed_emails a on a.email = u.email where u.id = $1`, [ownerId]);
-      if (!user) return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
-      if (!user.allowed) return reply.code(403).send({ error: 'forbidden', message: 'Нет доступа' });
-      (req as typeof req & { desktopOwnerId: string }).desktopOwnerId = ownerId;
+      let account: AuthenticatedAccount | undefined;
+      try {
+        account = await authenticateAccount(db, signer.jwks(), bearerToken(req.headers.authorization), new Date(now()));
+      } catch (error) {
+        if (error instanceof CoreError && error.code === 'access_denied') {
+          return reply.code(403).send({ error: 'forbidden', message: 'Нет доступа' });
+        }
+        throw error;
+      }
+      if (!account) return reply.code(401).send({ error: 'unauthorized', message: 'Войдите в приложение' });
+      (req as typeof req & { desktopAccount: AuthenticatedAccount }).desktopAccount = account;
     });
-    const owner = (req: unknown): string => (req as { desktopOwnerId: string }).desktopOwnerId;
+    const session = (req: unknown): AuthenticatedAccount => (req as { desktopAccount: AuthenticatedAccount }).desktopAccount;
+    const owner = (req: unknown): string => session(req).user.id;
+    app.get('/billing', async (req) => readDesktopBilling(billing ?? { db, policy: commercialPolicy(db) }, owner(req)));
+    app.get('/account/goal', async req => nextMeetingGoal(db, owner(req)));
+    app.post('/account/preflight', { bodyLimit: 1024 }, async req =>
+      preflightMeeting(db, session(req), req.body, new Date(now())));
+    app.get('/account/access', async (req) => readAccountAccess(db, owner(req)));
+    app.post('/account/consent', { bodyLimit: 1024 }, async (req) => {
+      const { version } = z.object({ version: z.string().min(1).max(consentBodyVersionMax) }).strict().parse(req.body);
+      return acceptAccountConsent(db, session(req), version, new Date(now()));
+    });
+    app.post('/account/logout', { bodyLimit: 1024 }, async (req) => {
+      await revokeAccountSessions(db, session(req), false, new Date(now()));
+      onInvalidateActiveSession?.(owner(req));
+      return { ok: true };
+    });
     app.get('/models', async (req) => readDesktopModels(db, owner(req)));
     app.put('/models', async (req) => {
       const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1).max(256).nullable() }).strict().parse(req.body);
@@ -313,6 +339,7 @@ export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOption
       );
     });
     app.post('/history/:meetingId/review', { bodyLimit: 1024 }, async (req) => {
+      if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, owner(req), { requireConsent: true });
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
       const body = req.body === undefined || req.body === null ? {} : reviewRequestBody.parse(req.body);
       const scope = { userId: owner(req), meetingId };
@@ -339,6 +366,7 @@ export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOption
       });
     });
     app.post('/history/:meetingId/review/continue', { bodyLimit: 1024 }, async (req) => {
+      if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, owner(req), { requireConsent: true });
       const { meetingId } = z.object({ meetingId: uuid }).parse(req.params);
       const body = req.body === undefined || req.body === null ? {} : continueReviewBody.parse(req.body);
       return continueEvidenceReview(db, { userId: owner(req), meetingId }, evidenceReviewEnabled, {

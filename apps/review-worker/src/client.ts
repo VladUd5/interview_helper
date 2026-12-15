@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import type { ReviewFetch } from './direct-http.js';
+import { practiceClaim, type ClaimedPracticeJob, type PracticeFinish, type PracticeIdentity, type PracticeLease }
+  from './practice-contracts.js';
 
 // Core leases a job for 60 seconds. Allow time for both requests and local processing.
 const REQUEST_TIMEOUT_MS = 4_000;
 const CLAIM_BYTES = 200_000;
 const CLAIM_V2_BYTES = 1_500_000;
+const PRACTICE_CLAIM_BYTES = 220_000;
 const FINISH_RESPONSE_BYTES = 1_024;
 const MAX_SOURCE_CHARS = 24_000;
 const MAX_EVENTS = 100;
@@ -103,6 +106,7 @@ const claimSchema = z.object({
     meetingId: uuid,
     token: uuid,
     reviewVersion: z.literal(1),
+    authorizationRequired: z.literal(true).optional(),
     coverage: z.object({
       storedEventsAtLeast: count.max(MAX_EVENTS + 1),
       includedEvents: count.max(MAX_EVENTS),
@@ -128,6 +132,7 @@ const claimSchema = z.object({
 const claimedChunkV2Schema = z.object({
   reviewVersion: z.literal(2),
   stage: z.literal('chunk'),
+  authorizationRequired: z.literal(true).optional(),
   meetingId: uuid,
   closureId: z.string().min(1).max(128),
   inputRevision: z.string().regex(/^\d+$/),
@@ -173,6 +178,7 @@ const claimedChunkV2Schema = z.object({
 const claimedSynthesisV2Schema = z.object({
   reviewVersion: z.literal(2),
   stage: z.literal('synthesis'),
+  authorizationRequired: z.literal(true).optional(),
   meetingId: uuid,
   closureId: z.string().min(1).max(128),
   inputRevision: z.string().regex(/^\d+$/),
@@ -243,12 +249,25 @@ const heartbeatSchema = z.strictObject({
   lastError: safeErrorCode.nullable().optional(),
 });
 
-export interface ReviewWorkerApi {
+export interface ReviewWorkerIdentity {
+  modelKey: string;
+  provider: string;
+  modelName: string;
+}
+
+type ReviewLease = { meetingId: string; token: string };
+export interface ReviewModelUsage { inputTokens: number; outputTokens: number }
+export type AuthorizeReviewModelCall = (callIndex: number, signal: AbortSignal, usage?: ReviewModelUsage) => Promise<string | null>;
+type ReviewAuthorizationApi = {
+  authorizeCall?(lease: ReviewLease, callIndex: number, signal: AbortSignal, usage?: ReviewModelUsage): Promise<string | null>;
+};
+
+export interface ReviewWorkerApi extends ReviewAuthorizationApi {
   claim(signal: AbortSignal): Promise<ClaimedReview | null>;
   finish(input: ReviewFinish, signal: AbortSignal): Promise<boolean>;
 }
 
-export interface ReviewWorkerV2Api {
+export interface ReviewWorkerV2Api extends ReviewAuthorizationApi {
   claimV2(signal: AbortSignal): Promise<ClaimedReviewV2 | null>;
   finishChunkV2(input: ReviewV2FinishChunk, signal: AbortSignal): Promise<boolean>;
   finishSynthesisV2(input: ReviewV2FinishSynthesis, signal: AbortSignal): Promise<boolean>;
@@ -304,12 +323,14 @@ interface ReviewWorkerClientOptions {
   coreUrl: string;
   secret: string;
   fetch?: ReviewFetch;
+  reviewIdentity?: ReviewWorkerIdentity;
 }
 
 export class ReviewWorkerClient implements ReviewWorkerApi, ReviewWorkerV2Api {
   readonly #coreOrigin: string;
   readonly #secret: string;
   readonly #fetch: ReviewFetch;
+  readonly #reviewIdentity?: ReviewWorkerIdentity;
 
   constructor(options: ReviewWorkerClientOptions) {
     const core = URL.parse(options.coreUrl);
@@ -322,10 +343,18 @@ export class ReviewWorkerClient implements ReviewWorkerApi, ReviewWorkerV2Api {
     this.#coreOrigin = core.origin;
     this.#secret = options.secret;
     this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#reviewIdentity = options.reviewIdentity;
   }
 
   async claim(signal: AbortSignal): Promise<ClaimedReview | null> {
-    return (await this.#post('claim', {}, claimSchema, CLAIM_BYTES, signal)).job;
+    return (await this.#post('claim', { identity: this.#reviewIdentity }, claimSchema, CLAIM_BYTES, signal)).job;
+  }
+
+  async authorizeCall(lease: ReviewLease, callIndex: number, signal: AbortSignal, usage?: ReviewModelUsage): Promise<string | null> {
+    if (!this.#reviewIdentity) return null;
+    const schema = z.object({ permitUntil: z.iso.datetime().nullable() });
+    const input = { ...lease, callIndex, identity: this.#reviewIdentity, usage };
+    return (await this.#post('authorize', input, schema, FINISH_RESPONSE_BYTES, signal)).permitUntil;
   }
 
   async finish(input: ReviewFinish, signal: AbortSignal): Promise<boolean> {
@@ -334,7 +363,7 @@ export class ReviewWorkerClient implements ReviewWorkerApi, ReviewWorkerV2Api {
   }
 
   async claimV2(signal: AbortSignal): Promise<ClaimedReviewV2 | null> {
-    return (await this.#post('v2/claim', {}, claimV2Schema, CLAIM_V2_BYTES, signal)).job;
+    return (await this.#post('v2/claim', { identity: this.#reviewIdentity }, claimV2Schema, CLAIM_V2_BYTES, signal)).job;
   }
 
   async finishChunkV2(input: ReviewV2FinishChunk, signal: AbortSignal): Promise<boolean> {
@@ -353,8 +382,23 @@ export class ReviewWorkerClient implements ReviewWorkerApi, ReviewWorkerV2Api {
     return (await this.#post('heartbeat', validated, schema, FINISH_RESPONSE_BYTES, signal)).ok;
   }
 
+  async claimPractice(identity: PracticeIdentity, signal: AbortSignal): Promise<ClaimedPracticeJob | null> {
+    return (await this.#post('practice/claim', identity, practiceClaim, PRACTICE_CLAIM_BYTES, signal)).job;
+  }
+
+  async authorizePractice(lease: PracticeLease, signal: AbortSignal): Promise<boolean> {
+    return (await this.#post('practice/authorize', lease, z.object({ accepted: z.boolean() }),
+      FINISH_RESPONSE_BYTES, signal)).accepted;
+  }
+
+  async finishPractice(finish: PracticeFinish, signal: AbortSignal): Promise<boolean> {
+    return (await this.#post('practice/finish', finish, z.object({ accepted: z.boolean() }),
+      FINISH_RESPONSE_BYTES, signal)).accepted;
+  }
+
   async #post<T>(
-    route: 'claim' | 'finish' | 'v2/claim' | 'v2/finish-chunk' | 'v2/finish-synthesis' | 'heartbeat',
+    route: 'claim' | 'authorize' | 'finish' | 'v2/claim' | 'v2/finish-chunk' | 'v2/finish-synthesis' | 'heartbeat'
+      | 'practice/claim' | 'practice/authorize' | 'practice/finish',
     input: object,
     schema: z.ZodType<T>,
     limit: number,

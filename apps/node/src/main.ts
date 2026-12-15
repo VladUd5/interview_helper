@@ -34,5 +34,13 @@ if (coreUrl === 'memory:') {
 const node = buildNode({ core, env: process.env, log });
 await node.start();
 
-process.on('SIGTERM', () => void node.stop().then(() => process.exit(0)));
-process.on('SIGINT', () => void node.stop().then(() => process.exit(0)));
+let stopping: Promise<void> | undefined;
+function stop() {
+  stopping ??= (async () => {
+    await node.stop();
+    if (core instanceof HttpCore) await core.close();
+    process.exit(0);
+  })();
+}
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);

@@ -1,3 +1,5 @@
+import { bearerHeaders } from './runtime-authorization.js';
+import type { RuntimeCheck, RuntimeReserve, RuntimeSettle, RuntimeTicket } from './runtime-usage.js';
 import { verifySessionLease } from './session-lease.js';
 import type { DesktopSummaryClaim, DesktopSummaryFinish, DesktopSummaryResult, DesktopSummaryScope } from '@ia/shared';
 import { Agent, fetch } from 'undici';
@@ -6,6 +8,7 @@ import {
 } from '@ia/shared';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+const RUNTIME_TIMEOUT_MS = 1_250;
 const LONG_TIMEOUT_MS = 10_000;
 const MAX_ERROR_MESSAGE_CHARS = 200;
 const UNSAFE_ERROR_PATTERN = /(?:\b(?:bearer|token|secret|password|apikey|api_key)\b|sk-[a-z0-9_-]{8,}|(?:postgres|https?):\/\/|\bat\s+\S+:\d+)/i;
@@ -18,7 +21,7 @@ function sanitizeErrorMessage(value: unknown): string | undefined {
   return clean;
 }
 
-interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean; signal?: AbortSignal }
+interface Call { method: string; path: string; body?: unknown; raw?: { mime: string; data: Buffer }; long?: boolean; signal?: AbortSignal; runtime?: boolean; token?: string; useBearer?: boolean; allowMissing?: boolean }
 
 /** CoreApi over the core's internal HTTP API; every network failure becomes CoreError('unavailable'). */
 export class HttpCore implements CoreApi {
@@ -35,7 +38,7 @@ export class HttpCore implements CoreApi {
   }
 
   private async call<T>(c: Call): Promise<T> {
-    const headers: Record<string, string> = { 'x-node-secret': this.secret };
+    const headers: Record<string, string> = { 'x-node-secret': this.secret, ...(c.useBearer === false ? {} : bearerHeaders(c.token)) };
     let body: Buffer | string | undefined;
     if (c.raw) {
       headers['content-type'] = c.raw.mime;
@@ -47,7 +50,7 @@ export class HttpCore implements CoreApi {
     let status: number;
     let text: string;
     try {
-      const timeout = AbortSignal.timeout(c.long ? this.timeouts.long : this.timeouts.default);
+      const timeout = AbortSignal.timeout(c.runtime ? Math.min(RUNTIME_TIMEOUT_MS, this.timeouts.default) : c.long ? this.timeouts.long : this.timeouts.default);
       const res = await fetch(`${this.base}${c.path}`, {
         method: c.method, headers, ...(body !== undefined ? { body } : {}), dispatcher: this.agent,
         redirect: 'error',
@@ -64,12 +67,13 @@ export class HttpCore implements CoreApi {
       if (json === undefined) throw new CoreError('unavailable');
       return json as T;
     }
+    if (status === 404 && c.allowMissing) return undefined as T;
     const e = json && typeof json === 'object' ? (json as { error?: unknown; message?: unknown }) : undefined;
     if (e && typeof e.error === 'string' && Object.hasOwn(CORE_ERROR_STATUS, e.error)
       && CORE_ERROR_STATUS[e.error as CoreErrorCode] === status) {
       throw new CoreError(e.error as CoreErrorCode, sanitizeErrorMessage(e.message));
     }
-    if (status === 403) {
+    if ((status === 401 && (c.runtime || headers.authorization)) || status === 403) {
       throw new CoreError('access_denied', sanitizeErrorMessage(e?.message));
     }
     throw new CoreError('unavailable');
@@ -78,16 +82,41 @@ export class HttpCore implements CoreApi {
   /** Closes the keep-alive connections. */
   async close(): Promise<void> { await this.agent.close(); }
 
+  async readRuntimeMode(signal?: AbortSignal): Promise<'beta' | 'commercial' | undefined> {
+    const r = await this.call<{ mode?: unknown; runtimeVersion?: unknown } | undefined>({
+      method: 'GET', path: '/runtime/mode', runtime: true, allowMissing: true, useBearer: false, signal,
+    });
+    if (!r) return;
+    if (r.runtimeVersion !== 1 || (r.mode !== 'commercial' && r.mode !== 'beta')) throw new CoreError('unavailable');
+    return r.mode;
+  }
+  async verifyRuntimeAccount(userId: string, token: string, requireConsent: boolean, signal?: AbortSignal): Promise<void> {
+    const r = await this.call<{ user?: { id?: unknown } }>({
+      method: 'POST', path: '/auth/verify', body: { userId, requireConsent }, token, runtime: true, signal,
+    });
+    if (r?.user?.id !== userId) throw new CoreError('access_denied');
+  }
+  async checkRuntime(body: RuntimeCheck, token: string, signal: AbortSignal): Promise<void> {
+    const r = await this.call<{ ok?: unknown }>({ method: 'POST', path: '/runtime/check', body, token, signal, runtime: true });
+    if (r?.ok !== true) throw new CoreError('unavailable');
+  }
+  reserveRuntime(body: RuntimeReserve, token: string, signal: AbortSignal): Promise<RuntimeTicket> {
+    return this.call({ method: 'POST', path: '/runtime/reserve', body, token, signal, runtime: true });
+  }
+  async settleRuntime(body: RuntimeSettle, signal: AbortSignal): Promise<void> {
+    await this.call({ method: 'POST', path: '/runtime/settle', body, signal, runtime: true, useBearer: false });
+  }
+
   private user = (id: string) => `/users/${encodeURIComponent(id)}`;
 
   async startLogin(email: string): Promise<void> {
-    await this.call({ method: 'POST', path: '/auth/start', body: { email } });
+    await this.call({ method: 'POST', useBearer: false, path: '/auth/start', body: { email } });
   }
   confirmLogin(email: string, code: string): Promise<{ token: string; user: UserDto }> {
-    return this.call({ method: 'POST', path: '/auth/confirm', body: { email, code } });
+    return this.call({ method: 'POST', useBearer: false, path: '/auth/confirm', body: { email, code } });
   }
   jwks(): Promise<{ keys: object[] }> {
-    return this.call({ method: 'GET', path: '/auth/jwks' });
+    return this.call({ method: 'GET', useBearer: false, path: '/auth/jwks' });
   }
   async getLanguage(userId: string): Promise<string> {
     return (await this.call<{ language: string }>({ method: 'GET', path: `${this.user(userId)}/language` })).language;
@@ -114,7 +143,7 @@ export class HttpCore implements CoreApi {
     return this.call({ method: 'POST', path: '/desktop/resume', body: a });
   }
   closeSessionRuntime(a: RuntimeCloseInput): Promise<{ closed: boolean }> {
-    return this.call({ method: 'POST', path: '/desktop/runtime-close', body: a });
+    return this.call({ method: 'POST', useBearer: false, path: '/desktop/runtime-close', body: a });
   }
   startSession(a: StartSessionInput): Promise<StartedSession> {
     return this.call({ method: 'POST', path: '/desktop/start', body: a });
@@ -138,19 +167,19 @@ export class HttpCore implements CoreApi {
     await this.call({ method: 'POST', path: `/meetings/${encodeURIComponent(meetingId)}/close`, body: { reason } });
   }
   async pushEvents(events: MeetingEvent[]): Promise<void> {
-    await this.call({ method: 'POST', path: '/events', body: { events }, long: true });
+    await this.call({ method: 'POST', useBearer: false, path: '/events', body: { events }, long: true });
   }
   async pushLatency(samples: { model: string; firstTokenMs: number; at: number }[]): Promise<void> {
-    await this.call({ method: 'POST', path: '/latency', body: { samples } });
+    await this.call({ method: 'POST', useBearer: false, path: '/latency', body: { samples } });
   }
   async pushTransportProbes(samples: import('@ia/shared').TransportProbeSample[]): Promise<void> {
-    await this.call({ method: 'POST', path: '/transport-latency', body: { samples } });
+    await this.call({ method: 'POST', useBearer: false, path: '/transport-latency', body: { samples } });
   }
   saveFile(a: { meetingId: string; mime: string; data: Buffer }): Promise<{ key: string }> {
     return this.call({ method: 'POST', path: `/files?meetingId=${encodeURIComponent(a.meetingId)}`,
       raw: { mime: a.mime, data: a.data }, long: true });
   }
   catalog(): Promise<CatalogModelDto[]> {
-    return this.call({ method: 'GET', path: '/catalog' });
+    return this.call({ method: 'GET', useBearer: false, path: '/catalog' });
   }
 }

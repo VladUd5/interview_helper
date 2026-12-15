@@ -2,7 +2,7 @@ import { exportJWK, exportPKCS8, generateKeyPair as joseGenerateKeyPair, importP
   importJWK, jwtVerify, SignJWT, type JWK } from 'jose';
 import type { UserDto } from './types.js';
 
-export interface AuthUser { userId: string; email: string; role: 'user' | 'admin' }
+export interface AuthUser { userId: string; email: string; role: 'user' | 'admin'; sessionId?: string }
 
 export async function generateKeyPair(): Promise<{ privatePem: string; jwk: object & { kid: string } }> {
   const { publicKey, privateKey } = await joseGenerateKeyPair('EdDSA', { crv: 'Ed25519', extractable: true });
@@ -14,14 +14,15 @@ export async function generateKeyPair(): Promise<{ privatePem: string; jwk: obje
 }
 
 export async function signToken(privatePem: string, kid: string, user: UserDto, ttlSec: number,
-  nowSec: number = Math.floor(Date.now() / 1000)): Promise<string> {
+  nowSec: number = Math.floor(Date.now() / 1000), sessionId?: string): Promise<string> {
   const key = await importPKCS8(privatePem, 'EdDSA');
-  return new SignJWT({ email: user.email, role: user.role })
+  const jwt = new SignJWT({ email: user.email, role: user.role })
     .setProtectedHeader({ alg: 'EdDSA', kid })
     .setSubject(user.id)
     .setIssuedAt(nowSec)
-    .setExpirationTime(nowSec + ttlSec)
-    .sign(key);
+    .setExpirationTime(nowSec + ttlSec);
+  if (sessionId) jwt.setJti(sessionId);
+  return jwt.sign(key);
 }
 
 export async function verifyToken(jwks: { keys: object[] }, token: string,
@@ -34,5 +35,6 @@ export async function verifyToken(jwks: { keys: object[] }, token: string,
     requiredClaims: ['exp', 'sub'] });
   if (typeof payload.sub !== 'string' || typeof payload.email !== 'string'
     || (payload['role'] !== 'user' && payload['role'] !== 'admin')) throw new Error('malformed token');
-  return { userId: payload.sub, email: payload.email, role: payload['role'] };
+  return { userId: payload.sub, email: payload.email, role: payload['role'],
+    ...(typeof payload.jti === 'string' ? { sessionId: payload.jti } : {}) };
 }

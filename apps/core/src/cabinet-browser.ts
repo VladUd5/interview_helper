@@ -1,3 +1,4 @@
+import { cabinetPracticeScript } from './cabinet-practice-browser.js';
 // Served as a separate same-origin asset so the page can forbid inline scripts.
 export const browserScript = String.raw`
 'use strict';
@@ -55,6 +56,7 @@ function notice(message = '', retry = null) {
 
 function view(name) {
   viewVersion++;
+  leaveCabinetPractice(name);
   if (name !== 'settings') {
     latencyRequestGeneration++;
     latencyRequest = false;
@@ -62,11 +64,12 @@ function view(name) {
   }
   if (name !== 'documents' && documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (name !== 'detail' && reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
-  for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications', 'billing']) byId(id).hidden = id !== name;
+  for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications', 'billing', 'goals', 'practice']) byId(id).hidden = id !== name;
 }
 
 function signedOut(message) {
   sessionVersion++;
+  resetCabinetPractice();
   latencyRequestGeneration++;
   if (latencyPollTimer) { clearTimeout(latencyPollTimer); latencyPollTimer = 0; }
   latencyRequest = false;
@@ -322,6 +325,7 @@ function renderReview(result) {
     recommendation.textContent = entry.recommendation;
     li.append(heading, recommendation);
     appendEvidenceLinks(li, entry.evidence);
+    appendCabinetPracticeTopic(li, currentMeetingId, entry);
     return li;
   }));
 
@@ -1461,9 +1465,13 @@ byId('desktop-handoff-cancel').onclick = () => {
   notice('Запрос входа в GhostTalk Desktop отменён.');
 };
 
+${cabinetPracticeScript}
+
 async function openInitialSection() {
   const section = window.location.hash.slice(1);
-  if (section === 'settings') await loadSettings();
+  if (section === 'goals') await openCabinetGoals();
+  else if (section === 'practice') await openCabinetPractice();
+  else if (section === 'settings') await loadSettings();
   else if (section === 'documents') await loadDocuments();
   else if (section === 'billing') await openBilling();
   else await runHistory();

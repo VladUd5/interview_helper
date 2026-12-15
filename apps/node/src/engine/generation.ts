@@ -1,6 +1,6 @@
 import type { TextChoice, TextModel } from '@ia/shared';
 import { TextStatusError } from '../providers/text-openai.js';
-import type { ChatMessage, TextEvent, TextProvider, TextProviders } from '../providers/text.js';
+import type { ChatMessage, TextEvent, TextProvider, TextProviders, TextRequest } from '../providers/text.js';
 
 export interface GenerationHooks {
   onRequest(model: TextModel, index: number): void;
@@ -17,9 +17,22 @@ export interface GenerationResult {
   usage: { in: number; out: number } | null;
 }
 
+export type MeterText = (model: TextModel, kind: 'text' | 'vision', request: TextRequest,
+  open: (request: TextRequest) => AsyncIterable<TextEvent>) => AsyncIterable<TextEvent>;
+
+function stream(a: { meter?: MeterText; modelKind?: 'text' | 'vision' }, model: TextModel,
+  provider: TextProvider, request: TextRequest, onMeteredDispatch?: () => void): AsyncIterable<TextEvent> {
+  if (!a.meter) return provider.stream(request);
+  return a.meter(model, a.modelKind ?? 'text', request, req => {
+    onMeteredDispatch?.();
+    return provider.stream(req);
+  });
+}
+
 interface GenerateArgs {
   choice: TextChoice; body: { system: string; messages: ChatMessage[]; maxTokens?: number };
   providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
+  meter?: MeterText; modelKind?: 'text' | 'vision';
   budget?: { softMs: number; hardMs: number };
   answerSections?: TextProvider['answerSections'];
 }
@@ -30,6 +43,16 @@ interface GenerateArgs {
  * first-token deadline, and the first model to produce a fragment wins. Structured answers use one call, without fallback.
  */
 export function generate(a: GenerateArgs): Promise<GenerationResult> {
+  const delegate = a.meter;
+  if (delegate) {
+    // Historical tuples can repeat the primary/filler route. A fallback cannot charge it twice.
+    const attempted = new Set<string>();
+    a = { ...a, meter: async function* (model, kind, request, open) {
+      if (attempted.has(model.key)) return;
+      attempted.add(model.key);
+      yield* delegate(model, kind, request, open);
+    } };
+  }
   if (a.budget && !a.answerSections) return boundedSequential(a, a.budget);
   return a.raceOnDeadline && !a.answerSections ? race(a) : sequential(a);
 }
@@ -75,8 +98,10 @@ async function boundedSequential(a: GenerateArgs, budget: { softMs: number; hard
     try {
       provider = a.providers(model.provider);
       if ((cooling.get(provider) ?? 0) > performance.now()) throw new ProviderCooldown();
-      a.hooks.onRequest(model, index);
-      iterator = provider.stream({ ...a.body, model: model.model, reasoning: model.reasoning, signal })[Symbol.asyncIterator]();
+
+      const dispatch = () => a.hooks.onRequest(model, index);
+      if (!a.meter) dispatch();
+      iterator = stream(a, model, provider, { ...a.body, model: model.model, reasoning: model.reasoning, signal }, dispatch)[Symbol.asyncIterator]();
       for (;;) {
         const next = await readNext(iterator, signal);
         if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
@@ -151,7 +176,8 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       if (a.canServe?.() === false) { aborted(); return; }
       const index = next++; const m = at(index);
       const ac = new AbortController(); ctrls.push(ac); running++;
-      a.hooks.onRequest(m, index);
+      const dispatch = () => a.hooks.onRequest(m, index);
+      if (!a.meter) dispatch();
       timers.set(index, setTimeout(() => {
         timers.delete(index);
         if (winner !== -1) return;
@@ -160,11 +186,11 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       void (async () => {
         let first = false; let usage: { in: number; out: number } | null = null;
         try {
-          const stream = a.providers(m.provider).stream({
+          const events = stream(a, m, a.providers(m.provider), {
             model: m.model, reasoning: m.reasoning, system: a.body.system, messages: a.body.messages,
             maxTokens: a.body.maxTokens, signal: ac.signal,
-          });
-          for await (const ev of stream) {
+          }, dispatch);
+          for await (const ev of events) {
             if (done || ac.signal.aborted) return;
             if (ev.type === 'delta') {
               if (!first) {
@@ -195,7 +221,8 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
   const models = a.answerSections ? [a.choice.primary] : [a.choice.primary, ...a.choice.fallbacks];
   for (const [index, m] of models.entries()) {
     if (a.signal.aborted || a.canServe?.() === false) return { outcome: 'aborted', model: m.key, fallbackIndex: index, usage: null };
-    a.hooks.onRequest(m, index);
+    const dispatch = () => a.hooks.onRequest(m, index);
+    if (!a.meter) dispatch();
     let first = false;
     let usage: { in: number; out: number } | null = null;
     const attempt = new AbortController();
@@ -219,7 +246,7 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
         a.hooks.onDelta(DUAL_SEPARATOR);
         a.hooks.onDelta(sections.detail, 'detail');
       } else {
-        for await (const ev of a.providers(m.provider).stream(request)) {
+        for await (const ev of stream(a, m, a.providers(m.provider), request, dispatch)) {
           if (ev.type === 'delta') {
             if (!first) {
               first = true;
@@ -276,6 +303,7 @@ export function splitStreamingDelta(text: string, maxWords = MAX_STREAM_DELTA_WO
 const DESKTOP_HELD_DETAIL_LIMIT = 64 * 1024;
 
 interface DualArgs {
+  meter?: MeterText;
   short: { model: TextModel; body: { system: string; messages: ChatMessage[]; maxTokens: number } };
   main: { choice: TextChoice; body: { system: string; messages: ChatMessage[] } };
   providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
@@ -324,11 +352,11 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
     };
     try {
       arm();
-      const stream = a.providers(m.provider).stream({
+      const events = stream(a, m, a.providers(m.provider), {
         model: m.model, reasoning: m.reasoning, system: a.short.body.system, messages: a.short.body.messages,
         maxTokens: a.short.body.maxTokens, signal: sig,
       });
-      for await (const ev of stream) {
+      for await (const ev of events) {
         if (sig.aborted) break;
         if (ev.type !== 'delta') continue;
         if (!a.boundShortWait) arm();
@@ -356,7 +384,7 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
   let detailedStarted: Promise<GenerationResult>;
   try {
     detailedStarted = generate({
-      choice: a.main.choice, body: a.main.body, providers: a.providers, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
+      choice: a.main.choice, body: a.main.body, providers: a.providers, meter: a.meter, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
       canServe: a.canServe,
       hooks: {
         ...hooks,

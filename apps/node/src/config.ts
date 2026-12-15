@@ -100,9 +100,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NodeConfig {
   };
 }
 
+export function accessMode(env: NodeJS.ProcessEnv): 'beta' | 'commercial' {
+  const mode = env.ACCESS_MODE?.trim() || 'beta';
+  if (mode !== 'beta' && mode !== 'commercial') throw new Error('Invalid ACCESS_MODE');
+  return mode;
+}
+
 /** One-line reason why the node must not start with this core setting, or undefined when it may. */
 export function coreStartupError(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const url = env.CORE_URL ?? '';
+  if (accessMode(env) === 'commercial' && !/^https?:\/\//.test(url)) {
+    return 'Commercial Node requires an HTTP Core';
+  }
   return /^https?:\/\//.test(url) && !env.NODE_SECRET
     ? 'NODE_SECRET не задан. Он нужен при CORE_URL=http, иначе ядро отклонит все запросы узла'
     : undefined;

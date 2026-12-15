@@ -3,6 +3,7 @@ import {
   reviewItems,
   reviewV2Output,
   withDeadline,
+  type AuthorizeReviewModelCall,
   type ReviewFinish,
   type ReviewInput,
   type ReviewInputV2,
@@ -23,12 +24,23 @@ const MAX_HEARTBEAT_INTERVAL_MS = 20_000;
 const GENERATION_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export class PermanentReviewError extends Error {}
+export class ReviewAccessDenied extends PermanentReviewError {}
+
+function reviewCallAuthorization(
+  job: { authorizationRequired?: true; meetingId: string; token: string },
+  client: ReviewWorkerApi | ReviewWorkerV2Api,
+): AuthorizeReviewModelCall | undefined {
+  if (!job.authorizationRequired) return;
+  if (!client.authorizeCall) throw new ReviewAccessDenied();
+  const lease = { meetingId: job.meetingId, token: job.token };
+  return (callIndex, signal, usage) => client.authorizeCall!(lease, callIndex, signal, usage);
+}
 
 interface EvidenceReviewWorkerV1Options {
   protocolVersion?: 1;
   client: ReviewWorkerApi;
   /** An adapter must honor cancellation. There is no default adapter. */
-  generate: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>;
+  generate: (input: ReviewInput, signal: AbortSignal, authorize?: AuthorizeReviewModelCall) => Promise<unknown>;
   generatorTimeoutMs?: number;
   idlePollMs?: number;
 }
@@ -36,7 +48,7 @@ interface EvidenceReviewWorkerV1Options {
 export interface EvidenceReviewWorkerV2Options {
   protocolVersion: 2;
   client: ReviewWorkerV2Api;
-  generateV2: (input: ReviewInputV2, signal: AbortSignal) => Promise<unknown>;
+  generateV2: (input: ReviewInputV2, signal: AbortSignal, authorize?: AuthorizeReviewModelCall) => Promise<unknown>;
   workerId?: string;
   heartbeatIntervalMs?: number;
   generatorTimeoutMs?: number;
@@ -167,7 +179,9 @@ export class EvidenceReviewWorker {
       const result = await withDeadline(signal, this.#generatorTimeoutMs, async (generatorSignal) => {
         this.#generating = true;
         try {
-          return await this.#generateV1!({ reviewVersion, coverage, events }, generatorSignal);
+          const authorize = reviewCallAuthorization(job, this.#clientV1!);
+          return await this.#generateV1!({ reviewVersion, coverage, events }, generatorSignal,
+            ...(authorize ? [authorize] : []));
         } finally {
           // Do not allow an adapter that ignored cancellation to overlap another job.
           this.#generating = false;
@@ -218,15 +232,18 @@ export class EvidenceReviewWorker {
         }, GENERATION_HEARTBEAT_INTERVAL_MS);
         heartbeatTimer.unref?.();
         try {
+          const authorize = reviewCallAuthorization(job, this.#clientV2!);
           if (job.stage === 'chunk') {
             const { reviewVersion, stage, ordinal, plannedChunks, budgetChunks, chunk, coverage, segments } = job;
             return await this.#generateV2!(
               { reviewVersion, stage, ordinal, plannedChunks, budgetChunks, chunk, coverage, segments },
               generatorSignal,
+              ...(authorize ? [authorize] : []),
             );
           }
           const { reviewVersion, stage, coverage, chunks } = job;
-          return await this.#generateV2!({ reviewVersion, stage, coverage, chunks }, generatorSignal);
+          return await this.#generateV2!({ reviewVersion, stage, coverage, chunks }, generatorSignal,
+            ...(authorize ? [authorize] : []));
         } finally {
           stopHeartbeatTimer();
           generatorSignal.removeEventListener('abort', stopHeartbeatTimer);
@@ -245,8 +262,8 @@ export class EvidenceReviewWorker {
     } catch (error) {
       if (signal.aborted) return 'stopped';
       failureOutcome = error instanceof PermanentReviewError ? 'failed' : 'retryable';
-      failureCode = classifyReviewModelError(error);
-      await this.#updateModelReadiness('unavailable', failureCode, signal);
+      failureCode = error instanceof ReviewAccessDenied ? 'access_denied' : classifyReviewModelError(error);
+      if (!(error instanceof ReviewAccessDenied)) await this.#updateModelReadiness('unavailable', failureCode, signal);
     }
 
     if (signal.aborted) return 'stopped';
@@ -293,11 +310,13 @@ export class EvidenceReviewWorker {
     }
   }
 
-  async run(signal: AbortSignal): Promise<void> {
+  async run(signal: AbortSignal, runPractice?: (signal: AbortSignal) => Promise<void>): Promise<void> {
     const baseBackoffMs = Math.min(this.#idlePollMs, MAX_BACKOFF_MS);
     let backoffMs = baseBackoffMs;
     while (!signal.aborted) {
       let delayMs = this.#idlePollMs;
+      // Keep the existing one-model-request concurrency limit. Practice failure cannot stop evidence reviews.
+      if (runPractice) await runPractice(signal).catch(() => undefined);
       try {
         const result = await this.runOnce(signal);
         backoffMs = baseBackoffMs;

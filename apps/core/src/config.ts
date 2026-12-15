@@ -1,4 +1,6 @@
 import { DEFAULT_DB_POOL_OPTIONS } from './db.js';
+import { desktopReleaseConfig, type DesktopReleaseConfig } from './desktop-release.js';
+import { loadCommercialPolicy, type CommercialPolicy } from './commercial-policy.js';
 import {
   EMBEDDING_MODEL_ID,
   GETAPI_RU_EMBEDDINGS_URL,
@@ -12,6 +14,7 @@ import {
 } from './review-worker-health.js';
 
 export interface CoreConfig {
+  commercial: CommercialPolicy;
   port: number;
   databaseUrl: string;
   nodeSecret: string;
@@ -56,6 +59,7 @@ export interface CoreConfig {
   rateLimitDownloadMaxRequests: number;
   rateLimitDownloadAuthMaxRequests: number;
   downloadsDir: string;
+  desktopRelease: DesktopReleaseConfig;
   downloadMaxConcurrent: number;
   downloadMaxConcurrentPerIp: number;
   downloadMaxBytesPerSec: number;
@@ -142,6 +146,7 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
   const expectedSpeechProvider = env.EXPECTED_SPEECH_PROVIDER?.trim() || undefined;
   const targetCatalogFile = env.TARGET_CATALOG_FILE?.trim() || undefined;
   return {
+    commercial: loadCommercialPolicy(env),
     port: env.PORT?.trim() && Number.isFinite(port) ? port : 8090,
     databaseUrl: str(env, 'DATABASE_URL', 'postgres://ia:ia@127.0.0.1:54329/ia'),
     nodeSecret: str(env, 'NODE_SECRET', ''),
@@ -193,6 +198,7 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     rateLimitDownloadMaxRequests: parseIntBound(env.RATE_LIMIT_DOWNLOAD_MAX_REQUESTS, 6, 1, 500),
     rateLimitDownloadAuthMaxRequests: parseIntBound(env.RATE_LIMIT_DOWNLOAD_AUTH_MAX_REQUESTS, 15, 2, 1_000),
     downloadsDir: env.DOWNLOADS_DIR?.trim() ?? '',
+    desktopRelease: desktopReleaseConfig(env),
     downloadMaxConcurrent: parseIntBound(env.DOWNLOAD_MAX_CONCURRENT, 6, 1, 100),
     downloadMaxConcurrentPerIp: parseIntBound(env.DOWNLOAD_MAX_CONCURRENT_PER_IP, 2, 1, 20),
     downloadMaxBytesPerSec: parseIntBound(env.DOWNLOAD_MAX_BYTES_PER_SEC, 2_097_152, 65_536, 104_857_600),

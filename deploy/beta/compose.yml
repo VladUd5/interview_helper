@@ -81,6 +81,9 @@ services:
       RAG_EMBEDDING_URL: ${RAG_EMBEDDING_URL:-}
       RAG_EMBEDDING_API_KEY: ${RAG_EMBEDDING_API_KEY:-}
       DOWNLOADS_DIR: /app/data/downloads
+      # Pin the existing approved beta rather than advertising arbitrary files.
+      DESKTOP_LATEST_VERSION: ${DESKTOP_LATEST_VERSION:-0.1.15}
+      DESKTOP_LATEST_SHA256: ${DESKTOP_LATEST_SHA256:-8ea63d657fd7e517010caaf45e3a1d16e7e802dac3d5c1976f3d48d2f4c8c306}
     volumes:
       - core-files:/app/data/files
       - type: bind

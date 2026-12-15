@@ -1,3 +1,4 @@
+import { bearerHeaders } from './runtime-authorization.js';
 import type { EngineDeps } from '../engine/deps.js';
 
 type Search = NonNullable<EngineDeps['searchDocuments']>;
@@ -6,7 +7,7 @@ export function createDocumentSearch(coreUrl: string, secret: string): Search {
   const endpoint = new URL('/service/document-search', coreUrl);
   return async (meetingId, query, signal) => {
     const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-node-secret': secret },
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-node-secret': secret, ...bearerHeaders() },
       body: JSON.stringify({ meetingId, query: query.slice(0, 2_000) }), signal, redirect: 'error',
     });
     if (!response.ok) {

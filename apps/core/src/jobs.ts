@@ -9,11 +9,17 @@ import { indexNextDocument, indexNextSemanticDocument } from './documents.js';
 import type { EmbeddingProvider } from './embedding-provider.js';
 import { purgeDeletedHistoryFiles } from './files.js';
 import { isUuid } from './ids.js';
+import { reconcileBilling } from './billing.js';
+import { createYooKassa } from './billing-yookassa.js';
+import { commercialPolicy } from './commercial-policy.js';
+import { reconcileUsage } from './entitlements.js';
+import { runAccountDeletion, runAccountRetention } from './account-data-deletion.js';
 
 const cfg = loadCoreConfig({});
 const DOCUMENT_INDEX_INTERVAL_MS = 1_000;
 const SEMANTIC_INDEX_INTERVAL_MS = 1_500;
 const RETENTION_INTERVAL_MS = 60 * 60_000;
+const ACCOUNT_DELETION_INTERVAL_MS = 5_000;
 export const DEFAULT_RETENTION_DAYS = 3;
 
 export interface RetentionCleanupOptions {
@@ -32,6 +38,8 @@ export interface RetentionCleanupResult {
 /** Deletes expired login codes; returns how many. */
 export async function runCleanup(db: Db, now: Date): Promise<number> {
   const { rowCount } = await db.query('delete from login_codes where expires_at <= $1', [now]);
+  await db.query('delete from auth_rate_buckets where expires_at <= $1', [now]);
+  await db.query('delete from account_sessions where expires_at <= $1', [now]);
   return rowCount ?? 0;
 }
 
@@ -169,6 +177,7 @@ export interface StartJobsOptions {
   retentionDays?: number;
   embeddingProvider?: EmbeddingProvider;
   semanticIndexIntervalMs?: number;
+  mediaRetentionDays?: number;
 }
 
 /** Starts the periodic jobs; a failure is logged (no payload text) and never stops the others or later runs. */
@@ -180,6 +189,12 @@ export function startJobs(a: StartJobsOptions): { stop(): Promise<void> } {
   const jobs: [string, number, (db: Db, now: Date) => Promise<unknown>][] = [
     ['cleanup', 10 * 60_000, runCleanup],
     ['retention', RETENTION_INTERVAL_MS, (db, now) => runRetentionCleanup(db, now, { retentionDays, filesDir: a.filesDir })],
+    ['account-retention', RETENTION_INTERVAL_MS, (db, now) => runAccountRetention(db, now, a)],
+    ['account-deletion', ACCOUNT_DELETION_INTERVAL_MS, async (db, now) => {
+      if (await runAccountDeletion(db, now, a.filesDir, stop.signal) === 'retry') {
+        a.log.warn({ job: 'account-deletion' }, 'account deletion scheduled for retry');
+      }
+    }],
     ['silence', 5 * 60_000, runSilenceClose],
     ['medians', 10 * 60_000, runMedians],
     [
@@ -188,6 +203,12 @@ export function startJobs(a: StartJobsOptions): { stop(): Promise<void> } {
       (db) => indexNextDocument(db, stop.signal, provider ? { semanticModelKey: provider.modelKey } : undefined),
     ],
   ];
+  const policy = commercialPolicy(a.db);
+  if (policy.mode === 'commercial') jobs.push(['usage', 30_000, reconcileUsage]);
+  if (policy.billingEnabled) {
+    const gateway = createYooKassa({ shopId: policy.shopId, shopSecret: policy.shopSecret, signal: stop.signal });
+    jobs.push(['billing', 30_000, db => reconcileBilling({ db, policy, provider: gateway })]);
+  }
   if (provider) {
     const intervalMs = Math.max(100, a.semanticIndexIntervalMs ?? SEMANTIC_INDEX_INTERVAL_MS);
     jobs.push(['semantic-documents', intervalMs, (db) => indexNextSemanticDocument(db, provider, stop.signal)]);

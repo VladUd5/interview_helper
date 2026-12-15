@@ -1,8 +1,16 @@
 import { DEFAULT_APPEARANCE, normalizeAppearance, normalizeVisibility } from "./appearance.js";
 import { bindFocusGuide, closeActiveFocusGuide, maybeAutoOpenFocusGuide } from "./guide.js";
+import { copySelected, protectionReport, speak } from "./onboarding.js";
 import { mountHistoryReview, type HistoryReview, type ReviewHandle, type ReviewSource } from "./history-review.js";
 
-type Privacy = { status: "checking" | "verified" | "unsupported" | "lost"; generation: number };
+type Privacy = { status: "checking" | "verified" | "unsupported" | "lost" | "visible"; generation: number };
+type AccountAccess = { mode: "beta" | "commercial"; policyVersion: string | null; consentRequired: boolean };
+type Usage = "live_seconds" | "practice_turns" | "review_jobs" | "document_count" | "text_requests" | "vision_requests" | "embedding_requests";
+type Billing = { mode: "beta" | "commercial"; billingEnabled: boolean;
+  entitlements: { key: string; endsAt: string; limits: Record<Usage, number>; remaining: Record<Usage, number>; modelKeys: string[] } | null };
+type Goal = { id: string; title: string; stage: string; contextId: string | null };
+type PreflightIntent = "start" | "resume" | "capture" | "policy";
+type Preflight = { permittedUse: true; version: string | null; goalId?: string };
 type InputState = { clickThrough: boolean; clickThroughAvailable: boolean; modeShortcut: string; clickThroughShortcut: string; modeShortcutRegistered: boolean;
   clickThroughShortcutRegistered: boolean; hotkeyPrivacy: "unsupported"; reason: string; clickThroughReason: string | null };
 type WindowMode = { expanded: boolean; revision: number };
@@ -63,11 +71,12 @@ type DesktopEvent = Materials & {
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
 type Preview = { id: number; dataUrl: string | null };
-type Operation = "check-update" | "restore-session" | "browser-login-start" | "browser-login-poll" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
+type Operation = "check-update" | "restore-session" | "browser-login-start" | "browser-login-poll" | "browser-login-cancel" | "password-login" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
   "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
-  "ask-last" | "ask-image" | "set-auto" | "watch-start" | "watch-stop";
+  "ask-last" | "ask-image" | "set-auto" | "watch-start" | "watch-stop" |
+  "account-access" | "account-consent" | "account-goal" | "billing" | "authorize-capture";
 
 interface Bridge {
   core: {
@@ -98,6 +107,15 @@ let privacy: Privacy = { status: "checking", generation: -1 };
 let inputState: InputState | undefined;
 let changingInput = false;
 let authenticated = false;
+let captureApprovedFor = "";
+let disposeLogin: (() => void) | undefined;
+let stopSpeech: (() => void) | undefined;
+let accountAccess: AccountAccess | undefined;
+let accountBilling: Billing | undefined;
+let accountAvailability = "";
+let accountRequests = 0;
+let disposePreflight: (() => void) | undefined;
+function allowsAccount(): boolean { return privacy.status === "verified" || privacy.status === "visible"; }
 let selectedTab: "focus" | "history" = "focus";
 let context: Context | undefined;
 let contextChoices: ContextChoice[] = [];
@@ -202,6 +220,12 @@ function clearLiveTelemetry(preserveClientRtt = false): void {
 }
 
 function render(template: string): number {
+  disposeLogin?.();
+  disposeLogin = undefined;
+  stopSpeech?.();
+  stopSpeech = undefined;
+  disposePreflight?.();
+  disposePreflight = undefined;
   closeActiveFocusGuide();
   disposeActiveReview();
   stopFocusFit();
@@ -209,6 +233,7 @@ function render(template: string): number {
   windowActions.open = false;
   const element = byId<HTMLTemplateElement>(`${template}-template`);
   surface.dataset.view = template;
+  if (template !== "focus") surface.classList.remove("live-focus");
   surface.replaceChildren(element.content.cloneNode(true));
   return ++view;
 }
@@ -283,7 +308,7 @@ function stopFocusFit(): void {
 
 function startFocusFit(): void {
   stopFocusFit();
-  if (!authenticated || privacy.status !== "verified" || surface.dataset.view !== "focus" || pendingModeChanges) return;
+  if (!authenticated || !allowsAccount() || surface.dataset.view !== "focus" || pendingModeChanges) return;
 
   const generation = privacy.generation;
   const revision = modeRevision;
@@ -387,6 +412,12 @@ function clearSession(): void {
   stopModelRefresh();
   stopFocusFit();
   authenticated = false;
+  captureApprovedFor = "";
+  accountAccess = accountBilling = undefined;
+  accountAvailability = "";
+  ++accountRequests;
+  disposePreflight?.();
+  disposePreflight = undefined;
   context = undefined;
   contextChoices = [];
   contextsRequest++;
@@ -421,11 +452,11 @@ function clearSession(): void {
 }
 
 function onError(error: unknown): void {
-  if (privacy.status !== "verified") return;
+  if (!allowsAccount()) return;
   // The Focus stream status already reports this error and recovery action.
   if (error instanceof UnconfirmedAnswerError && selectedTab === "focus" && streamStatus === error.message) return;
   const info = failure(error);
-  if (["unauthenticated", "unauthorized", "forbidden", "session-expired", "runtime-unavailable"].includes(info.code ?? "")) {
+  if (authenticated && ["unauthenticated", "unauthorized", "forbidden", "session-expired", "runtime-unavailable"].includes(info.code ?? "")) {
     clearSession();
     showLogin();
   }
@@ -434,10 +465,10 @@ function onError(error: unknown): void {
 
 async function call<T>(op: Operation, args: Record<string, unknown> = {}, delta?: (value: DesktopEvent) => void): Promise<T> {
   const generation = privacy.generation;
-  if (privacy.status !== "verified") throw { code: "privacy-unavailable", message: "Защита окна недоступна." };
+  if (!allowsAccount()) throw { code: "privacy-unavailable", message: "Защита окна недоступна." };
   const partial = new core.Channel<DesktopEvent>();
   partial.onmessage = (value) => {
-    if (privacy.status === "verified" && privacy.generation === generation) {
+    if (allowsAccount() && privacy.generation === generation) {
       delta?.(value);
     }
   };
@@ -472,30 +503,64 @@ async function run(action: () => Promise<void>, interruptAnswer = false): Promis
 }
 
 function showNeutral(): void {
-  ++view;
-  focusTopbar.replaceChildren();
-  windowActions.open = false;
-  delete surface.dataset.view;
-  const body = document.createElement("section");
-  body.className = "page";
-  const title = document.createElement("h1");
-  title.textContent = privacy.status === "checking" ? "Проверяем защиту окна"
-    : privacy.status === "lost" ? "Защита окна потеряна" : "Защита окна недоступна";
-  const note = document.createElement("p");
-  note.className = "muted";
-  note.textContent = "Личные данные и функции встречи недоступны до проверки.";
-  body.append(title, note);
-  if (privacy.status !== "checking") {
-    const retry = document.createElement("button");
-    retry.textContent = "Проверить снова";
-    retry.onclick = async () => {
-      retry.disabled = true;
-      try { updatePrivacy(await core.invoke<Privacy>("retry_privacy")); }
-      finally { retry.disabled = false; }
-    };
-    body.append(retry);
+  // Tear down the old login and replace all previous account/meeting DOM on loss
+  // or re-check. The login transition may reuse this new, neutral portrait.
+  render("onboarding");
+  const stage = surface.querySelector<HTMLElement>(".onboarding")!;
+  stage.dataset.protection = privacy.status;
+  const status = byId("protection-status");
+  const title = byId("protection-title");
+  const announcement = byId("protection-announcement");
+  const actions = byId("protection-actions");
+  const result = privacy.status === "lost"
+    ? ["Защита потеряна", "Защита окна больше не подтверждается", "Я скрыл данные и остановил локальный захват. Проверьте защиту ещё раз или продолжите в видимом окне."]
+    : privacy.status === "unsupported"
+    ? ["Защита не подтверждена", "Окно может быть видно", "Я не смог подтвердить, что система исключает окно из захвата. Окно может попасть в запись или демонстрацию экрана."]
+    : privacy.status === "visible"
+    ? ["Видимое окно", "Продолжаем без защиты окна", "Окно может попасть в запись или демонстрацию экрана."]
+    : privacy.status === "verified"
+    ? ["Проверка пройдена", "Защита окна подтверждена", "Поддерживаемый режим защиты активен. Он не охватывает все способы захвата экрана."]
+    : ["Проверка окна", "Сначала проверим защиту", "Привет! Я проверю, поддерживает ли ваша система исключение окна из захвата экрана."];
+  [status.textContent, title.textContent] = result;
+  announcement.textContent = result.slice(0, 2).join(". ");
+  stopSpeech = speak(byId("protection-speech"), result[2]);
+
+  if (privacy.status !== "unsupported" && privacy.status !== "lost") return;
+  actions.hidden = false;
+  const generation = privacy.generation;
+  const retry = byId<HTMLButtonElement>("retry-protection");
+  const accept = byId<HTMLButtonElement>("accept-visible");
+  const message = byId("protection-feedback");
+  const report = byId<HTMLInputElement>("protection-report");
+  report.value = protectionReport(privacy.status, appVersion);
+  byId("copy-protection-report").onclick = async () => {
+    message.textContent = await copySelected(report) ? "Технический отчёт скопирован." : "Отчёт выделен. Нажмите Ctrl+C для копирования.";
+  };
+  retry.onclick = () => void retryProtection(retry, accept);
+  accept.onclick = async () => {
+    retry.disabled = accept.disabled = true;
+    try { updatePrivacy(await core.invoke<Privacy>("accept_visible_window", { generation })); }
+    catch { if (generation === privacy.generation) message.textContent = "Не удалось продолжить. Повторите проверку."; }
+    finally { retry.disabled = accept.disabled = false; }
+  };
+  title.focus();
+}
+
+async function retryProtection(button: HTMLButtonElement, other?: HTMLButtonElement): Promise<void> {
+  const generation = privacy.generation;
+  button.disabled = true;
+  if (other) other.disabled = true;
+  try { updatePrivacy(await core.invoke<Privacy>("retry_privacy", { generation })); }
+  catch {
+    if (generation === privacy.generation) {
+      const output = document.getElementById("protection-feedback");
+      if (output) output.textContent = "Не удалось запустить проверку. Попробуйте ещё раз.";
+      else feedback("Не удалось запустить проверку. Попробуйте ещё раз.");
+    }
+  } finally {
+    button.disabled = false;
+    if (other) other.disabled = false;
   }
-  surface.replaceChildren(body);
 }
 
 let appVersion = "";
@@ -506,7 +571,7 @@ async function checkForDesktopUpdate(generation: number): Promise<void> {
   updateChecked = true;
   try {
     const info = await call<{ updateAvailable?: boolean; latestVersion?: string }>("check-update", { currentVersion: appVersion });
-    if (generation !== privacy.generation || privacy.status !== "verified") return;
+    if (generation !== privacy.generation || !allowsAccount()) return;
     if (info?.updateAvailable && info.latestVersion) {
       const banner = document.getElementById("update-banner");
       const text = document.getElementById("update-banner-text");
@@ -526,143 +591,259 @@ function updatePrivacy(next: Privacy): void {
   if (next.generation <= privacy.generation) return;
   privacy = next;
   clearSession();
-  const endBtn = document.getElementById("end-meeting");
-  if (endBtn) endBtn.hidden = true;
-  if (next.status === "verified") {
-    void tryRestoreOrLogin(next.generation);
+  byId("end-meeting").hidden = true;
+  byId("visible-window-warning").hidden = next.status !== "visible";
+  showNeutral();
+  if (allowsAccount()) {
+    void tryRestoreOrLogin(next.generation, next.status === "verified" && Boolean(appVersion));
     void checkForDesktopUpdate(next.generation);
   }
-  else showNeutral();
 }
 
-async function tryRestoreOrLogin(generation: number): Promise<void> {
-  try {
-    const result = await call<{ restored?: boolean }>("restore-session");
-    if (generation !== privacy.generation || privacy.status !== "verified") return;
-    if (result?.restored) {
-      authenticated = true;
-      showFocus();
-      await refreshFocus();
-      return;
-    }
-  } catch { /* Fall back to manual email login when no saved session or offline. */ }
-  if (generation !== privacy.generation || privacy.status !== "verified") return;
-  showLogin();
+async function tryRestoreOrLogin(generation: number, announceResult: boolean): Promise<void> {
+  const result = call<{ restored?: boolean }>("restore-session").catch(() => undefined);
+  // Keep the real success state readable while restoring, without delaying
+  // clients that request reduced motion or already saw a visible-window notice.
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const [restored] = await Promise.all([result, announceResult && !reducedMotion
+    ? new Promise<void>(resolve => window.setTimeout(resolve, 950)) : undefined]);
+  if (generation !== privacy.generation || !allowsAccount()) return;
+  if (!restored?.restored) {
+    showLogin();
+    return;
+  }
+  authenticated = true;
+  showFocus();
+  await refreshFocus();
 }
 
 function showLogin(): void {
-  const endBtn = document.getElementById("end-meeting");
-  if (endBtn) endBtn.hidden = true;
-  const token = render("login");
+  byId("end-meeting").hidden = true;
+  if (surface.dataset.view !== "onboarding") render("onboarding");
+  else {
+    disposeLogin?.();
+    stopSpeech?.();
+  }
+  const token = ++view;
+  const generation = privacy.generation;
+  const stage = surface.querySelector<HTMLElement>(".onboarding")!;
+  stage.classList.add("onboard-compact");
+  stage.dataset.protection = privacy.status;
+  byId("protection-step").hidden = true;
+  byId("login-step").hidden = false;
+  stopSpeech = speak(byId("login-speech"), privacy.status === "visible"
+    ? "Продолжаем в видимом окне. Войдите в свой аккаунт."
+    : "Теперь войдите в аккаунт — выберите удобный способ.");
   const email = byId<HTMLInputElement>("email");
+  const passwordEmail = byId<HTMLInputElement>("password-email");
   const code = byId<HTMLInputElement>("code");
-  const emailForm = byId<HTMLFormElement>("email-form");
-  const codeForm = byId<HTMLFormElement>("code-form");
+  const password = byId<HTMLInputElement>("account-password");
   const title = byId("login-title");
   const description = byId("login-description");
-  const browserLoginBtn = byId<HTMLButtonElement>("browser-login");
-  const browserLoginWait = byId("browser-login-wait");
-  const cancelBrowserLoginBtn = byId<HTMLButtonElement>("cancel-browser-login");
+  const emailForm = byId<HTMLFormElement>("email-form");
+  const codeForm = byId<HTMLFormElement>("code-form");
+  const passwordForm = byId<HTMLFormElement>("password-form");
+  const browserWait = byId("browser-login-wait");
+  const browserLink = byId<HTMLInputElement>("browser-link");
+  const copyLink = byId<HTMLButtonElement>("copy-browser-link");
+  const methods = {
+    code: byId<HTMLButtonElement>("code-method"),
+    browser: byId<HTMLButtonElement>("browser-login"),
+    password: byId<HTMLButtonElement>("password-method"),
+  };
+  const controls = ["request-code", "submit-code", "resend-code", "edit-email", "submit-password"];
   let requestedFor = "";
-  let browserPolling = false;
-  let browserCancel = false;
+  let browserAttempt: { id: string; abort: AbortController; linkReady: boolean } | undefined;
+  let submitting = false;
+  const isCurrent = () => token === view && generation === privacy.generation;
+  const browserArgs = (id: string) => ({ attemptId: id });
 
-  const stopBrowserWait = (): void => {
-    browserCancel = true;
-    browserPolling = false;
-    browserLoginWait.hidden = true;
-    browserLoginBtn.disabled = false;
+  const cancelBrowser = async (): Promise<void> => {
+    const current = browserAttempt;
+    browserAttempt = undefined;
+    current?.abort.abort();
+    browserLink.value = "";
+    browserWait.hidden = true;
+    copyLink.hidden = true;
+    if (current && generation === privacy.generation) {
+      await call("browser-login-cancel", browserArgs(current.id));
+    }
+  };
+  disposeLogin = () => {
+    browserAttempt?.abort.abort();
+    browserAttempt = undefined;
+    password.value = code.value = browserLink.value = "";
+  };
+  const setMethod = (method: keyof typeof methods): void => {
+    for (const [key, button] of Object.entries(methods)) button.setAttribute("aria-pressed", String(key === method));
+    code.value = password.value = "";
+    emailForm.hidden = method !== "code" || Boolean(requestedFor);
+    codeForm.hidden = method !== "code" || !requestedFor;
+    passwordForm.hidden = method !== "password";
+    browserWait.hidden = method !== "browser";
+    description.textContent = method === "browser" ? "Подтвердите вход в личном кабинете."
+      : method === "password" ? "Используйте пароль, который задали в кабинете."
+      : requestedFor ? `Введите код, отправленный на ${requestedFor}.` : "Получите код на почту вашего аккаунта.";
   };
 
-  cancelBrowserLoginBtn.onclick = () => {
-    stopBrowserWait();
-    feedback("Вход через браузер отменён.");
+  const submit = async (action: () => Promise<void>): Promise<void> => {
+    if (submitting) return;
+    submitting = true;
+    const buttons = [...Object.values(methods), ...controls.map(id => byId<HTMLButtonElement>(id))];
+    for (const button of buttons) button.disabled = true;
+    feedback("");
+    try { await action(); }
+    catch (error) { if (isCurrent()) feedback(failure(error).message); }
+    finally {
+      submitting = false;
+      if (isCurrent()) for (const button of buttons) button.disabled = false;
+    }
   };
 
-  browserLoginBtn.onclick = () => {
-    if (busy || browserPolling) return;
-    browserCancel = false;
-    browserPolling = true;
-    browserLoginBtn.disabled = true;
-    browserLoginWait.hidden = false;
-    feedback("Открываем браузер для подтверждения входа…");
+  const finish = async (): Promise<void> => {
+    if (!isCurrent()) return;
+    browserAttempt?.abort.abort();
+    browserAttempt = undefined;
+    authenticated = true;
+    showFocus();
+    await refreshFocus();
+  };
+
+  byId("cancel-browser-login").onclick = () => void submit(async () => {
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    setMethod("code");
+    feedback("Ожидание входа через браузер отменено.");
+    methods.code.focus();
+  });
+  methods.code.onclick = () => void submit(async () => {
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    setMethod("code");
+    (requestedFor ? code : email).focus();
+  });
+  methods.password.onclick = () => void submit(async () => {
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    passwordEmail.value = email.value;
+    setMethod("password");
+    passwordEmail.focus();
+  });
+  methods.browser.onclick = () => {
+    if (submitting || browserAttempt) return;
+    const current = { id: crypto.randomUUID(), abort: new AbortController(), linkReady: false };
+    browserAttempt = current;
+    const stillWaiting = () => isCurrent() && browserAttempt === current && !current.abort.signal.aborted;
+    setMethod("browser");
+    byId("browser-link-panel").hidden = true;
+    copyLink.hidden = true;
+    feedback("Создаём ссылку для входа…");
     void (async () => {
       try {
-        const started = await call<{ handoffId: string; expiresInSec: number }>("browser-login-start");
-        if (token !== view || browserCancel) return;
-        await core.invoke("open_browser_login", { handoffId: started.handoffId });
-        if (token !== view || browserCancel) return;
-        feedback("Подтвердите вход в открывшейся вкладке браузера…");
-        const deadline = Date.now() + Math.max(30, started.expiresInSec || 300) * 1000;
-        while (token === view && !browserCancel && Date.now() < deadline) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_500));
-          if (token !== view || browserCancel) return;
-          const polled = await call<{ status: "pending" | "approved" }>("browser-login-poll");
-          if (token !== view || browserCancel) return;
-          if (polled.status === "approved") {
-            stopBrowserWait();
-            authenticated = true;
-            showFocus();
-            await refreshFocus();
+        const started = await call<{ handoffId: string; expiresInSec: number }>("browser-login-start", browserArgs(current.id));
+        if (!stillWaiting()) return;
+        const launch = { generation, handoffId: started.handoffId };
+        const url = await core.invoke<string>("browser_login_url", launch);
+        if (!stillWaiting()) return;
+        browserLink.value = url;
+        current.linkReady = true;
+        byId("browser-link-panel").hidden = copyLink.hidden = false;
+        void core.invoke("open_browser_login", launch).catch(() => {
+          if (stillWaiting()) feedback("Не удалось открыть браузер. Скопируйте ссылку и вставьте её вручную.");
+        });
+        feedback("Подтвердите вход в браузере. Если вкладка не открылась, скопируйте ссылку.");
+        const deadline = Date.now() + started.expiresInSec * 1000;
+        while (stillWaiting() && Date.now() < deadline) {
+          await waitForBrowserPoll(current.abort.signal);
+          if (!stillWaiting()) return;
+          const result = await call<{ status: "pending" | "approved" }>("browser-login-poll", browserArgs(current.id));
+          if (!stillWaiting()) return;
+          if (result.status === "approved") {
+            await finish();
             return;
           }
         }
-        if (token === view && !browserCancel) {
-          stopBrowserWait();
-          feedback("Время ожидания истекло. Попробуйте войти снова.");
+        if (stillWaiting()) {
+          await cancelBrowser();
+          if (!isCurrent()) return;
+          setMethod("code");
+          feedback("Время ожидания истекло. Запросите новую ссылку.");
         }
       } catch (error) {
-        if (token !== view || browserCancel) return;
-        stopBrowserWait();
-        feedback(error instanceof Error && error.message ? error.message : "Не удалось выполнить вход через браузер.");
+        if (!stillWaiting()) return;
+        await cancelBrowser().catch(() => undefined);
+        if (!isCurrent()) return;
+        setMethod("code");
+        feedback(failure(error).message);
       }
     })();
   };
-
-  emailForm.onsubmit = (event) => {
+  copyLink.onclick = async () => {
+    if (!browserAttempt?.linkReady) return;
+    const current = browserAttempt;
+    const copied = await copySelected(browserLink);
+    if (isCurrent() && browserAttempt === current) {
+      feedback(copied ? "Ссылка скопирована. Откройте её в браузере." : "Ссылка выделена. Нажмите Ctrl+C для копирования.");
+    }
+  };
+  emailForm.onsubmit = event => {
     event.preventDefault();
-    stopBrowserWait();
-    void run(async () => {
+    void submit(async () => {
       const address = email.value.trim();
       await call("request-code", { email: address });
+      if (!isCurrent()) return;
       requestedFor = address;
-      if (token !== view) return;
-      emailForm.hidden = true;
-      codeForm.hidden = false;
-      title.textContent = "Введите код входа";
-      description.textContent = `Почта: ${address}`;
+      setMethod("code");
       code.focus();
     });
   };
-  byId("resend-code").onclick = () => void run(async () => {
+  byId("resend-code").onclick = () => void submit(async () => {
     await call("request-code", { email: requestedFor });
-    if (token !== view) return;
+    if (!isCurrent()) return;
     code.value = "";
     code.focus();
     feedback("Запрошен новый код.");
   });
   byId("edit-email").onclick = () => {
-    if (busy) return;
-    requestedFor = code.value = "";
-    codeForm.hidden = true;
-    emailForm.hidden = false;
-    title.textContent = "Вход по почте";
-    description.textContent = "Введите почту, для которой открыт доступ.";
+    if (submitting) return;
+    requestedFor = "";
+    setMethod("code");
     feedback("");
     email.focus();
   };
-  codeForm.onsubmit = (event) => {
+  codeForm.onsubmit = event => {
     event.preventDefault();
-    void run(async () => {
+    void submit(async () => {
       const value = code.value.trim();
       code.value = "";
       await call("confirm-code", { email: requestedFor, code: value });
-      if (token !== view) return;
-      authenticated = true;
-      showFocus();
-      await refreshFocus();
+      await finish();
     });
   };
+  passwordForm.onsubmit = event => {
+    event.preventDefault();
+    void submit(async () => {
+      const value = password.value;
+      password.value = "";
+      await call("password-login", { email: passwordEmail.value.trim(), password: value });
+      await finish();
+    });
+  };
+  byId("open-registration").onclick = () => void openCabinet("register");
+  title.focus();
+}
+
+function waitForBrowserPoll(signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const timer = window.setTimeout(finish, 1_500);
+    function finish(): void {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    if (signal.aborted) finish();
+    else signal.addEventListener("abort", finish, { once: true });
+  });
 }
 
 function select(tab: "focus" | "history"): void {
@@ -688,16 +869,19 @@ function drawFocus(): void {
   byId("context-list-status").textContent = contextBusy ? "Обновляем контекст…" : contextNotice || (contextChoices.length ? "Выбор применяется к следующим встречам." : "Создайте контекст в кабинете, затем обновите список.");
   byId("meeting-title").textContent = meeting?.title || "Фокус";
   byId("models-next-meeting-warning").hidden = !meeting;
+  byId("verified-protection").hidden = privacy.status !== "verified";
+  byId("authorize-capture").hidden = !meeting?.canContinue || captureApprovedFor === meetingKey(meeting);
+  drawAccountState();
   drawMeetingModelStatus();
   setStatus("meeting-state", !active ? "Проверяем текущую встречу…"
-    : !meeting ? "Готово к текстовой встрече"
+    : !meeting ? "Готово к проверке перед встречей"
     : meeting.canContinue ? "Встреча идёт" : "Встреча активна, но безопасное продолжение недоступно");
   byId("open-meeting-models").hidden = !active || Boolean(meeting);
   byId("start-meeting").hidden = Boolean(!context || !active || meeting);
-  byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending || contextBusy || !contextReady;
+  byId<HTMLButtonElement>("start-meeting").disabled = modelSavePending || contextBusy || !contextReady || Boolean(accountAccess?.consentRequired);
   byId<HTMLButtonElement>("confirm-replace").disabled = modelSavePending || contextBusy || !contextReady || !context;
   byId("focus-guide-slot").hidden = !active || Boolean(meeting);
-  if (active && !meeting) maybeAutoOpenFocusGuide();
+  if (active && !meeting && !accountAccess?.consentRequired) maybeAutoOpenFocusGuide();
   byId("resume-meeting").hidden = !meeting?.canResume || meeting.canContinue;
   byId("replace-meeting").hidden = !meeting || meeting.canContinue || !context;
   byId("open-ended-history").hidden = !lastEndedMeetingId || Boolean(meeting);
@@ -1027,7 +1211,8 @@ async function submitLifecycle(op: "start" | "resume" | "end",
   if (!args) return false;
   lifecycleOps.set(op, args);
   try {
-    await call(op, args);
+    const result = await call<Meeting>(op, args);
+    if (op !== "end" && result?.canContinue) captureApprovedFor = meetingKey(result);
     lifecycleOps.delete(op);
     return true;
   } catch (error) {
@@ -1042,6 +1227,285 @@ async function submitLifecycle(op: "start" | "resume" | "end",
     }
     throw error;
   }
+}
+
+const usageLabels: Record<Usage, string> = {
+  live_seconds: "Звук", practice_turns: "Ходы тренировки", review_jobs: "Разборы",
+  document_count: "Документы", text_requests: "Запросы с текстом",
+  vision_requests: "Запросы со снимками", embedding_requests: "Индексация фрагментов",
+};
+const modelLabels: Record<ModelKind, string> = { speech: "Распознавание", text: "Ответы", vision: "Снимки" };
+
+function validateAccess(result: AccountAccess): AccountAccess {
+  if (result?.mode === "beta" && result.policyVersion === null && result.consentRequired === false) return result;
+  if (result?.mode === "commercial" && typeof result.policyVersion === "string" &&
+      result.policyVersion.length > 0 && typeof result.consentRequired === "boolean") return result;
+  throw { code: "protocol", message: "Сервер не подтвердил версию условий." };
+}
+
+function drawAccountState(): void {
+  const panel = document.getElementById("account-access-panel");
+  if (!panel) return;
+  const commercial = accountAccess?.mode === "commercial";
+  const pendingLegal = Boolean(accountAccess?.consentRequired);
+  const grant = accountBilling?.entitlements;
+  panel.hidden = Boolean(active?.meeting?.canContinue && !pendingLegal);
+  byId("review-policy").hidden = !pendingLegal;
+  byId("access-billing").hidden = accountAccess?.mode === "beta";
+  const expiry = grant ? Date.parse(grant.endsAt) : NaN;
+  const pricing = accountAvailability || (commercial && !accountBilling ? "Проверяем тариф и лимиты…"
+    : !commercial ? "Перед встречей проверьте условия использования и устройства."
+    : !grant ? (accountBilling?.billingEnabled ? "Нет активного тарифа." : "Нет активного тарифа. Оплата пока недоступна.")
+    : `${({ trial: "Пробный", start: "Старт", pro: "Про" } as Record<string, string>)[grant.key] ?? "Активный тариф"}${Number.isFinite(expiry) ? ` · до ${date.format(expiry)}` : ""}`);
+  byId("account-access-status").textContent = pendingLegal ? `Новая версия условий: ${accountAccess?.policyVersion}. ${pricing}` : pricing;
+  const limits = byId("account-limit-details");
+  limits.hidden = !grant;
+  const rows: HTMLElement[] = [];
+  if (grant) for (const key of Object.keys(usageLabels) as Usage[]) {
+    const left = grant.remaining?.[key];
+    const maximum = grant.limits?.[key];
+    if (!Number.isFinite(left) || !Number.isFinite(maximum)) continue;
+    const term = document.createElement("dt");
+    const value = document.createElement("dd");
+    term.textContent = usageLabels[key];
+    const format = (count: number) => key === "live_seconds"
+      ? `${Math.floor(count / 60)} мин ${count % 60} с`
+      : count.toLocaleString("ru");
+    value.textContent = `${format(left)} из ${format(maximum)}`;
+    rows.push(term, value);
+  }
+  byId("account-limits").replaceChildren(...rows);
+}
+
+async function refreshAccount(): Promise<void> {
+  const request = ++accountRequests;
+  const [access, billing] = await Promise.allSettled([
+    call<AccountAccess>("account-access").then(validateAccess), call<Billing>("billing"),
+  ]);
+  if (request !== accountRequests || !authenticated) return;
+  accountAccess = access.status === "fulfilled" ? access.value : undefined;
+  accountBilling = billing.status === "fulfilled" && (billing.value?.mode === "commercial" || billing.value?.mode === "beta")
+    ? billing.value : undefined;
+  accountAvailability = !accountAccess ? "Не удалось проверить доступ. Повторите проверку."
+    : accountAccess.mode === "commercial" && !accountBilling ? "Не удалось получить тариф и лимиты." : "";
+  drawAccountState();
+}
+
+function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
+  submit: (value: Preflight) => Promise<void>): void {
+  if (busy || !authenticated || !allowsAccount()) return;
+  disposePreflight?.();
+  const root = byId<HTMLTemplateElement>("preflight-template").content.cloneNode(true);
+  surface.append(root);
+  const dialog = byId<HTMLDialogElement>("preflight");
+  const generation = privacy.generation;
+  const startMeetingKey = meetingKey(active?.meeting);
+  const pendingLifecycle = intent === "start" || intent === "resume" ? lifecycleOps.get(intent) : undefined;
+  const permit = byId<HTMLInputElement>("preflight-permitted");
+  const policy = byId<HTMLInputElement>("preflight-policy");
+  const policyRow = byId("preflight-policy-row");
+  const confirm = byId<HTMLButtonElement>("confirm-preflight");
+  const retry = byId<HTMLButtonElement>("retry-preflight");
+  const cancel = byId<HTMLButtonElement>("cancel-preflight");
+  const feedback = byId("preflight-status");
+  const mic = byId<HTMLSelectElement>("preflight-mic");
+  const testMic = byId<HTMLButtonElement>("test-preflight-mic");
+  const meter = byId<HTMLMeterElement>("preflight-mic-level");
+  let access: AccountAccess | undefined;
+  let goal: Goal | null = null;
+  let ready = false;
+  let measuring = false;
+  let submitting = false;
+  let revision = 0;
+  const current = () => dialog.isConnected && dialog.open && generation === privacy.generation;
+  const update = () => {
+    confirm.disabled = !ready || submitting || measuring || (!policyRow.hidden && !policy.checked) ||
+      (intent !== "policy" && !access?.consentRequired && !permit.checked);
+    testMic.disabled = !mic.value || measuring || submitting;
+    cancel.disabled = submitting;
+  };
+  const close = () => {
+    if (disposePreflight === close) disposePreflight = undefined;
+    if (measuring && current()) void call("audio-stop", { track: "microphone" }).catch(() => undefined);
+    dialog.close();
+    dialog.remove();
+    if (opener.isConnected && !opener.hidden) opener.focus();
+  };
+  disposePreflight = close;
+  byId("preflight-title").textContent = intent === "policy" ? "Условия использования"
+    : intent === "resume" ? "Перед возобновлением встречи"
+    : intent === "capture" ? "Перед включением захвата" : "Перед новой встречей";
+  if (intent === "policy") dialog.querySelectorAll<HTMLElement>(".preflight-meeting-notice")
+    .forEach(element => { element.hidden = true; });
+  byId("preflight-privacy").onclick = () => void openCabinet("privacy");
+  byId("preflight-practice").onclick = () => {
+    if (submitting) return;
+    close();
+    void openCabinet("practice");
+  };
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    if (!submitting) close();
+  });
+  cancel.onclick = close;
+  permit.onchange = policy.onchange = mic.onchange = update;
+  testMic.onclick = async () => {
+    if (!mic.value || measuring || submitting) return;
+    const sourceId = mic.value;
+    measuring = true;
+    meter.hidden = true;
+    feedback.textContent = "Говорите в микрофон. Проверяем только локальный уровень…";
+    update();
+    try {
+      const level = await call<{ peak: number }>("audio-level", { track: "microphone", sourceId });
+      if (!current()) return;
+      choices.microphone = sourceId;
+      meter.value = level.peak;
+      meter.hidden = false;
+      feedback.textContent = level.peak > 0.01 ? "Сигнал микрофона получен." : "Сигнал очень тихий. Проверьте вход и уровень в системе.";
+    } catch {
+      if (current()) feedback.textContent = "Сигнал микрофона недоступен. Проверьте устройство и разрешения операционной системы.";
+    } finally {
+      measuring = false;
+      if (current()) update();
+    }
+  };
+
+  const inspect = async (): Promise<void> => {
+    if (submitting || measuring) return;
+    const check = ++revision;
+    const sameCheck = () => current() && revision === check;
+    access = undefined;
+    goal = null;
+    ready = false;
+    policy.checked = permit.checked = false;
+    policyRow.hidden = true;
+    meter.hidden = true;
+    retry.disabled = true;
+    feedback.textContent = "";
+    update();
+    try {
+      const inspected = await call<AccountAccess>("account-access").then(validateAccess);
+      if (!sameCheck()) return;
+      accountAccess = access = inspected;
+      ++accountRequests;
+      drawAccountState();
+      if (inspected.consentRequired) {
+        policyRow.hidden = false;
+        byId("preflight-policy-label").textContent = `Я ознакомился с условиями и политикой и принимаю версию ${inspected.policyVersion}.`;
+      }
+      if (intent === "policy" || inspected.consentRequired) {
+        ready = true;
+        confirm.textContent = inspected.consentRequired ? "Принять условия" : "Закрыть";
+        for (const element of dialog.querySelectorAll<HTMLElement>(".preflight-meeting-notice")) element.hidden = true;
+        feedback.textContent = inspected.consentRequired ? "Откройте документы в кабинете перед принятием."
+          : `Условия уже приняты${inspected.policyVersion ? ` (версия ${inspected.policyVersion})` : ""}.`;
+        return;
+      }
+      confirm.textContent = intent === "capture" ? "Разрешить захват" : intent === "resume" ? "Возобновить встречу" : "Начать встречу";
+      for (const element of dialog.querySelectorAll<HTMLElement>(".preflight-meeting-notice")) element.hidden = false;
+      byId("preflight-backend").textContent = "Проверяем сервер встречи…";
+      byId("preflight-models").textContent = "Читаем каталог…";
+      byId("preflight-goal").hidden = byId("preflight-goal-label").hidden = true;
+      mic.replaceChildren();
+      mic.disabled = true;
+      byId("preflight-mic-status").textContent = "Ищем доступные входы…";
+      byId("preflight-system-status").textContent = "Ищем доступные выходы…";
+      const [backend, catalog, devices, billing, nextGoal] = await Promise.allSettled([
+        readActive(), call<ModelProfiles>("models"), call<Record<Track, Source[]>>("audio-sources"),
+        inspected.mode === "commercial" ? call<Billing>("billing") : undefined,
+        intent === "start" ? call<{ goal: Goal | null }>("account-goal")
+          .catch(error => { if (failure(error).code !== "not_found") throw error; return { goal: null }; }) : undefined,
+      ]);
+      if (!sameCheck()) return;
+      byId("preflight-backend").textContent = backend.status === "fulfilled" ? "Узел встречи и кабинет ответили"
+        : "Нет подтверждённого соединения с узлом";
+      const meetingChanged = backend.status === "fulfilled" && meetingKey(backend.value.meeting) !== startMeetingKey && !pendingLifecycle;
+      const selected = catalog.status === "fulfilled" && Array.isArray(catalog.value?.models)
+        ? (Object.keys(modelLabels) as ModelKind[]).map(kind => {
+          const meeting = backend.status === "fulfilled" && intent !== "start" ? backend.value.meeting : undefined;
+          const key = kind === "text" ? meeting?.textModel : kind === "speech" ? meeting?.speechModel : meeting?.visionModel;
+          const effective = key ?? catalog.value.choices?.[kind] ?? catalog.value.defaults?.[kind];
+          return { kind, model: catalog.value.models.find(model => model.key === effective && model.kind === kind && model.enabled !== false) };
+        }) : [];
+      byId("preflight-models").textContent = selected.length
+        ? selected.map(({ kind, model }) => `${modelLabels[kind]}: ${model?.title ?? "нет доступной модели"}`).join(" · ")
+        : "Каталог недоступен";
+      const microphones = devices.status === "fulfilled" ? devices.value?.microphone ?? [] : [];
+      const system = devices.status === "fulfilled" ? devices.value?.system ?? [] : [];
+      mic.replaceChildren(new Option("Выберите вход", ""), ...microphones.map(source => new Option(source.label, source.id)));
+      if (microphones.some(source => source.id === choices.microphone)) mic.value = choices.microphone;
+      else if (microphones.length === 1) mic.value = microphones[0].id;
+      mic.disabled = !microphones.length;
+      byId("preflight-mic-status").textContent = microphones.length ? "Доступен для локальной проверки"
+        : "Нет доступных входов. Можно продолжить без микрофона.";
+      byId("preflight-system-status").textContent = system.length ? "Система сообщает о доступном выходе"
+        : "Нет доступных выходов. Можно продолжить без системного звука.";
+      if (nextGoal.status === "fulfilled") goal = nextGoal.value?.goal ?? null;
+      if (goal || pendingLifecycle) {
+        byId("preflight-goal").hidden = byId("preflight-goal-label").hidden = false;
+        byId("preflight-goal").textContent = pendingLifecycle ? "Повтор ранее отправленной команды" : goal!.title;
+      }
+      if (billing.status === "fulfilled" && billing.value) accountBilling = billing.value;
+      drawAccountState();
+      const grant = accountBilling?.entitlements;
+      const allowedText = selected.find(entry => entry.kind === "text")?.model;
+      const issue = meetingChanged ? "Текущая встреча изменилась. Закройте проверку и обновите список."
+        : backend.status === "rejected" ? "Проверьте соединение и повторите проверку."
+        : !allowedText ? "Нет доступной текстовой модели. Проверьте настройки."
+        : nextGoal.status === "rejected" ? "Не удалось загрузить выбранную цель. Повторите проверку."
+        : inspected.mode === "commercial" && (billing.status === "rejected" || !billing.value) ? "Не удалось подтвердить тариф."
+        : inspected.mode === "commercial" && !grant ? "Для встречи нужен активный тариф. В кабинете доступны планы и лимиты."
+        : grant && !grant.modelKeys.includes(allowedText.key) ? "Выбранная текстовая модель недоступна на вашем тарифе."
+        : "";
+      ready = !issue;
+      feedback.textContent = issue || "Модели проверены по каталогу; платный запрос для проверки не выполнялся.";
+    } catch (error) {
+      if (sameCheck()) feedback.textContent = failure(error).message;
+    } finally {
+      if (sameCheck()) {
+        retry.disabled = false;
+        update();
+      }
+    }
+  };
+  retry.onclick = () => void inspect();
+  confirm.onclick = async () => {
+    if (!access || !current() || confirm.disabled) return;
+    submitting = true;
+    update();
+    if (access.consentRequired && access.policyVersion) {
+      try {
+        const result = validateAccess(await call<AccountAccess>("account-consent", { version: access.policyVersion }));
+        if (!current()) return;
+        accountAccess = result;
+        ++accountRequests;
+        drawAccountState();
+        if (intent === "policy") {
+          close();
+          await run(refreshFocus);
+        } else {
+          // Legal consent and permission for a particular meeting are separate actions.
+          submitting = false;
+          await inspect();
+        }
+      } catch (error) {
+        if (current()) feedback.textContent = failure(error).message;
+      } finally {
+        submitting = false;
+        if (current()) update();
+      }
+      return;
+    }
+    const verification: Preflight = { permittedUse: true, version: access.policyVersion,
+      ...(intent === "start" && goal ? { goalId: goal.id } : {}) };
+    close();
+    if (intent === "policy") await run(refreshFocus);
+    else await run(() => submit(verification));
+  };
+
+  dialog.showModal();
+  void inspect();
 }
 
 function showFocus(): void {
@@ -1093,6 +1557,15 @@ function showFocus(): void {
   });
   byId("open-cabinet-documents").onclick = () => void run(() => openCabinet("documents"));
   byId("open-cabinet-history").onclick = () => void run(() => openCabinet("history"));
+  for (const section of ["practice", "privacy", "billing"] as const) {
+    byId(`open-cabinet-${section}`).onclick = () => void openCabinet(section);
+    byId(`access-${section}`).onclick = () => void openCabinet(section);
+  }
+  byId("access-refresh").onclick = () => {
+    accountAccess = accountBilling = undefined;
+    void run(refreshFocus);
+  };
+  byId("review-policy").onclick = event => openPreflight("policy", event.currentTarget as HTMLButtonElement, async () => refreshFocus());
   byId<HTMLSelectElement>("context-picker").onchange = event => {
     const id = (event.currentTarget as HTMLSelectElement).value;
     if (id) void run(() => activateContext(id));
@@ -1102,12 +1575,13 @@ function showFocus(): void {
     if (meetingId) void showHistory(meetingId);
   };
   byId("sign-out").onclick = () => void run(async () => {
-    await call("sign-out");
+    const result = await call<{ serverRevoked?: boolean }>("sign-out");
     clearSession();
     showLogin();
+    if (result?.serverRevoked === false) feedback("Локальный вход завершён. Сервер не подтвердил выход; завершите сеанс в кабинете.");
   }, true);
-  byId("start-meeting").onclick = () => void run(() => startMeeting());
-  byId("resume-meeting").onclick = () => void run(async () => {
+  byId("start-meeting").onclick = event => openPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight));
+  byId("resume-meeting").onclick = event => openPreflight("resume", event.currentTarget as HTMLButtonElement, async preflight => {
     const resumed = await submitLifecycle("resume", async () => {
       const previous = active?.meeting;
       const current = (await readActive()).meeting;
@@ -1117,7 +1591,7 @@ function showFocus(): void {
         return;
       }
       const { meetingId, epoch, contextRevision, commandLease } = current;
-      return { meetingId, expectedEpoch: epoch, contextRevision, commandLease, opId: crypto.randomUUID() };
+      return { meetingId, expectedEpoch: epoch, contextRevision, commandLease, opId: crypto.randomUUID(), ...preflight };
     });
     if (!resumed) return;
     resetAudio();
@@ -1125,15 +1599,26 @@ function showFocus(): void {
     forgetPreview();
     await refreshFocus();
   });
+  byId("authorize-capture").onclick = event => openPreflight("capture", event.currentTarget as HTMLButtonElement, async preflight => {
+    const scope = await commandScope();
+    const meeting = await call<Meeting>("authorize-capture", { ...scope, ...preflight });
+    if (token !== view || meetingKey(meeting) !== meetingKey(active?.meeting)) return;
+    captureApprovedFor = meetingKey(meeting);
+    drawFocus();
+    feedback("Захват разрешён. Звуковые каналы по-прежнему выключены.");
+  });
   const confirmReplace = byId("replace-confirm");
   byId("replace-meeting").onclick = () => {
     confirmReplace.hidden = false;
     confirmReplace.scrollIntoView({ block: "nearest" });
   };
   byId("cancel-replace").onclick = () => { confirmReplace.hidden = true; };
-  byId("confirm-replace").onclick = () => void run(() => startMeeting(active?.meeting?.meetingId));
+  byId("confirm-replace").onclick = event => {
+    const expected = active?.meeting?.meetingId;
+    if (expected) openPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight, expected));
+  };
 
-  async function startMeeting(replaceExpectedId?: string): Promise<void> {
+  async function startMeeting(preflight: Preflight, replaceExpectedId?: string): Promise<void> {
     if (modelSavePending || contextBusy || !contextReady || !context) return;
     const started = await submitLifecycle("start", async () => {
       if (!active || !context) return;
@@ -1145,7 +1630,7 @@ function showFocus(): void {
         feedback("Активная встреча изменилась. Проверьте, какую встречу хотите начать.");
         return;
       }
-      return { opId: crypto.randomUUID(), contextRevision: revision, commandLease: current.startCommandLease, replaceExpectedId };
+      return { opId: crypto.randomUUID(), contextRevision: revision, commandLease: current.startCommandLease, replaceExpectedId, ...preflight };
     });
     if (!started) return;
     liveQuestion = liveAnswer = draft = "";
@@ -1237,7 +1722,7 @@ function showFocus(): void {
 
 }
 
-async function openCabinet(section: "history" | "documents" | "settings"): Promise<void> {
+async function openCabinet(section: "history" | "documents" | "settings" | "practice" | "privacy" | "billing" | "register"): Promise<void> {
   try { await core.invoke("open_cabinet", { section }); }
   catch { feedback("Не удалось открыть раздел кабинета. Проверьте адрес ядра и доступность браузера."); }
 }
@@ -1463,7 +1948,7 @@ function stopModelRefresh(): void {
 }
 
 async function refreshModelLatency(manual: boolean): Promise<void> {
-  if (modelRefreshPending || modelsBusy || modelSavePending || !authenticated || privacy.status !== "verified") return;
+  if (modelRefreshPending || modelsBusy || modelSavePending || !authenticated || !allowsAccount()) return;
   const serial = ++modelRefreshSerial;
   const epoch = sessionEpoch;
   const oldValues = Object.fromEntries((['speech', 'text', 'vision'] as const).map(kind =>
@@ -1565,7 +2050,7 @@ function drawModelProfiles(): void {
 }
 
 async function loadModelProfiles(): Promise<void> {
-  if (modelsBusy || !authenticated || privacy.status !== "verified") return;
+  if (modelsBusy || !authenticated || !allowsAccount()) return;
   const epoch = sessionEpoch;
   const generation = privacy.generation;
   const request = ++modelsRequest;
@@ -1588,7 +2073,7 @@ async function loadModelProfiles(): Promise<void> {
 }
 
 async function saveModelProfile(kind: ModelKind, reset = false): Promise<void> {
-  if (modelsBusy || busy || contextBusy || !authenticated || privacy.status !== "verified") return;
+  if (modelsBusy || busy || contextBusy || !authenticated || !allowsAccount()) return;
   if (lifecycleOps.has("start")) {
     modelsNotice = "Сначала уточните результат начала встречи повтором команды.";
     drawModelProfiles();
@@ -1659,6 +2144,8 @@ async function refreshFocus(expectedView?: number): Promise<void> {
   contextNotice = "";
   if (selectedTab === "focus") drawFocus();
   try {
+    if (!accountAccess) await refreshAccount();
+    if (!isCurrent() || request !== contextsRequest || accountAccess?.consentRequired) return;
     const current = await readActive();
     if (!isCurrent() || request !== contextsRequest) return;
     applyActive(current);
@@ -1742,6 +2229,10 @@ async function activateContext(id: string): Promise<void> {
   }
 }
 
+function canCapture(): boolean {
+  return Boolean(active?.meeting?.canContinue && captureApprovedFor === meetingKey(active.meeting));
+}
+
 function meetingKey(meeting?: Meeting | null): string {
   return meeting ? `${meeting.meetingId}:${meeting.epoch}` : "";
 }
@@ -1749,6 +2240,7 @@ function meetingKey(meeting?: Meeting | null): string {
 function applyActive(current: Active): void {
   const previous = active?.meeting;
   active = current;
+  if (captureApprovedFor && (captureApprovedFor !== meetingKey(current.meeting) || !current.meeting?.canContinue)) captureApprovedFor = "";
   if (meetingKey(previous) === meetingKey(current.meeting) && previous?.canContinue === current.meeting?.canContinue) return;
   const interrupted = manualAnswer || Boolean(watchTurn && liveQuestion);
   turnEpoch++;
@@ -1794,6 +2286,10 @@ function forgetPreview(): void {
 function drawLiveActions(): void {
   const auto = byId<HTMLButtonElement>("auto");
   auto.disabled = !watchReady;
+  const snapshotButton = byId<HTMLButtonElement>("snapshot");
+  snapshotButton.disabled = privacy.status !== "verified" || !canCapture();
+  snapshotButton.title = privacy.status !== "verified" ? "Снимки недоступны в видимом окне"
+    : !canCapture() ? "Сначала подтвердите разрешённое использование" : "Сделать снимок области";
   auto.setAttribute("aria-pressed", String(autoEnabled));
   byId<HTMLButtonElement>("ask-last").disabled = !lastQuestion || !watchReady;
   setStatus("stream-status", streamStatus);
@@ -1976,7 +2472,7 @@ async function reconcileGap(epoch: number, meeting: Meeting, turnId: string): Pr
 }
 
 async function resumeWatch(epoch: number, key: string): Promise<void> {
-  if (epoch !== watchEpoch || privacy.status !== "verified" || !authenticated) return;
+  if (epoch !== watchEpoch || !allowsAccount() || !authenticated) return;
   watchTimer = undefined;
   try {
     const current = await readActive();
@@ -2085,7 +2581,7 @@ function bindLiveActions(): void {
     await call("set-auto", { ...scope, opId: crypto.randomUUID(), enabled: !autoEnabled });
   });
   byId("snapshot").onclick = () => void run(async () => {
-    if (!active?.meeting?.canContinue) return;
+    if (privacy.status !== "verified" || !canCapture()) return;
     const asAttachment = focusPreferences.attachScreenshot;
     const scope = await commandScope();
     const generation = privacy.generation;
@@ -2163,7 +2659,7 @@ function drawAudio(): void {
     const button = byId<HTMLButtonElement>(`${prefix}-toggle`);
     const pending = pendingAudio.has(track);
     select.disabled = pending || playing[track] || !sources[track].length;
-    button.disabled = pending || (!playing[track] && (!choices[track] || !active?.meeting?.canContinue));
+    button.disabled = pending || (!playing[track] && (!choices[track] || !canCapture()));
     button.setAttribute("aria-pressed", String(playing[track]));
     button.textContent = playing[track] ? "Выключить" : "Включить";
     byId<HTMLButtonElement>(`${prefix}-check`).disabled = pending || playing[track] || !choices[track];
@@ -2324,7 +2820,7 @@ function bindAudio(): void {
         audioLoss.delete(track);
         audioStatus[track] = "Остановлено";
       } else {
-        if (!active?.meeting?.canContinue || !choices[track]) return;
+        if (!canCapture() || !choices[track]) return;
         const scope = await commandScope();
         if (!isCurrent()) return;
         delete audioLevel[track];
@@ -2901,7 +3397,7 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
 }
 
 byId("focus-tab").onclick = () => {
-  if (authenticated && privacy.status === "verified") {
+  if (authenticated && allowsAccount()) {
     showFocus();
     const currentView = view;
     if (!active || !context) void refreshFocus(currentView).catch(error => {
@@ -2912,7 +3408,7 @@ byId("focus-tab").onclick = () => {
 document.addEventListener("keydown", key => {
   if (key.defaultPrevented || key.repeat || key.isComposing || composingQuestion ||
       !key.ctrlKey || key.metaKey || key.getModifierState("AltGraph")) return;
-  if (!authenticated || privacy.status !== "verified" || surface.dataset.view !== "focus" ||
+  if (!authenticated || !allowsAccount() || surface.dataset.view !== "focus" ||
       !active?.meeting?.canContinue || busy || surface.querySelector("dialog[open]") ||
       !byId("end-confirm").hidden || !byId("replace-confirm").hidden) return;
   for (const shortcut of focusShortcuts) {
@@ -2927,7 +3423,7 @@ document.addEventListener("keydown", key => {
   }
 });
 byId("history-tab").onclick = () => {
-  if (authenticated && privacy.status === "verified") void run(() => showHistory());
+  if (authenticated && allowsAccount()) void run(() => showHistory());
 };
 byId("size").onclick = () => void changeWindowMode();
 function drawInputState(status: InputState): void {
@@ -2987,18 +3483,42 @@ window.addEventListener("blur", refreshCompositor);
 document.addEventListener("visibilitychange", refreshCompositor);
 byId("quit").onclick = () => void core.invoke("quit");
 drawFocusPreferences();
-await event.listen<Privacy>("privacy-state", ({ payload }) => updatePrivacy(payload));
+showNeutral();
+byId<HTMLButtonElement>("visible-window-retry").onclick = event => void retryProtection(event.currentTarget as HTMLButtonElement);
+const initialPrivacy: { ready: boolean; pending?: Privacy } = { ready: false };
+await event.listen<Privacy>("privacy-state", ({ payload }) => {
+  if (initialPrivacy.ready) updatePrivacy(payload);
+  else if (!initialPrivacy.pending || payload.generation > initialPrivacy.pending.generation) initialPrivacy.pending = payload;
+});
 await event.listen<InputState>("input-state", ({ payload }) => drawInputState(payload));
 await event.listen<WindowMode>("window-mode", ({ payload }) => setWindowPreference(payload));
-await event.listen<{ state: string; attempt: number; message: string }>("sidecar-status", ({ payload }) => {
+await event.listen<{ state: string; generation: number; message: string }>("sidecar-status", ({ payload }) => {
+  if (payload.generation !== privacy.generation) return;
   const statusEl = document.getElementById("input-status");
   if (!statusEl) return;
   if (payload.state === "restarting" || payload.state === "failed") {
+    captureApprovedFor = "";
+    resetAudio();
+    resetWatch();
+    forgetPreview();
+    if (authenticated && surface.dataset.view === "focus") drawFocus();
     statusEl.textContent = payload.message;
     statusEl.hidden = false;
   } else if (payload.state === "ready") {
-    statusEl.textContent = "";
-    statusEl.hidden = true;
+    if (inputState) drawInputState(inputState);
+    else statusEl.hidden = true;
+    if (authenticated) {
+      const generation = privacy.generation;
+      const epoch = sessionEpoch;
+      void (async () => {
+        const restored = await call<{ restored?: boolean }>("restore-session").catch(() => undefined);
+        if (!authenticated || generation !== privacy.generation || epoch !== sessionEpoch) return;
+        if (!restored?.restored) {
+          clearSession();
+          showLogin();
+        } else await refreshFocus();
+      })();
+    }
   }
 });
 if (focusPreferences.expanded) await changeWindowMode(true);
@@ -3007,4 +3527,6 @@ const initial = await core.invoke<Privacy & { modeRevision?: number; fitTicket?:
 appVersion = typeof initial.appVersion === "string" ? initial.appVersion : "";
 modeRevision = Math.max(modeRevision, initial.modeRevision ?? 0);
 fitTicket = Math.max(fitTicket, initial.fitTicket ?? 0);
-updatePrivacy(initial);
+initialPrivacy.ready = true;
+const latestPrivacy = initialPrivacy.pending;
+updatePrivacy(latestPrivacy && latestPrivacy.generation > initial.generation ? latestPrivacy : initial);

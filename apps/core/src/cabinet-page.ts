@@ -1,3 +1,5 @@
+import { cabinetPracticeCss, cabinetPracticeNav, renderCabinetPractice } from './cabinet-practice-page.js';
+import { practiceConfig } from './practice.js';
 import { readFileSync } from 'node:fs';
 import type { FastifyPluginAsync } from 'fastify';
 import { browserScript } from './cabinet-browser.js';
@@ -55,6 +57,7 @@ const page = `<!doctype html>
     <div class="section-head"><h1>Мои встречи</h1><span id="identity"></span></div>
     <div class="actions cabinet-tabs" role="navigation" aria-label="Разделы кабинета"><button id="open-settings" type="button" class="secondary tab-btn">Настройки</button>
     <button id="open-documents" type="button" class="secondary tab-btn">Документы</button>
+    ${cabinetPracticeNav}
     <button id="open-applications" type="button" class="secondary tab-btn">Подготовка откликов</button>
     <button id="open-billing" type="button" class="secondary tab-btn">Тариф и биллинг</button></div>
     <p id="empty" hidden>У вас пока нет встреч.</p>
@@ -256,6 +259,7 @@ const page = `<!doctype html>
     <ol id="events"></ol>
     <button id="events-more" type="button" class="secondary" hidden>Загрузить ещё события</button>
   </section>
+  ${renderCabinetPractice(practiceConfig().enabled)}
 </main>
 </body>
 </html>`;
@@ -897,6 +901,7 @@ blockquote {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
 }
+${cabinetPracticeCss}
 `;
 
 export const cabinetPage: FastifyPluginAsync = async (app) => {

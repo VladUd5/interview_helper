@@ -96,6 +96,7 @@ struct Inner {
     backoff: sidecar::RestartBackoff,
     restarting: bool,
     active_meeting: Option<(String, u64)>,
+    capture_allowed: bool,
     selection: Option<snapshot::Selection>,
     attachment: Option<Attachment>,
     next_attachment: u64,
@@ -105,6 +106,7 @@ struct Inner {
 #[serde(rename_all = "camelCase")]
 struct SidecarStatus {
     state: &'static str,
+    generation: u64,
     attempt: u32,
     message: String,
 }
@@ -126,8 +128,16 @@ struct Preview {
 }
 
 impl Inner {
+    fn can_capture(&self, args: &Value) -> bool {
+        self.capture_allowed && self.active_meeting.as_ref().is_some_and(|(id, epoch)| {
+            args.get("meetingId").and_then(Value::as_str) == Some(id.as_str())
+                && args.get("expectedEpoch").and_then(Value::as_u64) == Some(*epoch)
+        })
+    }
+
     fn clear_media(&mut self) -> Option<snapshot::Selection> {
         self.active_meeting = None;
+        self.capture_allowed = false;
         self.attachment = None;
         self.selection.take()
     }
@@ -161,6 +171,7 @@ impl Host {
                 backoff: sidecar::RestartBackoff::new(),
                 restarting: false,
                 active_meeting: None,
+                capture_allowed: false,
                 selection: None,
                 attachment: None,
                 next_attachment: 1,
@@ -174,53 +185,20 @@ impl Host {
     }
 
     fn authorized(&self, generation: u64) -> bool {
-        let state = self.state();
-        state.status == Status::Verified && state.generation == generation
+        self.state().allows_account(generation)
     }
 
-    async fn inspect(&self, window: &WebviewWindow, apply: bool) -> State {
-        let _single = self.checking.lock().await;
-        let previous = {
-            let mut inner = self.inner.lock().expect("host lock");
-            if inner.attachment.as_ref().is_some_and(|draft| draft.expires <= Instant::now()) {
-                inner.attachment = None;
-            }
-            inner.privacy
-        };
-        if !apply && previous.status != Status::Verified {
-            return previous;
-        }
-        let valid = privacy::inspect(window, apply).await;
-        let next = if valid {
-            Status::Verified
-        } else if previous.status == Status::Verified || previous.status == Status::Lost {
-            Status::Lost
-        } else {
-            Status::Unsupported
-        };
-        if previous.status == next {
-            return previous;
-        }
+    fn publish_privacy(&self, window: &WebviewWindow, previous: State, status: Status) -> State {
         let (state, runtime, selection) = {
             let mut inner = self.inner.lock().expect("host lock");
-            inner.privacy = State {
-                status: next,
-                generation: previous.generation + 1,
-            };
-            let runtime = if next == Status::Verified {
-                inner.backoff.reset();
-                inner.restarting = false;
-                None
-            } else {
-                inner.backoff.reset();
-                inner.restarting = false;
-                inner.runtime.take()
-            };
-            let selection = if next == Status::Verified {
-                None
-            } else {
-                inner.clear_media()
-            };
+            if inner.privacy.generation != previous.generation || previous.status == status {
+                return inner.privacy;
+            }
+            inner.privacy = State { status, generation: previous.generation + 1 };
+            inner.backoff.reset();
+            inner.restarting = false;
+            let runtime = inner.runtime.take();
+            let selection = inner.clear_media();
             (inner.privacy, runtime, selection)
         };
         let _ = window.emit("privacy-state", state);
@@ -231,6 +209,45 @@ impl Host {
             tauri::async_runtime::spawn_blocking(move || runtime.stop());
         }
         state
+    }
+
+    async fn inspect(&self, window: &WebviewWindow, apply: bool, expected: Option<u64>) -> State {
+        let _single = self.checking.lock().await;
+        let mut previous = {
+            let mut inner = self.inner.lock().expect("host lock");
+            if inner.attachment.as_ref().is_some_and(|draft| draft.expires <= Instant::now()) {
+                inner.attachment = None;
+            }
+            inner.privacy
+        };
+        if expected.is_some_and(|generation| generation != previous.generation) {
+            return previous;
+        }
+        if !apply && previous.status != Status::Verified {
+            return previous;
+        }
+        let was_verified = matches!(previous.status, Status::Verified | Status::Lost);
+        if apply && previous.status != Status::Checking {
+            previous = self.publish_privacy(window, previous, Status::Checking);
+        }
+        let mut valid = privacy::inspect(window, apply).await;
+        if apply && expected.is_none() {
+            // GTK mapping/WM registration is asynchronous; don't publish a
+            // failure the user can accept while startup retries are pending.
+            for _ in 0..4 {
+                if valid || self.state().generation != previous.generation { break; }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                valid = privacy::inspect(window, true).await;
+            }
+        }
+        let next = if valid {
+            Status::Verified
+        } else if was_verified {
+            Status::Lost
+        } else {
+            Status::Unsupported
+        };
+        self.publish_privacy(window, previous, next)
     }
 
     fn close(&self) {
@@ -265,10 +282,24 @@ fn privacy_state(
 }
 
 #[tauri::command]
-async fn retry_privacy(window: WebviewWindow, host: tauri::State<'_, Host>) -> Result<State, ()> {
-    let state = host.inspect(&window, true).await;
+async fn retry_privacy(window: WebviewWindow, host: tauri::State<'_, Host>, generation: u64) -> Result<State, ()> {
+    let state = host.inspect(&window, true, Some(generation)).await;
     let input = window.app_handle().state::<input::Host>().inner().clone();
     input.inspect(&window).await;
+    Ok(state)
+}
+
+#[tauri::command]
+async fn accept_visible_window(window: WebviewWindow, host: tauri::State<'_, Host>, generation: u64) -> Result<State, Failure> {
+    let _single = host.checking.lock().await;
+    let previous = host.state();
+    if previous.accept_visible(generation).is_none() {
+        return Err(Failure::new("conflict", "Состояние окна изменилось. Проверьте результат ещё раз."));
+    }
+    let state = host.publish_privacy(&window, previous, Status::Visible);
+    if state.status != Status::Visible || state.generation != generation + 1 {
+        return Err(Failure::new("conflict", "Окно уже закрывается."));
+    }
     Ok(state)
 }
 
@@ -284,10 +315,11 @@ fn resolve_core_origin(app: &tauri::AppHandle) -> Result<(String, String), Strin
         let mut lines = source.lines();
         Some((lines.next()?, lines.next()?))
     }).unwrap_or(("development", "http://127.0.0.1:8090"));
-    let configured = if mode == "beta" { packaged_url.to_owned() }
+    let packaged = matches!(mode, "beta" | "commercial");
+    let configured = if packaged { packaged_url.to_owned() }
         else { std::env::var("IA_DESKTOP_CORE_URL").unwrap_or_else(|_| packaged_url.to_owned()) };
     let (scheme, remainder) = configured.trim().split_once("://").ok_or("Адрес кабинета не настроен")?;
-    if scheme != "http" && scheme != "https" { return Err("Адрес кабинета не поддерживается".into()); }
+    if scheme != "https" && (packaged || scheme != "http") { return Err("Адрес кабинета не поддерживается".into()); }
     let authority = remainder.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
         return Err("Адрес кабинета не поддерживается".into());
@@ -311,25 +343,38 @@ fn spawn_browser_url(url: &str) -> Result<(), String> {
 #[tauri::command]
 fn open_cabinet(app: tauri::AppHandle, section: String) -> Result<(), String> {
     let fragment = match section.as_str() {
-        "history" => "history",
-        "documents" => "documents",
-        "settings" => "settings",
+        "register" => "",
+        "history" => "#history",
+        "documents" => "#documents",
+        "settings" => "#settings",
+        "practice" => "#practice",
+        "privacy" => "#privacy",
+        "billing" => "#billing",
         _ => return Err("Раздел кабинета не поддерживается".into()),
     };
     let (scheme, authority) = resolve_core_origin(&app)?;
-    let url = format!("{scheme}://{authority}/cabinet/#{fragment}");
+    let url = format!("{scheme}://{authority}/cabinet/{fragment}");
     spawn_browser_url(&url)
 }
 
 #[tauri::command]
-fn open_browser_login(app: tauri::AppHandle, handoff_id: String) -> Result<(), String> {
+fn browser_login_url(app: tauri::AppHandle, host: tauri::State<'_, Host>, generation: u64, handoff_id: String) -> Result<String, String> {
+    if !host.authorized(generation) {
+        return Err("Состояние защиты окна изменилось".into());
+    }
     let trimmed = handoff_id.trim();
-    if trimmed.len() != 36 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    if trimmed.len() != 36 || !trimmed.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+    }) {
         return Err("Некорректный идентификатор входа".into());
     }
     let (scheme, authority) = resolve_core_origin(&app)?;
-    let url = format!("{scheme}://{authority}/cabinet/?desktop_handoff={trimmed}");
-    spawn_browser_url(&url)
+    Ok(format!("{scheme}://{authority}/cabinet/?desktop_handoff={trimmed}"))
+}
+
+#[tauri::command]
+fn open_browser_login(app: tauri::AppHandle, host: tauri::State<'_, Host>, generation: u64, handoff_id: String) -> Result<(), String> {
+    spawn_browser_url(&browser_login_url(app, host, generation, handoff_id)?)
 }
 
 #[tauri::command]
@@ -361,10 +406,21 @@ async fn operate(
     let no_privacy = || Failure::new("privacy-unavailable", "Защита окна недоступна.");
     let runtime = {
         let mut inner = host.inner.lock().expect("host lock");
-        if inner.privacy.status != Status::Verified || inner.privacy.generation != generation {
+        if !inner.privacy.allows_account(generation) {
             return Err(no_privacy());
         }
+        if matches!(op, Operation::Start | Operation::Resume | Operation::AuthorizeCapture)
+            && args.get("permittedUse").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(Failure::new("permission-required", "Подтвердите разрешённое использование перед встречей."));
+        }
+        if matches!(op, Operation::AudioStart) && !inner.can_capture(&args) {
+            return Err(Failure::new("permission-required", "Подтвердите разрешённое использование перед включением звука."));
+        }
         if matches!(op, Operation::AskImage) {
+            if inner.privacy.status != Status::Verified || !inner.can_capture(&args) {
+                return Err(attachment_unavailable());
+            }
             let args = args.as_object_mut().ok_or_else(attachment_unavailable)?;
             let id = args.remove("attachmentId").and_then(|value| value.as_u64());
             let meeting_id = args.get("meetingId").and_then(Value::as_str);
@@ -410,7 +466,7 @@ async fn operate(
     .map_err(|_| Failure::new("runtime-unavailable", "Локальный клиент отключился."))?;
     let (selection, failed_runtime) = {
         let mut inner = host.inner.lock().expect("host lock");
-        if inner.privacy.status != Status::Verified || inner.privacy.generation != generation {
+        if !inner.privacy.allows_account(generation) {
             return Err(no_privacy());
         }
         match &result {
@@ -418,7 +474,21 @@ async fn operate(
                 inner.set_active(value.get("meeting").unwrap_or(&Value::Null)),
                 None,
             ),
-            Ok(value) if matches!(op, Operation::Start | Operation::Resume) => (inner.set_active(value), None),
+            Ok(value) if matches!(op, Operation::Start | Operation::Resume) => {
+                let selection = inner.set_active(value);
+                inner.capture_allowed = inner.active_meeting.is_some();
+                (selection, None)
+            }
+            Ok(value) if matches!(op, Operation::AuthorizeCapture) => {
+                let scope = value.get("meetingId").and_then(Value::as_str)
+                    .zip(value.get("epoch").and_then(Value::as_u64));
+                let active = inner.active_meeting.as_ref().map(|(id, epoch)| (id.as_str(), *epoch));
+                if scope.is_none() || scope != active {
+                    return Err(Failure::new("conflict", "Состояние встречи изменилось. Повторите проверку."));
+                }
+                inner.capture_allowed = true;
+                (None, None)
+            }
             Ok(_) if matches!(op, Operation::End | Operation::SignOut) => {
                 (inner.clear_media(), None)
             }
@@ -464,9 +534,9 @@ fn schedule_sidecar_restart(
     generation: u64,
     directory: std::path::PathBuf,
 ) {
-    let plan = {
+    let (plan, selection) = {
         let mut inner = host.inner.lock().expect("host lock");
-        if inner.privacy.status != Status::Verified || inner.privacy.generation != generation {
+        if !inner.privacy.allows_account(generation) {
             return;
         }
         if inner.restarting {
@@ -476,18 +546,23 @@ fn schedule_sidecar_restart(
             return;
         }
         inner.runtime = None;
+        let selection = inner.clear_media();
         let next = inner.backoff.next_delay();
         if next.is_some() {
             inner.restarting = true;
         }
-        next
+        (next, selection)
     };
+    if let Some(selection) = selection {
+        tauri::async_runtime::spawn_blocking(move || snapshot::cancel(&selection));
+    }
 
     let Some((attempt, delay)) = plan else {
         let _ = window.emit(
             "sidecar-status",
             SidecarStatus {
                 state: "failed",
+                generation,
                 attempt: 0,
                 message: "Локальный клиент отключился. Перезапустите приложение.".into(),
             },
@@ -499,6 +574,7 @@ fn schedule_sidecar_restart(
         "sidecar-status",
         SidecarStatus {
             state: "restarting",
+            generation,
             attempt,
             message: format!("Восстанавливаем локальный клиент (попытка {attempt})…"),
         },
@@ -507,8 +583,6 @@ fn schedule_sidecar_restart(
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
         if !host.authorized(generation) {
-            let mut inner = host.inner.lock().expect("host lock");
-            inner.restarting = false;
             return;
         }
         let host_spawn = host.clone();
@@ -523,10 +597,10 @@ fn schedule_sidecar_restart(
         let mut stale_runtime = None;
         {
             let mut inner = host.inner.lock().expect("host lock");
-            inner.restarting = false;
-            if inner.privacy.status != Status::Verified
-                || inner.privacy.generation != generation
-                || inner.runtime.is_some()
+            if inner.privacy.generation == generation {
+                inner.restarting = false;
+            }
+            if !inner.privacy.allows_account(generation) || inner.runtime.is_some()
             {
                 if let Ok(Ok(rt)) = started {
                     stale_runtime = Some(rt);
@@ -540,6 +614,7 @@ fn schedule_sidecar_restart(
                             "sidecar-status",
                             SidecarStatus {
                                 state: "ready",
+                                generation,
                                 attempt,
                                 message: String::new(),
                             },
@@ -581,6 +656,7 @@ async fn capture_preview(
         let mut inner = host.inner.lock().expect("host lock");
         if inner.privacy.status != Status::Verified
             || inner.privacy.generation != generation
+            || !inner.capture_allowed
             || inner.active_meeting != active
             || inner.selection.is_some()
         {
@@ -605,6 +681,7 @@ async fn capture_preview(
     inner.selection = None;
     if inner.privacy.status != Status::Verified
         || inner.privacy.generation != generation
+        || !inner.capture_allowed
         || inner.active_meeting != active
     {
         return Err(attachment_unavailable());
@@ -816,20 +893,15 @@ fn main() {
             input.registered(mode_registered, click_registered);
             let host = app.state::<Host>().inner().clone();
             tauri::async_runtime::spawn(async move {
-                // GTK mapping and WM registration are asynchronous.
-                for _ in 0..5 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    if host.inspect(&window, true).await.status == Status::Verified {
-                        break;
-                    }
-                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                host.inspect(&window, true, None).await;
                 input.inspect(&window).await;
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if window.app_handle().get_webview_window(WINDOW).is_none() {
                         break;
                     }
-                    host.inspect(&window, false).await;
+                    host.inspect(&window, false, None).await;
                 }
             });
             Ok(())
@@ -837,9 +909,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             privacy_state,
             retry_privacy,
+            accept_visible_window,
             input_state,
             open_cabinet,
             open_browser_login,
+            browser_login_url,
             open_download_page,
             set_click_through,
             operate,
@@ -904,5 +978,25 @@ mod fit_height_tests {
         assert!(tickets.reserve(4));
         assert!(!tickets.is_current(3));
         assert_eq!(tickets.seed(), 4);
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn local_capture_permission_does_not_carry_to_another_meeting_or_epoch() {
+        let host = Host::new();
+        let mut inner = host.inner.lock().expect("host lock");
+        let scope = serde_json::json!({"meetingId": "a", "expectedEpoch": 1});
+        inner.set_active(&serde_json::json!({"meetingId": "a", "epoch": 1, "canContinue": true}));
+        assert!(!inner.can_capture(&scope));
+        inner.capture_allowed = true;
+        assert!(inner.can_capture(&scope));
+        assert!(!inner.can_capture(&serde_json::json!({"meetingId": "b", "expectedEpoch": 1})));
+        assert!(!inner.can_capture(&serde_json::json!({"meetingId": "a", "expectedEpoch": 2})));
+        inner.set_active(&serde_json::json!({"meetingId": "a", "epoch": 2, "canContinue": true}));
+        assert!(!inner.can_capture(&serde_json::json!({"meetingId": "a", "expectedEpoch": 2})));
     }
 }

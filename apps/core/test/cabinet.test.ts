@@ -60,7 +60,7 @@ describe('К1: кабинет с PostgreSQL и настоящим локальн
     return { cookie: setCookie.split(';')[0]!, user: response.json().user as UserDto, code };
   }
 
-  it('две независимые HTTP-сессии; профиль из БД, выход очищает только свою cookie', async () => {
+  it('две независимые HTTP-сессии; профиль из БД, выход отзывает только свою сессию', async () => {
     // Use actual loopback HTTP, including browser-equivalent separate cookie jars.
     const url = await app.listen({ port: 0, host: '127.0.0.1' });
     const sessions: { cookie: string; email: string }[] = [];
@@ -93,8 +93,8 @@ describe('К1: кабинет с PostgreSQL и настоящим локальн
     expect((await profile(cleared.split(';')[0])).statusCode).toBe(401);
     expect((await profile()).statusCode).toBe(401);
     expect((await profile(sessions[1]!.cookie)).statusCode).toBe(200);
-    // Logout is explicitly not server-side token revocation.
-    expect((await profile(sessions[0]!.cookie)).statusCode).toBe(200);
+    // A copied cookie cannot restore the revoked session.
+    expect((await profile(sessions[0]!.cookie)).statusCode).toBe(401);
     expect((await database.db.query('select count(*)::int n from meetings')).rows[0].n).toBe(0);
   });
 

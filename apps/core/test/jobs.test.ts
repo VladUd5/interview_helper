@@ -62,7 +62,7 @@ describe('jobs', () => {
     await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
     const errors = lines.map((l) => JSON.parse(l) as { level: number; job?: string }).filter((l) => l.level === 50);
     expect(errors.length).toBeGreaterThan(0);
-    expect(new Set(errors.map((e) => e.job))).toEqual(new Set(['cleanup', 'silence', 'medians', 'documents']));
+    expect(new Set(errors.map((e) => e.job))).toEqual(new Set(['cleanup', 'silence', 'medians', 'documents', 'account-deletion']));
     expect(lines.join('')).not.toContain('secret-user-text');
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
     const count = (job: string): number =>
@@ -77,7 +77,7 @@ describe('jobs', () => {
     const query = vi.fn(() => new Promise<never>(() => undefined));
     const jobs = startJobs({ db: { query, connect: query } as unknown as Db, log: captureLog([]) });
     await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
-    expect(query.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(query.mock.calls.length).toBeLessThanOrEqual(5);
     void jobs.stop();
   });
 });

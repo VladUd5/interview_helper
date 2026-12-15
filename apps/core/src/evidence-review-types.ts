@@ -161,6 +161,7 @@ export interface OwnerStateRow {
   state: 'active' | 'closed';
   closed_at: string;
   revision: string;
+  usage_id: string | null;
   job_state: 'pending' | 'partial' | 'ready' | 'failed' | null;
   review_version: number | null;
   processing_stage: ProcessingStage | null;
@@ -207,6 +208,7 @@ export interface ChunkBoundaryRow {
 }
 
 export interface ClaimedChunkJobV2 {
+  authorizationRequired?: true;
   reviewVersion: 2;
   stage: 'chunk';
   meetingId: string;
@@ -235,6 +237,7 @@ export interface ClaimedChunkJobV2 {
 }
 
 export interface ClaimedSynthesisJobV2 {
+  authorizationRequired?: true;
   reviewVersion: 2;
   stage: 'synthesis';
   meetingId: string;

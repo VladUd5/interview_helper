@@ -36,12 +36,16 @@ export function toGrpcError(err: unknown): grpc.ServiceError {
   }
   if (err instanceof EngineError) {
     switch (err.code) {
+      case 'upgrade_required':
+        return grpcError(grpc.status.PERMISSION_DENIED, 'Обновите приложение GhostTalk');
       case 'session_not_active':
         return grpcError(grpc.status.FAILED_PRECONDITION, 'Session is not active');
       case 'limit':
         return grpcError(grpc.status.RESOURCE_EXHAUSTED, err.message !== err.code ? err.message : 'Достигнут предел встреч на сервере (limit)');
       case 'access_denied':
         return grpcError(grpc.status.PERMISSION_DENIED, 'Доступ закрыт. Почта не в списке разрешённых');
+      case 'access_unavailable':
+        return grpcError(grpc.status.UNAVAILABLE, 'Сервер временно недоступен');
       case 'bad_request':
         return grpcError(grpc.status.INVALID_ARGUMENT, err.message !== err.code ? err.message : 'Неверный запрос');
       case 'restarting':
