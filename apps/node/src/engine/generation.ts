@@ -1,5 +1,4 @@
 import type { TextChoice, TextModel } from '@ia/shared';
-import { TextStatusError } from '../providers/text-openai.js';
 import type { ChatMessage, TextEvent, TextProvider, TextProviders, TextRequest } from '../providers/text.js';
 
 export interface GenerationHooks {
@@ -57,10 +56,12 @@ export function generate(a: GenerateArgs): Promise<GenerationResult> {
   return a.raceOnDeadline && !a.answerSections ? race(a) : sequential(a);
 }
 
-class FirstTokenTimeout extends Error {}
-class ProviderCooldown extends Error {}
-const cooling = new WeakMap<TextProvider, number>();
-const cooldownMs = 30_000;
+export class FirstTokenTimeout extends Error {
+  constructor() {
+    super('First token timeout');
+    this.name = 'FirstTokenTimeout';
+  }
+}
 
 function readNext(iterator: AsyncIterator<TextEvent>, signal: AbortSignal): Promise<IteratorResult<TextEvent>> {
   return new Promise((resolve, reject) => {
@@ -97,7 +98,6 @@ async function boundedSequential(a: GenerateArgs, budget: { softMs: number; hard
     const timer = setTimeout(() => attempt.abort(new FirstTokenTimeout()), Math.max(1, Math.floor(timeout)));
     try {
       provider = a.providers(model.provider);
-      if ((cooling.get(provider) ?? 0) > performance.now()) throw new ProviderCooldown();
 
       const dispatch = () => a.hooks.onRequest(model, index);
       if (!a.meter) dispatch();
@@ -121,9 +121,6 @@ async function boundedSequential(a: GenerateArgs, budget: { softMs: number; hard
     } catch (error) {
       if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
       if (visible) return result('cut');
-      if (provider && error instanceof TextStatusError && ([401, 402, 403, 429].includes(error.status) || error.status >= 500)) {
-        cooling.set(provider, performance.now() + cooldownMs);
-      }
       a.hooks.onFailure?.(model, index, error);
     } finally {
       clearTimeout(timer);
@@ -145,10 +142,10 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
     const timers = new Map<number, ReturnType<typeof setTimeout>>();
     let next = 0; let running = 0; let winner = -1; let done = false;
     const stop = (): void => { for (const t of timers.values()) clearTimeout(t); timers.clear(); };
-    const finish = (r: GenerationResult): void => {
+    const finish = (r: GenerationResult, abortReason?: unknown): void => {
       if (done) return;
       done = true; stop(); a.signal.removeEventListener('abort', onExternal);
-      for (const c of ctrls) c.abort();
+      for (const c of ctrls) c.abort(abortReason);
       resolve(r);
     };
     const aborted = (): void => {
@@ -165,11 +162,12 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
       else if (running === 0) failAll();
       else armGrace();
     };
-    const failAll = (): void => finish({ outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null });
+    const failAll = (abortReason?: unknown): void =>
+      finish({ outcome: 'failed', model: a.choice.primary.key, fallbackIndex: 0, usage: null }, abortReason);
     /** Nobody is left to start and every running model is overdue: one more period, then give up. */
     const armGrace = (): void => {
       if (timers.size > 0) return;
-      timers.set(GRACE, setTimeout(() => { timers.delete(GRACE); if (winner === -1) failAll(); }, at(models.length - 1).firstTokenDeadlineMs));
+      timers.set(GRACE, setTimeout(() => { timers.delete(GRACE); if (winner === -1) failAll(new FirstTokenTimeout()); }, at(models.length - 1).firstTokenDeadlineMs));
     };
     const start = (): void => {
       if (done || next >= models.length) return;

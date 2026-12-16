@@ -1,5 +1,7 @@
 import { CoreError } from '@ia/shared';
+import { commercialPolicy } from './commercial-policy.js';
 import type { Db } from './db.js';
+import { requireEntitlement } from './entitlements.js';
 
 const columns = { speech: 'speech_model', text: 'text_model', vision: 'vision_model' } as const;
 
@@ -14,8 +16,13 @@ export async function setModel(db: Db, userId: string, kind: 'speech' | 'text' |
   const col = columns[kind];
   if (!col) throw new CoreError('invalid', 'Неизвестный вид модели');
   if (key !== null) {
-    const { rows } = await db.query('select kind, enabled from catalog_models where key = $1', [key]);
+    const { rows } = await db.query<{ kind: string; enabled: boolean; fallbacks: string[] | null }>(
+      'select kind, enabled, fallbacks from catalog_models where key = $1', [key]);
     if (!rows[0] || rows[0].kind !== kind || !rows[0].enabled) throw new CoreError('invalid', 'Эта модель недоступна');
+    if (commercialPolicy(db).mode === 'commercial') {
+      const modelKeys = [key, ...(rows[0].fallbacks ?? [])];
+      await requireEntitlement(db, db, userId, { now: new Date(), modelKeys });
+    }
   }
   await db.query(
     `insert into user_settings (user_id, ${col}) values ($1, $2) on conflict (user_id) do update set ${col} = excluded.${col}`,

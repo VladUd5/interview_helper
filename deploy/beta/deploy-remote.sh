@@ -325,7 +325,7 @@ cp -p "$ENV_BACKUP" /etc/replika/beta.env
 chmod 600 /etc/replika/beta.env
 
 compose_cmd=(docker compose -p replika-beta --env-file /etc/replika/beta.env -f /opt/replika/deploy/compose.yml -f /opt/replika/deploy/beta/compose.yml)
-if grep -qE '^SPEECH_PROVIDER=nexara$' /etc/replika/beta.env; then
+if grep -qE '^SPEECH_PROVIDER=["'"'"']?nexara["'"'"']?[[:space:]]*$' /etc/replika/beta.env; then
   compose_cmd+=(-f /opt/replika/deploy/beta/compose.models02.yml)
 fi
 
@@ -546,8 +546,16 @@ PY
 chmod 600 /etc/replika/beta.env
 
 compose_cmd=(docker compose -p replika-beta --env-file /etc/replika/beta.env -f /opt/replika/deploy/compose.yml -f /opt/replika/deploy/beta/compose.yml)
-if grep -qE '^SPEECH_PROVIDER=nexara$' /etc/replika/beta.env; then
+if grep -qE '^SPEECH_PROVIDER=["'"'"']?nexara["'"'"']?[[:space:]]*$' /etc/replika/beta.env; then
   compose_cmd+=(-f /opt/replika/deploy/beta/compose.models02.yml)
+fi
+
+if [[ $ALLOW_ACTIVE -ne 1 ]] && docker ps --format '{{.Names}}' | grep -qx 'replika-beta-core-1'; then
+  active_out=$(docker exec replika-beta-core-1 node apps/core/dist/src/cli.js meetings active 2>/dev/null || true)
+  if [[ -n "${active_out//[$'\t\r\n ']/}" && "$active_out" != *"No active meetings"* && "$active_out" != "[]" ]]; then
+    echo "ERROR: Active meetings detected. Pass --allow-active to force restart." >&2
+    exit 1
+  fi
 fi
 
 services=()

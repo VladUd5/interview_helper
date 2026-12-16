@@ -31,7 +31,7 @@ docker compose -p replika-beta -f deploy/compose.yml -f deploy/beta/compose.yml 
   --env-file /etc/replika/beta.env ps
 docker compose -p replika-beta -f deploy/compose.yml -f deploy/beta/compose.yml \
   --env-file /etc/replika/beta.env exec -T core \
-  node /app/apps/core/dist/src/cli.js catalog sync config/catalog.yaml
+  node /app/apps/core/dist/src/cli.js catalog sync config/catalog.beta-getapi.yaml
 ```
 
 Выпуск сертификата вручную (требует root и Certbot 5.4+):

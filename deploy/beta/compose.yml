@@ -76,6 +76,7 @@ services:
     environment:
       NODE_ENV: production
       DEV_FIXED_CODE: ""
+      EXPECTED_SPEECH_PROVIDER: ${EXPECTED_SPEECH_PROVIDER:-${SPEECH_PROVIDER:-deepgram}}
       ACTIVE_SESSION_CACHE_TTL_MS: ${ACTIVE_SESSION_CACHE_TTL_MS:-3000}
       RAG_EMBEDDING_ENABLED: ${RAG_EMBEDDING_ENABLED:-false}
       RAG_EMBEDDING_URL: ${RAG_EMBEDDING_URL:-}
@@ -92,7 +93,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    networks: [internal, beta-desktop]
+    networks: [internal, beta-desktop, db-net]
   review-worker:
     image: sha256:${BETA_REVIEW_WORKER_SHA256:?BETA_REVIEW_WORKER_SHA256 is required}
     pull_policy: never

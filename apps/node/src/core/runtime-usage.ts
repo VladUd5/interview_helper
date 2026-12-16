@@ -30,7 +30,7 @@ const TEXT_ATTEMPT_MS = 20_000;
 const MAX_TOKENS = 1_024;
 const MAX_TEXT_BYTES = 96 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_PENDING_PCM_BYTES = PCM_BYTES_PER_SECOND / 2;
+const MAX_PENDING_PCM_BYTES = PCM_BYTES_PER_SECOND * 3;
 
 const denied = () => new CoreError('access_denied', 'Доступ или лимит исчерпан');
 const unavailable = () => new CoreError('unavailable');
@@ -221,7 +221,8 @@ class MeteredAudio {
           if (performance.now() >= lease.until) { this.fail(unavailable()); return; }
           const track = this.usage[input.lane];
           const room = lease.units * PCM_BYTES_PER_SECOND - track.bytes;
-          if (pcm.length > room) return; // A burst cannot consume unauthorized PCM.
+          if (room <= 0) return; // A burst cannot consume unauthorized PCM.
+          const slice = pcm.length > room ? pcm.subarray(0, room) : pcm;
           track.started = true;
           try {
             if (!channel.socket) {
@@ -230,8 +231,8 @@ class MeteredAudio {
                 if (channel.generation === generation) input.onSignal(message);
               } });
             }
-            track.bytes += pcm.length;
-            channel.socket.write(pcm);
+            track.bytes += slice.length;
+            channel.socket.write(slice);
           } catch (error) { this.fail(error); }
         } };
         this.channels.set(input.lane, channel);
@@ -292,14 +293,48 @@ class MeteredAudio {
   private advance(reserve: boolean): Promise<void> {
     if (this.rotating) return this.rotating;
     this.rotating = (async () => {
-      await this.finishSlice();
-      if (!reserve || this.closed) return;
-      const lease = await this.reserve();
-      if (this.closed || performance.now() >= lease.until) {
-        await this.settle(lease, { me: { started: false, bytes: 0 }, them: { started: false, bytes: 0 } });
-        throw unavailable();
+      if (!reserve) {
+        await this.finishSlice();
+        return;
       }
-      this.lease = lease;
+      if (this.closed) {
+        await this.finishSlice();
+        return;
+      }
+      // Overlapping renewal: reserve the next slice while the current slice is still valid
+      // so live PCM keeps flowing without blocking on settle+reserve latency.
+      const previous = this.lease;
+      if (previous && performance.now() < previous.until) {
+        let nextLease: Lease;
+        try {
+          nextLease = await this.reserve();
+        } catch (err) {
+          await this.finishSlice().catch(() => undefined);
+          throw err;
+        }
+        if (this.closed || performance.now() >= nextLease.until) {
+          await this.finishSlice().catch(() => undefined);
+          await this.settle(nextLease, { me: { started: false, bytes: 0 }, them: { started: false, bytes: 0 } });
+          throw unavailable();
+        }
+        const reported = this.usage;
+        this.usage = {
+          me: { started: this.channels.get('me')?.socket !== undefined, bytes: 0 },
+          them: { started: this.channels.get('them')?.socket !== undefined, bytes: 0 },
+        };
+        this.lease = nextLease;
+        await this.settle(previous, reported);
+      } else {
+        await this.finishSlice();
+        if (this.closed) return;
+        const lease = await this.reserve();
+        if (this.closed || performance.now() >= lease.until) {
+          await this.settle(lease, { me: { started: false, bytes: 0 }, them: { started: false, bytes: 0 } });
+          throw unavailable();
+        }
+        this.lease = lease;
+      }
+      const lease = this.lease!;
       for (const channel of this.channels.values()) {
         const queue = channel.queue.splice(0);
         channel.queued = 0;

@@ -11,9 +11,11 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    networks: [edge]
+    networks: [edge, core-edge]
     depends_on:
       node:
+        condition: service_healthy
+      core:
         condition: service_healthy
   node:
     build:
@@ -81,11 +83,12 @@ services:
       MAIL_FROM: ${MAIL_FROM:-}
       REVIEW_WORKER_SECRET: ${REVIEW_WORKER_SECRET:-}
       FILES_DIR: /app/data/files
+      EXPECTED_SPEECH_PROVIDER: ${EXPECTED_SPEECH_PROVIDER:-${SPEECH_PROVIDER:-deepgram}}
       DEV_FIXED_CODE: ${DEV_FIXED_CODE:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - core-files:/app/data/files
-    networks: [internal]
+    networks: [internal, core-edge, db-net]
     depends_on:
       db:
         condition: service_healthy
@@ -103,7 +106,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     volumes:
       - db-data:/var/lib/postgresql/data
-    networks: [internal]
+    networks: [db-net]
     healthcheck:
       test: [CMD-SHELL, "pg_isready -U ia -d ia"]
       interval: 5s
@@ -111,6 +114,9 @@ services:
       retries: 20
 networks:
   edge:
+  core-edge:
+  db-net:
+    internal: true
   internal: {} # no published ports; core still needs outbound SMTP
 volumes:
   db-data:

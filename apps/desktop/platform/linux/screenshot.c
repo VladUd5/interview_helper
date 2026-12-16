@@ -25,7 +25,7 @@
 #define ATTACHMENT_MAX_SIDE 1600
 #define MAX_PIXELS 8000000u
 #define MAX_PNG_BYTES (5u * 1024u * 1024u)
-#define SELECTION_SECONDS 60
+#define SELECTION_SECONDS 25
 
 typedef struct { int x, y, width, height; } CaptureRegion;
 typedef struct { unsigned char *data; size_t length, capacity; } PngBuffer;

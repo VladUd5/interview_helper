@@ -109,7 +109,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
       );
     };
   const sessionStream = (run: (userId: string, request: any, options: {
-    maxBufferedBytes: number; onOverflow(): void; onInterrupted(): void; isCancelled(): boolean; onClose(error: EngineError): void;
+    maxBufferedBytes: number; structured: boolean; onOverflow(): void; onInterrupted(): void; isCancelled(): boolean; onClose(error: EngineError): void;
   }) => Promise<{ source: AsyncIterable<object>; close(): void; checkActive?(): void }>): grpc.handleServerStreamingCall<any, any> => (call) => {
     let closeReader: (() => void) | undefined;
     let stopped = false;
@@ -132,6 +132,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
       if (stopped || call.cancelled) return;
       const result = await run(user.userId, call.request, {
         maxBufferedBytes: ANSWER_BUFFER_BYTES,
+        structured: true,
         isCancelled: () => stopped || call.cancelled,
         onOverflow: () => fail(failure(new EngineError('limit'))),
         onInterrupted: () => fail(grpcError(grpc.status.UNAVAILABLE, 'Answer interrupted')),
@@ -244,7 +245,7 @@ export function nativeMeetingHandlers(engine: MeetingEngine, verifier: Verifier)
         if (stopped || call.cancelled) return;
         const id = meetingId(call.request.meetingId);
         const text = textField(call.request.text, TEXT_LIMIT);
-        const options = { maxBufferedBytes: ANSWER_BUFFER_BYTES, isCancelled: () => stopped || call.cancelled,
+        const options = { maxBufferedBytes: ANSWER_BUFFER_BYTES, structured: true, isCancelled: () => stopped || call.cancelled,
           onOverflow: () => fail(failure(new EngineError('limit'))), onClose: (error: EngineError) => fail(failure(error)),
           onInterrupted: () => fail(grpcError(grpc.status.UNAVAILABLE, 'Answer interrupted')) };
         const scoped = call.request.expectedEpoch !== undefined || call.request.commandLease !== undefined || call.request.opId !== undefined;

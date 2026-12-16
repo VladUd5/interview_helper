@@ -113,6 +113,11 @@ class DeepgramStream implements SpeechStream {
 
   private sendAudio(pcm: Buffer): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.ws.bufferedAmount + pcm.length > 1024 * 1024) {
+      this.finish(new Error('Deepgram socket send buffer overflow'));
+      this.ws.terminate();
+      return;
+    }
     this.lastSent = Date.now();
     this.awaitingSince ??= this.lastSent;
     this.ws.send(pcm, (error) => {

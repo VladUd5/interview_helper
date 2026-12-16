@@ -92,10 +92,16 @@ export class RateLimiter {
   }
 }
 
-export type RateLimitGroup = 'auth' | 'public' | 'download' | null;
+export type RateLimitGroup = 'auth' | 'auth-poll' | 'public' | 'download' | null;
 
 export function classifyRateLimitRoute(url: string): RateLimitGroup {
   const path = url.split('?', 1)[0] ?? '';
+  if (
+    path === '/desktop/v1/auth/browser/poll'
+    || path === '/desktop/v1/browser-auth/poll'
+  ) {
+    return 'auth-poll';
+  }
   if (
     path.startsWith('/cabinet/api/auth/')
     || path.startsWith('/desktop/v1/auth/')

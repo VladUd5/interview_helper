@@ -174,7 +174,7 @@ export async function startSession(db: Db, a: StartSessionInput, secret: string,
   const effectTime = () => new Date(now.getTime() + Math.max(0, Date.now() - receivedAt));
   const client = await db.connect();
   try {
-    await client.query('begin');
+    await client.query('begin isolation level repeatable read');
     await assertAccountAccess(db, a.userId, { client, lock: true, requireConsent: true });
     const previous = await previousOperation<StartedSession>(client, a.userId, a.opId, 'start', digest);
     if (previous) {
@@ -183,9 +183,6 @@ export async function startSession(db: Db, a: StartSessionInput, secret: string,
       await client.query('commit');
       return previous;
     }
-    // Existing website writers do not lock users: table SHARE locks also cover insertion of the first context/settings.
-    // Keep the section short and release atomically at commit; do not change legacy write semantics.
-    await client.query('lock table contexts, user_settings, documents, document_fragments, catalog_models, app_defaults in share mode');
     const context = await readDesktopContext(client, a.userId);
     if (context.revision !== a.contextRevision) throw sessionConflict();
     const { rows: active } = await client.query("select id from meetings where user_id = $1 and state = 'active' for update", [a.userId]);

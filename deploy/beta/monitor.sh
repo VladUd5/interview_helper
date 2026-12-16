@@ -78,7 +78,7 @@ check_docker() {
   [[ ${BETA_MONITOR_DOCKER:-0} == 1 ]] || return 0
   local project=${BETA_COMPOSE_PROJECT:-replika-beta}
   local svc cname state health
-  for svc in db core node proxy; do
+  for svc in db core node review-worker proxy; do
     cname="${project}-${svc}-1"
     state=$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)
     health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo missing)

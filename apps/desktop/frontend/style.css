@@ -729,8 +729,40 @@ dialog:not([open]) { display: none !important; visibility: hidden; pointer-event
 .settings-check input { min-height: auto; accent-color: var(--accent); }
 .settings-actions { padding-block: 2px; gap: 6px; }
 .settings-actions button { min-height: 30px; font-size: 12.5px; }
-#settings-feedback, #models-feedback { font-size: 12px; color: var(--warn); }
-#models-feedback:empty { margin: 0; }
+#settings-feedback, #models-feedback, #camera-feedback { font-size: 12px; color: var(--warn); }
+#models-feedback:empty, #camera-feedback:empty { margin: 0; }
+.camera-preview-wrap {
+  display: grid;
+  gap: 6px;
+  margin-block: 8px 10px;
+}
+.camera-preview {
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  display: block;
+}
+.camera-compare-row { gap: 4px; }
+.camera-diagnostics {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.camera-setup-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.camera-setup-row input {
+  flex: 1;
+  min-width: 0;
+  font-size: .78rem;
+}
 #summary, #delete-history-confirm, #history-review { border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); margin-top: 8px; padding: 10px 12px; }
 #summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 #history-review { overflow-wrap: anywhere; }

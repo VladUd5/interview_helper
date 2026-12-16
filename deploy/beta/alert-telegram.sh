@@ -8,10 +8,27 @@ message=${2:-No details provided.}
 
 env_file=${TELEGRAM_ENV_FILE:-/etc/replika/telegram.env}
 if [[ -f $env_file && -r $env_file ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$env_file"
-  set +a
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|TELEGRAM_ALERT_COOLDOWN_SEC|TELEGRAM_ALERT_STATE_DIR|TELEGRAM_ALERT_HOST)
+        export "$key=$value"
+        ;;
+    esac
+  done < <(python3 - "$env_file" <<'PY'
+import pathlib, sys
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    if k.isidentifier() and "\n" not in v and "\t" not in v:
+        print(f"{k}\t{v}")
+PY
+  )
 fi
 
 if [[ -z ${TELEGRAM_BOT_TOKEN:-} || -z ${TELEGRAM_CHAT_ID:-} ]]; then
@@ -36,10 +53,12 @@ fi
 host_label=${TELEGRAM_ALERT_HOST:-$(hostname -s 2>/dev/null || echo replika-beta)}
 text=$(printf '[Replika %s] %s\n%s' "$host_label" "$code" "$message")
 
-curl -fsS --connect-timeout 5 --max-time 12 \
-  -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+curl -fsS --connect-timeout 5 --max-time 12 -K - \
+  -X POST \
   --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
   --data-urlencode "text=${text}" \
-  --data-urlencode "disable_web_page_preview=true" >/dev/null
+  --data-urlencode "disable_web_page_preview=true" >/dev/null <<EOF
+url = "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
+EOF
 
 printf '%s\n' "$now" > "$state_file"

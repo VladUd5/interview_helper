@@ -148,7 +148,7 @@ export function createCoreApp(a: CoreAppOptions) {
       if (!group) return;
       const clientIp = resolveClientIp(req.ip, req.headers['x-forwarded-for']);
       let authUserId: string | null = null;
-      if (group !== 'auth') {
+      if (group !== 'auth' && group !== 'auth-poll') {
         const candidate = extractCandidateToken({
           authorization: req.headers.authorization,
           cookie: req.headers.cookie,
@@ -166,6 +166,9 @@ export function createCoreApp(a: CoreAppOptions) {
       if (group === 'auth') {
         bucketKey = `auth:${clientIp}`;
         limit = config.rateLimitAuthMaxRequests;
+      } else if (group === 'auth-poll') {
+        bucketKey = `auth-poll:${clientIp}`;
+        limit = Math.max(60, config.rateLimitAuthMaxRequests * 3);
       } else if (group === 'download') {
         bucketKey = authUserId ? `download:u:${authUserId}` : `download:ip:${clientIp}`;
         limit = authUserId ? config.rateLimitDownloadAuthMaxRequests : config.rateLimitDownloadMaxRequests;
@@ -460,17 +463,33 @@ export function createCoreApp(a: CoreAppOptions) {
     r.post('/auth/start', { bodyLimit: 1024 }, async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
       const { email: addr, clientIp } = z.object({ email: commercial ? commercialEmail : email, clientIp: authClientIp }).strict().parse(req.body);
+      const effectiveIp = commercialAuthIp(clientIp ?? req.ip, undefined);
+      if (rateLimiter && effectiveIp) {
+        const decision = rateLimiter.check(`auth:${effectiveIp}`, config.rateLimitAuthMaxRequests);
+        if (!decision.allowed) {
+          reply.header('Retry-After', String(decision.retryAfterSec));
+          return reply.code(429).send({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' });
+        }
+      }
       if (commercial && !config.smtpUrl) return reply.code(503).send({ error: 'unavailable', message: 'Почта недоступна' });
       await deliverLoginCode(db, mailer, addr, new Date(nowMs()),
-        commercialAuthIp(clientIp ?? req.ip, undefined), config.devFixedCode);
+        effectiveIp, config.devFixedCode);
       return { ok: true };
     });
     r.post('/auth/confirm', { bodyLimit: 1024 }, async (req, reply) => {
       reply.header('Cache-Control', 'no-store');
       const b = z.object({ email: commercial ? commercialEmail : email,
         code: commercial ? otpConfirmation : z.string().min(1).max(32), clientIp: authClientIp }).strict().parse(req.body);
+      const effectiveIp = commercialAuthIp(b.clientIp ?? req.ip, undefined);
+      if (rateLimiter && effectiveIp) {
+        const decision = rateLimiter.check(`auth:${effectiveIp}`, config.rateLimitAuthMaxRequests);
+        if (!decision.allowed) {
+          reply.header('Retry-After', String(decision.retryAfterSec));
+          return reply.code(429).send({ error: 'rate_limited', message: 'Слишком много запросов. Попробуйте позже.' });
+        }
+      }
       const result = await confirmLogin(db, b.email, b.code, new Date(nowMs()), {
-        signer, tokenTtlMs: config.tokenTtlMs, ip: commercialAuthIp(b.clientIp ?? req.ip, undefined),
+        signer, tokenTtlMs: config.tokenTtlMs, ip: effectiveIp,
       });
       invalidateActiveSession(result.user.id);
       return result;

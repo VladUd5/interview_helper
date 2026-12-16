@@ -319,6 +319,63 @@
           <p id="click-through-hint" class="muted settings-note"></p>
         </div>
       </section>
+      <section class="settings-section" aria-labelledby="camera-heading">
+        <div class="settings-section-head">
+          <h3 id="camera-heading" tabindex="-1">Виртуальная камера</h3>
+          <button id="camera-refresh-status" class="quiet" type="button">Обновить статус</button>
+        </div>
+        <p class="muted settings-note">100% локальная обработка на вашем ПК для Zoom, Google Meet, Teams и Discord («Replika Camera»). Кадры не сохраняются на диск и не отправляются в сеть.</p>
+        <p id="camera-vcam-status" class="muted" role="status">Проверяем виртуальную камеру…</p>
+        <p id="camera-telemetry" class="muted model-latency" role="status" hidden></p>
+        <div class="camera-preview-wrap">
+          <canvas id="camera-preview" class="camera-preview" width="320" height="180" aria-label="Предпросмотр виртуальной камеры"></canvas>
+          <div class="row camera-compare-row" role="group" aria-label="Режим предпросмотра">
+            <button type="button" class="quiet" data-camera-compare="after" aria-pressed="true">После</button>
+            <button type="button" class="quiet" data-camera-compare="before" aria-pressed="false">До</button>
+            <button type="button" class="quiet" data-camera-compare="split" aria-pressed="false">До / После</button>
+          </div>
+        </div>
+        <div class="settings-fields">
+          <label>Входная веб-камера
+            <select id="camera-input-device">
+              <option value="">Системная веб-камера по умолчанию</option>
+            </select>
+          </label>
+          <div class="row settings-actions">
+            <button id="camera-toggle" class="primary" type="button" aria-pressed="false">Включить виртуальную камеру</button>
+            <button id="camera-test-pattern" class="quiet" type="button" aria-pressed="false">Тест-сигнал (30 fps)</button>
+          </div>
+          <div class="visibility-setting">
+            <label for="camera-skin">Кожа</label>
+            <input id="camera-skin" type="range" min="0" max="100" step="1" value="35" aria-describedby="camera-natural-hint">
+            <output id="camera-skin-value" for="camera-skin" aria-live="off">35%</output>
+          </div>
+          <div class="visibility-setting">
+            <label for="camera-light">Свет</label>
+            <input id="camera-light" type="range" min="0" max="100" step="1" value="40" aria-describedby="camera-natural-hint">
+            <output id="camera-light-value" for="camera-light" aria-live="off">40%</output>
+          </div>
+          <div class="visibility-setting">
+            <label for="camera-framing">Авто-кадрирование</label>
+            <input id="camera-framing" type="range" min="0" max="100" step="1" value="55" aria-describedby="camera-natural-hint">
+            <output id="camera-framing-value" for="camera-framing" aria-live="off">55%</output>
+          </div>
+          <p id="camera-natural-hint" class="muted settings-note">Пределы ползунков ограничены, чтобы сохранить естественную текстуру кожи без эффекта маски.</p>
+          <label class="settings-check"><input id="camera-bg-blur" type="checkbox"> Мягкое размытие фона</label>
+          <label class="settings-check"><input id="camera-eye-contact" type="checkbox"> Взгляд прямо в камеру (Eye Contact)</label>
+          <p id="camera-eye-status" class="muted settings-note" role="status"></p>
+        </div>
+        <details id="camera-diagnostics" class="camera-diagnostics" hidden>
+          <summary>Настройка v4l2loopback на Linux (1 шаг)</summary>
+          <p id="camera-diagnostics-text" class="muted settings-note"></p>
+          <div class="row camera-setup-row">
+            <input id="camera-setup-command" type="text" aria-label="Команда настройки v4l2loopback" readonly>
+            <button id="camera-copy-setup" class="quiet" type="button">Скопировать</button>
+          </div>
+          <p class="muted settings-note">Для сохранения после перезагрузки: <code>sudo bash apps/desktop/packaging/setup-v4l2loopback.sh --persist</code></p>
+        </details>
+        <p id="camera-feedback" role="status"></p>
+      </section>
       <section class="settings-section" aria-labelledby="models-heading">
         <div class="settings-section-head">
           <h3 id="models-heading" tabindex="-1">Модели и задержки</h3>

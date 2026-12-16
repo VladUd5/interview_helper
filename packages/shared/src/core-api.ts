@@ -78,8 +78,8 @@ export interface CoreApi {
   endSession?(a: EndSessionInput): Promise<SessionMeetingRef>;
   claimDesktopSummary?(a: DesktopSummaryScope, signal?: AbortSignal): Promise<DesktopSummaryClaim>;
   finishDesktopSummary?(a: DesktopSummaryFinish, signal?: AbortSignal): Promise<DesktopSummaryResult>;
-  startLogin(email: string): Promise<void>;
-  confirmLogin(email: string, code: string): Promise<{ token: string; user: UserDto }>;
+  startLogin(email: string, clientIp?: string): Promise<void>;
+  confirmLogin(email: string, code: string, clientIp?: string): Promise<{ token: string; user: UserDto }>;
   jwks(): Promise<{ keys: object[] }>;
   getLanguage(userId: string): Promise<string>;
   setLanguage(userId: string, language: string): Promise<void>;

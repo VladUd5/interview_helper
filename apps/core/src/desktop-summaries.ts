@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { CoreError, type DesktopSummaryClaim, type DesktopSummaryFinish, type DesktopSummaryResult,
   type DesktopSummaryScope, type Snapshot } from '@ia/shared';
 import type { Db } from './db.js';
+import { readAccessibleAccount } from './account-access.js';
+import { commercialPolicy } from './commercial-policy.js';
 import { buildSnapshot } from './snapshot.js';
 
 const EVENT_TYPES = ['utterance', 'request', 'answer'];
@@ -12,10 +14,16 @@ type QueryDb = Pick<Db, 'query'>;
 type Meeting = { state: 'active' | 'closed'; closed_at: string; snapshot: Snapshot | null };
 type Stored = { state: 'pending' | 'ready' | 'failed'; result: string | null; current: boolean; in_progress: boolean };
 
-async function ownedMeeting(db: QueryDb, a: DesktopSummaryScope, lock: boolean): Promise<Meeting> {
-  const { rows: [row] } = await db.query<Meeting>(
+async function ownedMeeting(db: Db, client: QueryDb, a: DesktopSummaryScope, lock: boolean): Promise<Meeting> {
+  const user = await readAccessibleAccount(db, a.userId, {
+    client,
+    lock,
+    requireConsent: commercialPolicy(db).mode === 'commercial',
+  });
+  if (!user) throw new CoreError('not_found');
+  const { rows: [row] } = await client.query<Meeting>(
     `select m.state, m.ended_at::text as closed_at, m.session_snapshot as snapshot
-     from meetings m join users u on u.id = m.user_id join allowed_emails ae on ae.email = u.email
+     from meetings m
      where m.id = $1 and m.user_id = $2${lock ? ' for update of m' : ''}`, [a.meetingId, a.userId]);
   if (!row) throw new CoreError('not_found');
   return row;
@@ -43,7 +51,7 @@ function publicState(count: string, stored: Stored | null): DesktopSummaryResult
 }
 
 export async function readDesktopSummary(db: Db, a: DesktopSummaryScope): Promise<DesktopSummaryResult> {
-  const meeting = await ownedMeeting(db, a, false);
+  const meeting = await ownedMeeting(db, db, a, false);
   if (meeting.state !== 'closed') return { state: 'not_applicable' };
   const { count, stored } = await summaryVersion(db, a.meetingId);
   return publicState(count, stored);
@@ -53,7 +61,7 @@ export async function claimDesktopSummary(db: Db, a: DesktopSummaryScope): Promi
   const client = await db.connect();
   try {
     await client.query('begin');
-    const meeting = await ownedMeeting(client, a, true);
+    const meeting = await ownedMeeting(db, client, a, true);
     if (meeting.state !== 'closed') { await client.query('commit'); return { summary: { state: 'not_applicable' } }; }
     const { count, stored } = await summaryVersion(client, a.meetingId);
     const summary = publicState(count, stored);
@@ -97,7 +105,7 @@ export async function finishDesktopSummary(db: Db, a: DesktopSummaryFinish): Pro
   const client = await db.connect();
   try {
     await client.query('begin');
-    const meeting = await ownedMeeting(client, a, true);
+    const meeting = await ownedMeeting(db, client, a, true);
     if (meeting.state !== 'closed') { await client.query('commit'); return { state: 'not_applicable' }; }
     const { count, stored } = await summaryVersion(client, a.meetingId);
     const text = stored?.current ? a.text : null;

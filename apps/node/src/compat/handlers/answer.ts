@@ -77,9 +77,9 @@ export function answerHandlers(engine: MeetingEngine, verifier: Verifier): Handl
         images: images(),
         reader: {
           maxBufferedBytes: ANSWER_BUFFER_BYTES,
+          structured: false,
           isCancelled: () => gone || call.cancelled,
           onOverflow: () => fail(new EngineError('limit')),
-          onInterrupted: () => fail(grpcError(grpc.status.UNAVAILABLE, 'Ответ прерван')),
           onClose: (err) => fail(err),
         },
       });

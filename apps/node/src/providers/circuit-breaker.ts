@@ -24,8 +24,14 @@ export class CircuitBreakerOpenError extends Error {
   }
 }
 
+function isFirstTokenTimeout(signal?: AbortSignal): boolean {
+  const reason = signal?.reason;
+  return reason instanceof Error && reason.name === 'FirstTokenTimeout';
+}
+
 /** Returns true for upstream errors that should count toward tripping the circuit breaker. */
 export function isCircuitBreakerFailure(error: unknown, signal?: AbortSignal): boolean {
+  if (isFirstTokenTimeout(signal)) return true;
   if (signal?.aborted) return false;
   if (error instanceof CircuitBreakerOpenError) return false;
   if (error instanceof Error && error.name === 'AbortError') return false;
@@ -162,7 +168,7 @@ export function wrapTextProviderWithCircuitBreaker(
         breaker.recordSuccess(key);
       } catch (error) {
         settled = true;
-        if (req.signal.aborted || !isCircuitBreakerFailure(error, req.signal)) {
+        if ((req.signal.aborted && !isFirstTokenTimeout(req.signal)) || !isCircuitBreakerFailure(error, req.signal)) {
           breaker.releaseProbe(key);
         } else if (!sawDelta) {
           breaker.recordFailure(key);

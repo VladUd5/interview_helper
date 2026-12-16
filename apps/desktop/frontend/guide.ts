@@ -227,6 +227,8 @@ export function bindFocusGuide(
     activeSteps = resolved.length ? resolved : steps.map(step => ({ step, target: null }));
     index = 0;
     openState = true;
+    const shell = document.querySelector<HTMLElement>(".shell");
+    if (shell) shell.inert = true;
     overlay.hidden = false;
     window.addEventListener("resize", onResize);
     window.addEventListener("keydown", onKeyDown, true);
@@ -237,6 +239,8 @@ export function bindFocusGuide(
   function close(markDone: boolean): void {
     if (!openState && !markDone) return;
     openState = false;
+    const shell = document.querySelector<HTMLElement>(".shell");
+    if (shell) shell.inert = false;
     overlay.hidden = true;
     window.removeEventListener("resize", onResize);
     window.removeEventListener("keydown", onKeyDown, true);
@@ -270,6 +274,8 @@ export function bindFocusGuide(
   activeGuideCleanup = () => {
     disposed = true;
     openState = false;
+    const shell = document.querySelector<HTMLElement>(".shell");
+    if (shell) shell.inert = false;
     window.removeEventListener("resize", onResize);
     window.removeEventListener("keydown", onKeyDown, true);
     overlay.remove();

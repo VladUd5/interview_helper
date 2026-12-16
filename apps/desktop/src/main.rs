@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod camera;
 mod input;
 mod privacy;
 mod sidecar;
@@ -207,6 +208,12 @@ impl Host {
         }
         if let Some(runtime) = runtime {
             tauri::async_runtime::spawn_blocking(move || runtime.stop());
+        }
+        if !state.allows_account(state.generation) {
+            let camera = window.state::<camera::Host>().inner().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = camera.stop();
+            });
         }
         state
     }
@@ -838,6 +845,83 @@ fn cancel_focus_fit(window: WebviewWindow, ticket: u64) {
 }
 
 #[tauri::command]
+fn camera_status(camera: tauri::State<'_, camera::Host>) -> camera::CameraStatus {
+    camera.status()
+}
+
+#[tauri::command]
+fn camera_start(
+    host: tauri::State<'_, Host>,
+    camera: tauri::State<'_, camera::Host>,
+    config: Option<camera::StartConfig>,
+) -> Result<camera::CameraStatus, Failure> {
+    if !matches!(host.state().status, Status::Verified | Status::Visible) {
+        return Err(Failure::new(
+            "privacy-required",
+            "Виртуальная камера доступна только после проверки окна.",
+        ));
+    }
+    let config = config.unwrap_or(camera::StartConfig {
+        device_path: None,
+        width: None,
+        height: None,
+        fps: None,
+        test_pattern: None,
+    });
+    camera.start(config)
+}
+
+#[tauri::command]
+fn camera_push_frame(
+    host: tauri::State<'_, Host>,
+    camera: tauri::State<'_, camera::Host>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), Failure> {
+    if !matches!(host.state().status, Status::Verified | Status::Visible) {
+        return Err(Failure::new(
+            "privacy-required",
+            "Виртуальная камера остановлена из-за смены статуса окна.",
+        ));
+    }
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => camera.push_raw_packet(bytes),
+        tauri::ipc::InvokeBody::Json(value) => {
+            let width = value
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| Failure::new("invalid-frame", "Отсутствует ширина кадра."))?;
+            let height = value
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| Failure::new("invalid-frame", "Отсутствует высота кадра."))?;
+            let format = match value.get("format").and_then(Value::as_str).unwrap_or("rgba") {
+                "rgba" => camera::InputFrameFormat::Rgba,
+                "yuv420" => camera::InputFrameFormat::Yuv420,
+                "nv12" => camera::InputFrameFormat::Nv12,
+                _ => {
+                    return Err(Failure::new(
+                        "invalid-frame-format",
+                        "Неподдерживаемый формат пикселей.",
+                    ));
+                }
+            };
+            let data_base64 = value
+                .get("dataBase64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Failure::new("invalid-frame", "Отсутствуют данные кадра."))?;
+            camera.push_base64_frame(width, height, format, data_base64)
+        }
+    }
+}
+
+#[tauri::command]
+fn camera_stop(camera: tauri::State<'_, camera::Host>) -> camera::CameraStatus {
+    camera.stop()
+}
+
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -845,6 +929,7 @@ fn quit(app: tauri::AppHandle) {
 fn main() {
     tauri::Builder::default()
         .manage(Host::new())
+        .manage(camera::Host::new())
         .manage(input::Host::new())
         .manage(WindowMode::default())
         .manage(FocusFitTickets::default())
@@ -861,6 +946,18 @@ fn main() {
                     .on_navigation(|url| {
                         (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
                             || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
+                    })
+                    .on_permission_request({
+                        let host = app.state::<Host>().inner().clone();
+                        move |_webview, kind| {
+                            if matches!(kind, tauri::webview::PermissionKind::Camera)
+                                && matches!(host.state().status, Status::Verified | Status::Visible)
+                            {
+                                tauri::webview::PermissionResponse::Allow
+                            } else {
+                                tauri::webview::PermissionResponse::Deny
+                            }
+                        }
                     })
                     .build()?;
             // Each passive X11 grab is scoped to one application shortcut. Never
@@ -922,12 +1019,17 @@ fn main() {
             toggle_mode,
             fit_focus_height,
             cancel_focus_fit,
+            camera_status,
+            camera_start,
+            camera_push_frame,
+            camera_stop,
             quit
         ])
         .build(tauri::generate_context!())
         .expect("cannot start Replika")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<camera::Host>().close();
                 app.state::<Host>().close();
             }
         });

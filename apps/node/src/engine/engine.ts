@@ -21,8 +21,8 @@ export interface UtteranceOut {
 export interface ImageIn { mime: 'image/jpeg' | 'image/png'; data: Buffer }
 export interface AnswerChunkMetadata { section: 'short' | 'detail'; partIndex?: number; sectionOutcome?: 'done' | 'cut' | 'cancelled' | 'superseded' | 'failed' }
 export interface AnswerReader extends AsyncIterable<string> { readonly turnId?: string; readonly currentChunk?: AnswerChunkMetadata; close(error?: EngineError): void; checkActive?(): void }
-/** Optional delivery bound; omitted by the compatibility entry point. */
-export interface AnswerReaderOptions { maxBufferedBytes: number; onOverflow(): void; onInterrupted?(): void; isCancelled?(): boolean; onClose?(error: EngineError): void }
+/** Optional delivery bound; `structured: true` enables native sectioned streaming semantics. */
+export interface AnswerReaderOptions { maxBufferedBytes: number; onOverflow(): void; onInterrupted?(): void; isCancelled?(): boolean; onClose?(error: EngineError): void; structured?: boolean }
 export interface LaneHandle { audio(pcm: Buffer): void; close(): void; checkActive?(): void }
 
 interface MeetingRec {

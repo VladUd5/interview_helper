@@ -9,7 +9,7 @@ WorkingDirectory=/opt/replika
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 Environment=IA_COMPOSE_PROJECT=replika-beta
 Environment=IA_COMPOSE_ENV=/etc/replika/beta.env
-Environment=IA_COMPOSE_FILE=/opt/replika/deploy/compose.yml:/opt/replika/deploy/beta/compose.yml:/opt/replika/deploy/beta/compose.models02.yml
+Environment=IA_COMPOSE_FILE=/opt/replika/deploy/compose.yml:/opt/replika/deploy/beta/compose.yml
 Environment=BACKUP_DIR=/var/backups/replika
 Environment=BACKUP_SSH=local:/var/backups/replika
 Environment=BETA_BACKUP_VALIDATE_FILES=1

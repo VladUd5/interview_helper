@@ -25,12 +25,20 @@ export async function signToken(privatePem: string, kid: string, user: UserDto, 
   return jwt.sign(key);
 }
 
+const importedJwkCache = new WeakMap<object, ReturnType<typeof importJWK>>();
+
 export async function verifyToken(jwks: { keys: object[] }, token: string,
   nowSec: number = Math.floor(Date.now() / 1000)): Promise<AuthUser> {
-  const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString()) as { kid?: string };
+  const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString()) as { kid?: unknown };
+  if (typeof header.kid !== 'string' || !header.kid) throw new Error('unknown key id');
   const jwk = (jwks.keys as JWK[]).find((k) => k.kid === header.kid);
   if (!jwk) throw new Error('unknown key id');
-  const key = await importJWK(jwk, 'EdDSA');
+  let keyPromise = importedJwkCache.get(jwk);
+  if (!keyPromise) {
+    keyPromise = importJWK(jwk, 'EdDSA');
+    importedJwkCache.set(jwk, keyPromise);
+  }
+  const key = await keyPromise;
   const { payload } = await jwtVerify(token, key, { algorithms: ['EdDSA'], currentDate: new Date(nowSec * 1000),
     requiredClaims: ['exp', 'sub'] });
   if (typeof payload.sub !== 'string' || typeof payload.email !== 'string'

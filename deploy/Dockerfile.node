@@ -20,6 +20,5 @@ COPY --from=build /app/apps/node/dist apps/node/dist
 COPY --from=build /app/config config
 COPY --from=build /app/apps/node/prompts apps/node/prompts
 COPY --from=build /app/proto proto
-RUN mkdir -p /app/data/files && chown node:node /app/data/files
 USER node
 CMD ["node", "apps/node/dist/src/main.js"]

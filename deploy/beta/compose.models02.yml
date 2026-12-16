@@ -3,6 +3,7 @@
 services:
   node:
     environment:
+      MAX_MEETINGS: "4"
       SPEECH_PROVIDER: nexara
       DEEPGRAM_API_KEY: ""
       FAKE_SPEECH_SCRIPT: ""

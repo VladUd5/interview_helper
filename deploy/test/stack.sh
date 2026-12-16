@@ -43,6 +43,8 @@ for route in healthz metrics internal/catalog; do
   test "$(curl --cacert "$work/root.crt" -s -o /dev/null -w '%{http_code}' "https://localhost:18443/$route")" = 404
 done
 test "$(curl --cacert "$work/root.crt" -s -o /dev/null -w '%{http_code}' https://localhost:18443/api/v1/audio/capabilities)" = 200
+test "$(curl --cacert "$work/root.crt" -s -o /dev/null -w '%{http_code}' https://localhost:18443/)" = 200
+test "$(curl --cacert "$work/root.crt" -s -o /dev/null -w '%{http_code}' https://localhost:18443/cabinet/)" = 200
 # Inspect actual publication, not unrelated services possibly listening on the host.
 for service in node core db; do
   id=$("${compose[@]}" ps -q "$service")

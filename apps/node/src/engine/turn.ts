@@ -78,12 +78,13 @@ export class Turn {
     const old = this.reader;
     this.reader = null;
     old?.end(true);
+    const structured = Boolean(options?.structured);
     const reader = this.makeReader(options);
     if (this.firstAttachAt === null) this.firstAttachAt = Date.now();
     if (this.state === 'announced') this.state = 'streaming';
     if (this.state !== 'finished') this.reader = reader;
-    if (options && this.state === 'finished' && this.outcome !== 'done') { reader.end(true); return reader; }
-    if (options && this.sectionChunks.length) {
+    if (structured && this.state === 'finished' && this.outcome !== 'done') { reader.end(true); return reader; }
+    if (structured && this.sectionChunks.length) {
       for (const chunk of this.sectionChunks) {
         if (chunk.text) this.deliver(reader, chunk.text, false, chunk.metadata);
         else reader.put('', false, chunk.metadata);
@@ -133,9 +134,11 @@ export class Turn {
   }
 
   private makeReader(options?: AnswerReaderOptions): ReaderImpl {
+    const structured = Boolean(options?.structured);
     const queue: { text: string; metadata?: AnswerChunkMetadata }[] = [];
     let currentChunk: AnswerChunkMetadata | undefined;
     let closed = false;
+    let interrupted = false;
     let bytes = 0;
     let failure: EngineError | null = null;
     let wake: (() => void) | null = null;
@@ -144,10 +147,10 @@ export class Turn {
       turnId: this.id,
       get currentChunk() { return currentChunk; },
       put: (s, compatibilityTail, metadata) => {
-        if (closed || (options && compatibilityTail)) return;
-        if (metadata?.sectionOutcome && !options) return;
+        if (closed || (structured && compatibilityTail)) return;
+        if (metadata?.sectionOutcome && !structured) return;
         // Delimiters belong only to the original compatibility text, not to either structured section.
-        if (options && !metadata && this.sectionChunks.length) return;
+        if (structured && !metadata && this.sectionChunks.length) return;
         const size = options ? Buffer.byteLength(s, 'utf8') : 0;
         if (options && bytes + size > options.maxBufferedBytes) {
           failure = new EngineError('limit');
@@ -157,8 +160,13 @@ export class Turn {
         }
         bytes += size; queue.push({ text: s, metadata }); notify();
       },
-      end: (interrupted) => { closed = true; notify(); if (interrupted) options?.onInterrupted?.(); },
+      end: (isInterrupted) => {
+        if (isInterrupted) interrupted = true;
+        closed = true;
+        notify();
+      },
       close: () => {
+        interrupted = false;
         if (options) { queue.length = 0; bytes = 0; }
         if (closed) return;
         closed = true; notify();
@@ -175,7 +183,10 @@ export class Turn {
             if (options) bytes -= Buffer.byteLength(chunk.text, 'utf8');
             currentChunk = chunk.metadata; yield chunk.text; continue;
           }
-          if (closed) return;
+          if (closed) {
+            if (interrupted) options?.onInterrupted?.();
+            return;
+          }
           await new Promise<void>((r) => { wake = r; });
         }
       },

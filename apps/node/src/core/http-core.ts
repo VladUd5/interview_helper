@@ -109,11 +109,11 @@ export class HttpCore implements CoreApi {
 
   private user = (id: string) => `/users/${encodeURIComponent(id)}`;
 
-  async startLogin(email: string): Promise<void> {
-    await this.call({ method: 'POST', useBearer: false, path: '/auth/start', body: { email } });
+  async startLogin(email: string, clientIp?: string): Promise<void> {
+    await this.call({ method: 'POST', useBearer: false, path: '/auth/start', body: clientIp ? { email, clientIp } : { email } });
   }
-  confirmLogin(email: string, code: string): Promise<{ token: string; user: UserDto }> {
-    return this.call({ method: 'POST', useBearer: false, path: '/auth/confirm', body: { email, code } });
+  confirmLogin(email: string, code: string, clientIp?: string): Promise<{ token: string; user: UserDto }> {
+    return this.call({ method: 'POST', useBearer: false, path: '/auth/confirm', body: clientIp ? { email, code, clientIp } : { email, code } });
   }
   jwks(): Promise<{ keys: object[] }> {
     return this.call({ method: 'GET', useBearer: false, path: '/auth/jwks' });

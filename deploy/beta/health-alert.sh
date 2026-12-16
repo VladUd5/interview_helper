@@ -5,10 +5,27 @@ set -euo pipefail
 
 ENV_FILE="${BETA_ENV_FILE:-/etc/replika/beta.env}"
 if [[ -r "$ENV_FILE" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|ALERT_HOST_LABEL|DOMAIN|ALERT_STATE_FILE|ALERT_REPEAT_SECONDS|DISK_PATH|DISK_WARN_PCT|TLS_CERT_PATH|TLS_WARN_DAYS|TLS_IP_CERT_PATH|TLS_IP_WARN_HOURS|BETA_COMPOSE_PROJECT)
+        export "$key=$value"
+        ;;
+    esac
+  done < <(python3 - "$ENV_FILE" <<'PY'
+import pathlib, sys
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    if k.isidentifier() and "\n" not in v and "\t" not in v:
+        print(f"{k}\t{v}")
+PY
+  )
 fi
 
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
@@ -20,6 +37,8 @@ DISK_PATH="${DISK_PATH:-/}"
 DISK_WARN_PCT="${DISK_WARN_PCT:-85}"
 TLS_CERT_PATH="${TLS_CERT_PATH:-/var/lib/replika/acme/production/config/live/ghosttalk.tech/fullchain.pem}"
 TLS_WARN_DAYS="${TLS_WARN_DAYS:-14}"
+TLS_IP_CERT_PATH="${TLS_IP_CERT_PATH:-/var/lib/replika/acme/production/config/live/201.50.112.5/fullchain.pem}"
+TLS_IP_WARN_HOURS="${TLS_IP_WARN_HOURS:-48}"
 COMPOSE_PROJECT="${BETA_COMPOSE_PROJECT:-replika-beta}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -102,11 +121,17 @@ if disk_pct=$(df -P "$DISK_PATH" 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); pr
   fi
 fi
 
-# 4. TLS certificate expiry
+# 4. TLS certificate expiry (domain 90-day + IP 6-day shortlived)
 if [[ -n "$TLS_CERT_PATH" && -r "$TLS_CERT_PATH" ]]; then
   warn_sec=$(( TLS_WARN_DAYS * 86400 ))
   if ! openssl x509 -checkend "$warn_sec" -noout -in "$TLS_CERT_PATH" >/dev/null 2>&1; then
     issues+=("TLS certificate ${TLS_CERT_PATH} expires within ${TLS_WARN_DAYS} days")
+  fi
+fi
+if [[ -n "$TLS_IP_CERT_PATH" && -r "$TLS_IP_CERT_PATH" ]]; then
+  ip_warn_sec=$(( TLS_IP_WARN_HOURS * 3600 ))
+  if ! openssl x509 -checkend "$ip_warn_sec" -noout -in "$TLS_IP_CERT_PATH" >/dev/null 2>&1; then
+    issues+=("IP TLS certificate ${TLS_IP_CERT_PATH} expires within ${TLS_IP_WARN_HOURS} hours")
   fi
 fi
 

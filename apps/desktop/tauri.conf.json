@@ -11,7 +11,7 @@
     "windows": [],
     "withGlobalTauri": true,
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' mediastream: blob:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
@@ -31,6 +31,11 @@
           "libpng16-16",
           "libx11-6",
           "libxext6"
+        ],
+        "recommends": [
+          "v4l2loopback-dkms",
+          "v4l2loopback-utils",
+          "gstreamer1.0-plugins-good"
         ]
       }
     }

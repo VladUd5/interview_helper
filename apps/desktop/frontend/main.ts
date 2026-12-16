@@ -1,4 +1,5 @@
 import { DEFAULT_APPEARANCE, normalizeAppearance, normalizeVisibility } from "./appearance.js";
+import { createCameraController, type CameraUiBinding } from "./camera-ui.js";
 import { bindFocusGuide, closeActiveFocusGuide, maybeAutoOpenFocusGuide } from "./guide.js";
 import { copySelected, protectionReport, speak } from "./onboarding.js";
 import { mountHistoryReview, type HistoryReview, type ReviewHandle, type ReviewSource } from "./history-review.js";
@@ -153,6 +154,8 @@ let speechConnections: Record<string, { status: string; rawStatus: string; apiRt
 let lastSpeechRecognition: { lane: string; metric: string; ms: number } | undefined;
 let currentFallbackReason: string | undefined;
 let activeReviewHandle: ReviewHandle | undefined;
+const cameraController = createCameraController(core);
+let activeCameraUi: CameraUiBinding | undefined;
 let liveOutcome: string | undefined;
 let incompleteSectionOutcome: string | undefined;
 const previousTurns: PreviousTurn[] = [];
@@ -228,6 +231,8 @@ function render(template: string): number {
   disposePreflight = undefined;
   closeActiveFocusGuide();
   disposeActiveReview();
+  activeCameraUi?.detach();
+  activeCameraUi = undefined;
   stopFocusFit();
   focusTopbar.replaceChildren();
   windowActions.open = false;
@@ -597,6 +602,8 @@ function updatePrivacy(next: Privacy): void {
   if (allowsAccount()) {
     void tryRestoreOrLogin(next.generation, next.status === "verified" && Boolean(appVersion));
     void checkForDesktopUpdate(next.generation);
+  } else {
+    void cameraController.stop();
   }
 }
 
@@ -1772,6 +1779,8 @@ function bindToolbarTooltips(): void {
 
 function bindFocusSettings(): void {
   const dialog = byId<HTMLDialogElement>("focus-settings");
+  activeCameraUi?.detach();
+  activeCameraUi = cameraController.attachUi(copySelected);
   function openSettings(section?: HTMLElement): void {
     feedback("");
     byId("settings-feedback").textContent = "";
@@ -1784,6 +1793,7 @@ function bindFocusSettings(): void {
       section.scrollIntoView({ block: "start" });
     }
     void loadModelProfiles();
+    void activeCameraUi?.refreshStatus();
   }
   byId("open-settings").onclick = () => openSettings();
   byId("open-meeting-models").onclick = () => openSettings(byId("models-heading"));
@@ -3398,7 +3408,7 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
 
 byId("focus-tab").onclick = () => {
   if (authenticated && allowsAccount()) {
-    showFocus();
+    if (surface.dataset.view !== "focus") showFocus();
     const currentView = view;
     if (!active || !context) void refreshFocus(currentView).catch(error => {
       if (currentView === view) onError(error);

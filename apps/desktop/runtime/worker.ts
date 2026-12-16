@@ -169,6 +169,7 @@ export class DesktopRuntime {
     const tmpPath = `${this.sessionPath}.${process.pid}.${generation}.tmp`;
     try {
       await mkdir(dirname(this.sessionPath), { recursive: true, mode: 0o700 });
+      await chmod(dirname(this.sessionPath), 0o700).catch(() => {});
       const payload: SavedSession = { email, token, expiresAt: Date.now() + SESSION_TTL_MS };
       await writeFile(tmpPath, JSON.stringify(payload), { mode: 0o600 });
       await chmod(tmpPath, 0o600);
@@ -293,16 +294,23 @@ export class DesktopRuntime {
         } | null;
         const latestVersion = typeof payload?.version === 'string' ? payload.version.trim() : '';
         const notes = typeof payload?.notes === 'string' ? payload.notes.trim() || null : null;
-        const parse = (v: string): [number, number, number] | null => {
-          const match = /^(\d+)\.(\d+)\.(\d+)/.exec(v);
-          return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+        const parse = (v: string): { major: number; minor: number; patch: number; pre: string | null } | null => {
+          const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v);
+          return match
+            ? { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre: match[4] ?? null }
+            : null;
         };
         const cur = parse(currentVersion);
         const lat = parse(latestVersion);
         const updateAvailable = Boolean(cur && lat && (
-          lat[0] > cur[0]
-          || (lat[0] === cur[0] && lat[1] > cur[1])
-          || (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2])
+          // Do not offer pre-release builds to stable installations.
+          !(cur.pre === null && lat.pre !== null) && (
+            lat.major > cur.major
+            || (lat.major === cur.major && lat.minor > cur.minor)
+            || (lat.major === cur.major && lat.minor === cur.minor && lat.patch > cur.patch)
+            || (lat.major === cur.major && lat.minor === cur.minor && lat.patch === cur.patch
+              && cur.pre !== null && (lat.pre === null || lat.pre > cur.pre))
+          )
         ));
         return { updateAvailable, currentVersion, latestVersion, notes };
       } catch {
@@ -779,8 +787,12 @@ process.stdin.on('data', (chunk: Buffer) => {
     if (typeof request.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(request.id)
       || typeof request.op !== 'string' || request.op.length > 64
       || (request.args !== undefined && (!request.args || typeof request.args !== 'object' || Array.isArray(request.args)))) { stop(); return; }
-    // Duplicate commands never execute twice. New IDs still reuse the original lifecycle opId on an intentional retry.
-    if (seen.has(request.id) || seen.size >= 100_000) { stop(); return; }
+    // Duplicate commands never execute twice. Keep a bounded FIFO window so long-lived sessions never exit at 100k requests.
+    if (seen.has(request.id)) { stop(); return; }
+    if (seen.size >= 4_096) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
     seen.add(request.id);
     void runtime.handle(request).finally(() => { if (request.op === 'shutdown') stop(); });
   }

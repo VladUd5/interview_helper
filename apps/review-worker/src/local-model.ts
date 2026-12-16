@@ -14,7 +14,7 @@ const completion = z.object({
     finish_reason: z.literal('stop').optional(),
     message: z.object({
       content: z.string(),
-      refusal: z.null().optional(),
+      refusal: z.union([z.null(), z.literal('')]).optional(),
     }),
   })]).rest(z.unknown()),
 });

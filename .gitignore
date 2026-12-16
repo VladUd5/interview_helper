@@ -1,6 +1,13 @@
 node_modules/
 dist/
 .env
+.env.*
+*.env
+!*.env.example
+!deploy/test/stack.env
+*.pem
+*.key
+*.deb
 *.AppImage
 files/
 tools/.cache/
@@ -8,6 +15,10 @@ coverage/
 *.tsbuildinfo
 /data/backups/
 
-/artifacts/model-benchmarks/
+.aws/
+/artifacts/
+/scripts/
+/reports/
+/research_notes/
 .aider.chat.history.md
 __pycache__/

@@ -7,9 +7,15 @@ function wantsPrometheus(query: unknown, accept: string | undefined): boolean {
   return accept.includes('text/plain') || accept.includes('application/openmetrics-text');
 }
 
+const DEVICES_SAVE_BODY_LIMIT = 4096;
+const DEVICES_SAVE_WINDOW_MS = 60_000;
+const DEVICES_SAVE_MAX_PER_IP = 60;
+const DEVICES_SAVE_MAX_BUCKETS = 2048;
+
 export function createHttpServer(a: { health(): object; ready?(): Promise<boolean>; metrics?(): Metrics }): FastifyInstance {
   const app = Fastify({ logger: false });
-  // devices/save may carry any body; accept everything as a raw buffer
+  const deviceBuckets = new Map<string, { count: number; resetAt: number }>();
+  // devices/save may carry any body; accept everything as a raw buffer within the route bodyLimit
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
   app.get('/healthz', async () => a.health());
   if (a.ready) app.get('/readyz', async (_req, reply) => {
@@ -26,6 +32,25 @@ export function createHttpServer(a: { health(): object; ready?(): Promise<boolea
     });
   }
   app.get('/api/v1/audio/capabilities', async () => ({ opus: false }));
-  app.post('/api/v1/devices/save', async () => ({}));
+  app.post('/api/v1/devices/save', { bodyLimit: DEVICES_SAVE_BODY_LIMIT }, async (req, reply) => {
+    const now = Date.now();
+    const xff = req.headers['x-forwarded-for'];
+    const rawIp = typeof xff === 'string' ? xff.split(',').pop()?.trim() : undefined;
+    const key = (rawIp && rawIp.length <= 64 ? rawIp : req.ip) || 'unknown';
+    const existing = deviceBuckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (!existing && deviceBuckets.size >= DEVICES_SAVE_MAX_BUCKETS) {
+        const oldest = deviceBuckets.keys().next().value;
+        if (oldest !== undefined) deviceBuckets.delete(oldest);
+      }
+      deviceBuckets.set(key, { count: 1, resetAt: now + DEVICES_SAVE_WINDOW_MS });
+      return {};
+    }
+    if (existing.count >= DEVICES_SAVE_MAX_PER_IP) {
+      return reply.code(429).send({ error: 'rate_limited' });
+    }
+    existing.count += 1;
+    return {};
+  });
   return app;
 }

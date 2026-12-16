@@ -63,6 +63,11 @@ export async function runRetentionCleanup(
   const loginRes = await db.query('delete from login_codes where expires_at <= $1', [now]);
   const handoffRes = await db.query('delete from desktop_auth_handoffs where expires_at <= $1', [cutoff]);
   const latencyRes = await db.query('delete from latency_samples where at < $1', [cutoff]);
+  const opsCutoff = new Date(now.getTime() - Math.max(days, 7) * 86_400_000);
+  const reservationCutoff = new Date(now.getTime() - Math.max(days, 30) * 86_400_000);
+  await db.query('delete from desktop_session_operations where created_at < $1', [opsCutoff]);
+  await db.query("delete from usage_reservations where state in ('settled', 'released') and updated_at < $1", [reservationCutoff]);
+  await db.query('delete from practice_worker_heartbeats where last_poll_at < $1', [opsCutoff]);
 
   let orphanFilesDeleted = 0;
   let orphanDirsDeleted = 0;
