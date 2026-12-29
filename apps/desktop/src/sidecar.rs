@@ -83,8 +83,11 @@ pub enum Operation {
     Context,
     Contexts,
     ContextActivate,
+    ContextLocal,
     Models,
     ModelsSet,
+    DualAnswerSet,
+    ReasoningSet,
     History,
     HistoryDetail,
     HistoryDelete,
@@ -134,14 +137,14 @@ enum Event {
     Error,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Failure {
     pub code: String,
     pub message: String,
 }
 
 impl Failure {
-    pub fn new(code: &str, message: &str) -> Self {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -270,17 +273,23 @@ fn receive(
 
 impl Sidecar {
     pub fn start(directory: &Path) -> Result<Self, Failure> {
-        Self::start_with_exit_hook(directory, None)
+        Self::start_with_exit_hook(directory, None, None)
     }
 
     pub fn start_with_exit_hook(
         directory: &Path,
+        audio_ipc_path: Option<&str>,
         on_exit: Option<ExitHook>,
     ) -> Result<Self, Failure> {
         let binary = if cfg!(windows) { "node.exe" } else { "node" };
         let mut command = Command::new(directory.join(binary));
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Some(ipc_path) = audio_ipc_path {
+            command.env("REPLIKA_AUDIO_IPC_PATH", ipc_path);
+        } else {
+            command.env_remove("REPLIKA_AUDIO_IPC_PATH");
+        }
         let mut child = command
             .arg(directory.join("worker.cjs"))
             .current_dir(directory)
@@ -407,5 +416,13 @@ mod tests {
 
         backoff.reset();
         assert_eq!(backoff.next_delay(), Some((1, Duration::from_millis(500))));
+    }
+
+    #[test]
+    fn operation_deserializes_reasoning_dual_answer_and_local_context() {
+        for raw in ["\"reasoning-set\"", "\"dual-answer-set\"", "\"context-local\""] {
+            let op: Operation = serde_json::from_str(raw).expect("valid operation");
+            assert_eq!(serde_json::to_string(&op).unwrap(), raw);
+        }
     }
 }

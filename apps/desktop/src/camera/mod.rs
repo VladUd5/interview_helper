@@ -1,4 +1,12 @@
+pub mod linux_pipewire;
+#[cfg(target_os = "linux")]
+pub mod linux_v4l2;
+pub mod macos;
+pub mod shm;
+pub mod windows;
+
 use std::{
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -15,13 +23,24 @@ use crate::sidecar::Failure;
 pub const DEFAULT_WIDTH: u32 = 1280;
 pub const DEFAULT_HEIGHT: u32 = 720;
 pub const DEFAULT_FPS: u32 = 30;
-pub const DEFAULT_CARD_LABEL: &str = "Replika Camera";
+pub const DEFAULT_CARD_LABEL: &str = "HD USB Camera";
 pub const DEFAULT_VIDEO_NR: u32 = 10;
 pub const FRAME_PACKET_MAGIC: u32 = 0x5250_4B46; // "RPKF"
 pub const FRAME_PACKET_HEADER_LEN: usize = 16;
 
 pub const MODPROBE_COMMAND: &str =
-    "sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=\"Replika Camera\" exclusive_caps=1";
+    "sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=\"HD USB Camera\" exclusive_caps=1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraBackend {
+    V4l2Loopback,
+    PipeWire,
+    WindowsMediaFoundation,
+    WindowsDirectShow,
+    MacOsCmio,
+    Unsupported,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +90,11 @@ pub struct CameraDiagnostics {
     pub error: Option<String>,
     pub virtual_devices: Vec<CameraDevice>,
     pub physical_devices: Vec<CameraDevice>,
+    pub backend: CameraBackend,
+    pub can_auto_setup: bool,
+    pub secure_boot_enabled: bool,
+    pub setup_hint: Option<String>,
+    pub pipewire_available: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,7 +125,7 @@ pub struct StartConfig {
 }
 
 /// Abstract virtual camera output sink so platform drivers (Linux v4l2loopback,
-/// future Windows DirectShow/MediaFoundation or macOS CoreMediaIO) stay isolated
+/// PipeWire, Windows DirectShow/MediaFoundation, macOS CoreMediaIO) stay isolated
 /// from frame scheduling and pixel format conversion.
 pub trait FrameSink: Send {
     fn write_frame(&mut self, bytes: &[u8]) -> Result<(), String>;
@@ -343,9 +367,14 @@ impl ActiveSession {
                         }
                     }
                 }
-                // `sink` is dropped here, immediately closing `/dev/videoN`.
+                // `sink` is dropped here, immediately releasing the device or SHM handle.
             })
-            .map_err(|_| Failure::new("camera-thread-failed", "Не удалось запустить поток виртуальной камеры."))?;
+            .map_err(|_| {
+                Failure::new(
+                    "camera-thread-failed",
+                    "Не удалось запустить поток виртуальной камеры.",
+                )
+            })?;
 
         Ok(Self {
             device_path,
@@ -378,7 +407,18 @@ impl Drop for ActiveSession {
 pub struct Host {
     lifecycle: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
+    setup_in_progress: Arc<AtomicBool>,
     session: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+struct SetupGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl Host {
@@ -386,12 +426,17 @@ impl Host {
         Self {
             lifecycle: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
+            setup_in_progress: Arc::new(AtomicBool::new(false)),
             session: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn status(&self) -> CameraStatus {
         let diagnostics = diagnose();
+        self.status_with_diagnostics(diagnostics)
+    }
+
+    fn status_with_diagnostics(&self, diagnostics: CameraDiagnostics) -> CameraStatus {
         let guard = self.session.lock().expect("camera session lock");
         match guard.as_ref() {
             Some(active) => CameraStatus {
@@ -425,12 +470,47 @@ impl Host {
         }
     }
 
+    pub fn setup_virtual_camera(&self, platform_dir: Option<&Path>) -> Result<CameraStatus, Failure> {
+        let _setup_guard = {
+            let _life = self.lifecycle.lock().expect("camera lifecycle lock");
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Failure::new(
+                    "vcam-closing",
+                    "Приложение завершает работу.",
+                ));
+            }
+            if self.setup_in_progress.swap(true, Ordering::AcqRel) {
+                return Err(Failure::new(
+                    "vcam-setup-in-progress",
+                    "Настройка виртуальной камеры уже выполняется.",
+                ));
+            }
+            // Release any open virtual camera handle before reloading drivers/modules,
+            // then drop `lifecycle` so `camera_stop` / `Host::close` never block on `pkexec`.
+            let existing = self.session.lock().expect("camera session lock").take();
+            if let Some(mut session) = existing {
+                session.stop();
+            }
+            SetupGuard {
+                flag: Arc::clone(&self.setup_in_progress),
+            }
+        };
+        let diagnostics = run_platform_setup(platform_dir)?;
+        Ok(self.status_with_diagnostics(diagnostics))
+    }
+
     pub fn start(&self, config: StartConfig) -> Result<CameraStatus, Failure> {
         let _life = self.lifecycle.lock().expect("camera lifecycle lock");
         if self.closed.load(Ordering::Acquire) {
             return Err(Failure::new(
                 "vcam-closing",
                 "Приложение завершает работу.",
+            ));
+        }
+        if self.setup_in_progress.load(Ordering::Acquire) {
+            return Err(Failure::new(
+                "vcam-setup-in-progress",
+                "Дождитесь завершения настройки виртуальной камеры.",
             ));
         }
 
@@ -441,10 +521,16 @@ impl Host {
 
         let diagnostics = diagnose();
         let target_path = match config.device_path.filter(|s| !s.trim().is_empty()) {
-            Some(path) => validate_video_device_path(&path)?,
+            Some(path) => {
+                if cfg!(target_os = "linux") {
+                    validate_video_device_path(&path)?
+                } else {
+                    path.trim().to_owned()
+                }
+            }
             None => diagnostics.recommended_device.clone().ok_or_else(|| {
                 let message = diagnostics.error.clone().unwrap_or_else(|| {
-                    "Виртуальная камера v4l2loopback не найдена. Выполните настройку модуля ядра."
+                    "Виртуальная камера не найдена. Выполните настройку драйвера."
                         .into()
                 });
                 Failure::new("vcam-unavailable", message)
@@ -584,7 +670,7 @@ fn validate_frame_len(
         InputFrameFormat::Rgba => (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4)),
-        InputFrameFormat::Yuv420 | InputFrameFormat::Nv12 => Some(yuv_buffer_size(width, height)),
+        InputFrameFormat::Yuv420 | InputFrameFormat::Nv12 => checked_yuv_buffer_size(width, height),
     };
     if expected != Some(len) {
         return Err(Failure::new(
@@ -631,6 +717,14 @@ fn parse_frame_packet(packet: &[u8]) -> Result<PendingFrame, Failure> {
     })
 }
 
+pub fn checked_yuv_buffer_size(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return None;
+    }
+    let y_size = (width as usize).checked_mul(height as usize)?;
+    y_size.checked_add(y_size / 2)
+}
+
 pub fn yuv_buffer_size(width: u32, height: u32) -> usize {
     let y_size = (width as usize) * (height as usize);
     y_size + (y_size / 2)
@@ -640,7 +734,11 @@ pub fn yuv_buffer_size(width: u32, height: u32) -> usize {
 pub fn rgba_to_yuv420(rgba: &[u8], width: u32, height: u32, out: &mut [u8]) -> bool {
     let w = width as usize;
     let h = height as usize;
-    if w % 2 != 0 || h % 2 != 0 || rgba.len() != w * h * 4 || out.len() != yuv_buffer_size(width, height) {
+    if w % 2 != 0
+        || h % 2 != 0
+        || rgba.len() != w * h * 4
+        || out.len() != yuv_buffer_size(width, height)
+    {
         return false;
     }
     let y_len = w * h;
@@ -698,7 +796,11 @@ pub fn rgba_to_yuv420(rgba: &[u8], width: u32, height: u32, out: &mut [u8]) -> b
 pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32, out: &mut [u8]) -> bool {
     let w = width as usize;
     let h = height as usize;
-    if w % 2 != 0 || h % 2 != 0 || rgba.len() != w * h * 4 || out.len() != yuv_buffer_size(width, height) {
+    if w % 2 != 0
+        || h % 2 != 0
+        || rgba.len() != w * h * 4
+        || out.len() != yuv_buffer_size(width, height)
+    {
         return false;
     }
     let y_len = w * h;
@@ -816,400 +918,20 @@ fn generate_test_pattern_rgba(width: u32, height: u32, frame_index: u64, out: &m
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux_v4l2 {
-    use super::*;
-    use std::{
-        ffi::CString,
-        fs::{self, File, OpenOptions},
-        io::Write,
-        mem,
-        os::unix::{fs::OpenOptionsExt, io::AsRawFd},
-        path::Path,
-    };
-
-    const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
-    const V4L2_FIELD_NONE: u32 = 1;
-    const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
-    const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
-    const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
-
-    const V4L2_PIX_FMT_YUV420: u32 = 0x3231_5559; // 'YU12'
-    const V4L2_PIX_FMT_NV12: u32 = 0x3231_564E; // 'NV12'
-
-    // Verified against <linux/videodev2.h> on Linux x86_64:
-    // sizeof(v4l2_capability) = 104, sizeof(v4l2_format) = 208, sizeof(v4l2_streamparm) = 204.
-    const VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
-    const VIDIOC_S_FMT: libc::c_ulong = 0xC0D0_5605;
-    const VIDIOC_S_PARM: libc::c_ulong = 0xC0CC_5616;
-
-    #[repr(C)]
-    struct V4l2Capability {
-        driver: [u8; 16],
-        card: [u8; 32],
-        bus_info: [u8; 32],
-        version: u32,
-        capabilities: u32,
-        device_caps: u32,
-        reserved: [u32; 3],
-    }
-
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct V4l2PixFormat {
-        width: u32,
-        height: u32,
-        pixelformat: u32,
-        field: u32,
-        bytesperline: u32,
-        sizeimage: u32,
-        colorspace: u32,
-        priv_: u32,
-        flags: u32,
-        ycbcr_enc: u32,
-        quantization: u32,
-        xfer_func: u32,
-    }
-
-    #[repr(C)]
-    union V4l2FormatUnion {
-        pix: V4l2PixFormat,
-        raw_data: [u8; 200],
-        _align: usize,
-    }
-
-    #[repr(C)]
-    struct V4l2Format {
-        type_: u32,
-        fmt: V4l2FormatUnion,
-    }
-
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct V4l2Fract {
-        numerator: u32,
-        denominator: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct V4l2OutputParm {
-        capability: u32,
-        outputmode: u32,
-        timeperframe: V4l2Fract,
-        extendedmode: u32,
-        writebuffers: u32,
-        reserved: [u32; 4],
-    }
-
-    #[repr(C)]
-    union V4l2StreamParmUnion {
-        output: V4l2OutputParm,
-        raw_data: [u8; 200],
-    }
-
-    #[repr(C)]
-    struct V4l2StreamParm {
-        type_: u32,
-        parm: V4l2StreamParmUnion,
-    }
-
-    fn cstr_bytes_to_string(bytes: &[u8]) -> String {
-        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..len]).trim().to_owned()
-    }
-
-    fn is_rw_accessible(path: &str) -> bool {
-        let Ok(cpath) = CString::new(path) else {
-            return false;
-        };
-        // SAFETY: `cpath` is a valid NUL-terminated C string.
-        unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
-    }
-
-    fn query_device(path: &str) -> Option<CameraDevice> {
-        let accessible = is_rw_accessible(path);
-        // Open read-only + non-blocking for VIDIOC_QUERYCAP so probing never
-        // contends with active capture streams or exclusive_caps v4l2loopback sinks.
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-            .ok();
-        if let Some(file) = file {
-            let mut cap: V4l2Capability = unsafe { mem::zeroed() };
-            // SAFETY: `file` is a valid V4L2 descriptor and `cap` matches `struct v4l2_capability`.
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_QUERYCAP as _, &mut cap) };
-            if rc == 0 {
-                let caps = if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
-                    cap.device_caps
-                } else {
-                    cap.capabilities
-                };
-                let driver = cstr_bytes_to_string(&cap.driver);
-                let name = cstr_bytes_to_string(&cap.card);
-                let is_virtual = driver.eq_ignore_ascii_case("v4l2 loopback")
-                    || name.to_ascii_lowercase().contains("replika camera")
-                    || driver.to_ascii_lowercase().contains("loopback");
-                return Some(CameraDevice {
-                    path: path.to_owned(),
-                    name: if name.is_empty() { path.to_owned() } else { name },
-                    driver,
-                    is_virtual,
-                    can_capture: (caps & V4L2_CAP_VIDEO_CAPTURE) != 0,
-                    can_output: (caps & V4L2_CAP_VIDEO_OUTPUT) != 0,
-                    accessible,
-                });
-            }
-        }
-
-        // Fallback to sysfs metadata if device exists but permissions prevent opening.
-        let dev_name = Path::new(path).file_name()?.to_str()?;
-        let sys_name_path = format!("/sys/class/video4linux/{dev_name}/name");
-        let name = fs::read_to_string(sys_name_path)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| path.to_owned());
-        let is_virtual = name.to_ascii_lowercase().contains("replika camera")
-            || name.to_ascii_lowercase().contains("v4l2loopback")
-            || dev_name == format!("video{DEFAULT_VIDEO_NR}");
-        Some(CameraDevice {
-            path: path.to_owned(),
-            name,
-            driver: if is_virtual {
-                "v4l2 loopback".into()
-            } else {
-                "unknown".into()
-            },
-            is_virtual,
-            can_capture: !is_virtual,
-            can_output: is_virtual,
-            accessible,
-        })
-    }
-
-    pub fn diagnose() -> CameraDiagnostics {
-        let module_loaded = Path::new("/sys/module/v4l2loopback").exists();
-        let mut virtual_devices = Vec::new();
-        let mut physical_devices = Vec::new();
-
-        if let Ok(entries) = fs::read_dir("/dev") {
-            let mut paths: Vec<(u32, String)> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().into_string().ok()?;
-                    let nr = name.strip_prefix("video")?.parse::<u32>().ok()?;
-                    Some((nr, format!("/dev/{name}")))
-                })
-                .collect();
-            paths.sort_by_key(|(nr, _)| *nr);
-
-            for (_, path) in paths {
-                if let Some(dev) = query_device(&path) {
-                    if dev.is_virtual {
-                        virtual_devices.push(dev);
-                    } else if dev.can_capture {
-                        physical_devices.push(dev);
-                    }
-                }
-            }
-        }
-
-        let preferred_virtual = virtual_devices
-            .iter()
-            .find(|d| d.name.eq_ignore_ascii_case(DEFAULT_CARD_LABEL) && d.accessible)
-            .or_else(|| virtual_devices.iter().find(|d| d.accessible && d.can_output))
-            .or_else(|| virtual_devices.first());
-
-        let virtual_device_ready = preferred_virtual
-            .is_some_and(|d| d.accessible && d.can_output);
-
-        let error = if !module_loaded && virtual_devices.is_empty() {
-            Some("Модуль ядра v4l2loopback не загружен. Запустите команду настройки ниже.".into())
-        } else if virtual_devices.is_empty() {
-            Some("Модуль v4l2loopback загружен, но виртуальное устройство /dev/video* не найдено.".into())
-        } else if !virtual_device_ready {
-            Some("Нет прав на запись в виртуальную камеру (/dev/video*). Добавьте пользователя в группу video.".into())
-        } else {
-            None
-        };
-
-        CameraDiagnostics {
-            supported_os: true,
-            module_loaded,
-            virtual_device_ready,
-            recommended_device: preferred_virtual.map(|d| d.path.clone()),
-            setup_command: MODPROBE_COMMAND.into(),
-            error,
-            virtual_devices,
-            physical_devices,
-        }
-    }
-
-    pub struct V4l2Sink {
-        file: File,
-        path: String,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-    }
-
-    impl V4l2Sink {
-        pub fn open(path: &str, width: u32, height: u32, fps: u32) -> Result<Self, Failure> {
-            let file = OpenOptions::new().read(true).write(true).open(path).map_err(|err| {
-                match err.kind() {
-                    std::io::ErrorKind::NotFound => Failure::new(
-                        "vcam-not-found",
-                        format!("Устройство {path} не найдено. Проверьте, что загружен модуль v4l2loopback."),
-                    ),
-                    std::io::ErrorKind::PermissionDenied => Failure::new(
-                        "vcam-permission-denied",
-                        format!("Нет прав на доступ к {path}. Добавьте пользователя в группу video и перезайдите в систему."),
-                    ),
-                    _ => Failure::new(
-                        "vcam-open-failed",
-                        format!("Не удалось открыть виртуальную камеру {path}."),
-                    ),
-                }
-            })?;
-
-            let mut cap: V4l2Capability = unsafe { mem::zeroed() };
-            // SAFETY: `file` is a valid V4L2 descriptor and `cap` matches `struct v4l2_capability`.
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_QUERYCAP as _, &mut cap) };
-            if rc != 0 {
-                return Err(Failure::new(
-                    "vcam-not-virtual",
-                    format!("Устройство {path} не поддерживает V4L2 VIDIOC_QUERYCAP."),
-                ));
-            }
-            let caps = if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
-                cap.device_caps
-            } else {
-                cap.capabilities
-            };
-            let driver = cstr_bytes_to_string(&cap.driver);
-            let is_virtual = driver.eq_ignore_ascii_case("v4l2 loopback")
-                || driver.to_ascii_lowercase().contains("loopback");
-            if !is_virtual || (caps & V4L2_CAP_VIDEO_OUTPUT) == 0 {
-                return Err(Failure::new(
-                    "vcam-not-virtual",
-                    format!("Устройство {path} не является виртуальной камерой v4l2loopback с поддержкой вывода."),
-                ));
-            }
-
-            let format = match try_set_format(&file, width, height, PixelFormat::Yuv420) {
-                Ok(()) => PixelFormat::Yuv420,
-                Err(_) => {
-                    try_set_format(&file, width, height, PixelFormat::Nv12).map_err(|_| {
-                        Failure::new(
-                            "vcam-format-failed",
-                            format!("Устройство {path} не приняло формат YUV420/NV12 {width}×{height}."),
-                        )
-                    })?;
-                    PixelFormat::Nv12
-                }
-            };
-
-            let _ = try_set_fps(&file, fps);
-
-            Ok(Self {
-                file,
-                path: path.to_owned(),
-                width,
-                height,
-                format,
-            })
-        }
-    }
-
-    fn try_set_format(file: &File, width: u32, height: u32, format: PixelFormat) -> Result<(), ()> {
-        let expected_fourcc = match format {
-            PixelFormat::Yuv420 => V4L2_PIX_FMT_YUV420,
-            PixelFormat::Nv12 => V4L2_PIX_FMT_NV12,
-        };
-        let expected_size = yuv_buffer_size(width, height) as u32;
-        let mut fmt: V4l2Format = unsafe { mem::zeroed() };
-        fmt.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-        fmt.fmt.pix = V4l2PixFormat {
-            width,
-            height,
-            pixelformat: expected_fourcc,
-            field: V4L2_FIELD_NONE,
-            bytesperline: width,
-            sizeimage: expected_size,
-            colorspace: 0,
-            priv_: 0,
-            flags: 0,
-            ycbcr_enc: 0,
-            quantization: 0,
-            xfer_func: 0,
-        };
-        // SAFETY: `file` is an open V4L2 fd and `fmt` matches `struct v4l2_format`.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_S_FMT as _, &mut fmt) };
-        if rc != 0 {
-            return Err(());
-        }
-        // Verify driver-negotiated format matches requested dimensions, fourcc, stride, and size.
-        let negotiated = unsafe { fmt.fmt.pix };
-        if negotiated.pixelformat != expected_fourcc
-            || negotiated.width != width
-            || negotiated.height != height
-            || (negotiated.bytesperline != 0 && negotiated.bytesperline != width)
-            || negotiated.sizeimage != expected_size
-        {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn try_set_fps(file: &File, fps: u32) -> Result<(), ()> {
-        let mut parm: V4l2StreamParm = unsafe { mem::zeroed() };
-        parm.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-        parm.parm.output.timeperframe = V4l2Fract {
-            numerator: 1,
-            denominator: fps.max(1),
-        };
-        // SAFETY: `file` is an open V4L2 fd and `parm` matches `struct v4l2_streamparm`.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), VIDIOC_S_PARM as _, &mut parm) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    impl FrameSink for V4l2Sink {
-        fn write_frame(&mut self, bytes: &[u8]) -> Result<(), String> {
-            self.file
-                .write_all(bytes)
-                .map_err(|_| format!("Ошибка записи кадра в {}.", self.path))
-        }
-
-        fn format(&self) -> PixelFormat {
-            self.format
-        }
-
-        fn width(&self) -> u32 {
-            self.width
-        }
-
-        fn height(&self) -> u32 {
-            self.height
-        }
-
-        fn device_path(&self) -> &str {
-            &self.path
-        }
-    }
-}
-
 pub fn diagnose() -> CameraDiagnostics {
     #[cfg(target_os = "linux")]
     {
         linux_v4l2::diagnose()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::diagnose()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::diagnose()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         CameraDiagnostics {
             supported_os: false,
@@ -1217,10 +939,38 @@ pub fn diagnose() -> CameraDiagnostics {
             virtual_device_ready: false,
             recommended_device: None,
             setup_command: MODPROBE_COMMAND.into(),
-            error: Some("Виртуальная камера v4l2loopback поддерживается только на Linux.".into()),
+            error: Some("Виртуальная камера не поддерживается на данной ОС.".into()),
             virtual_devices: Vec::new(),
             physical_devices: Vec::new(),
+            backend: CameraBackend::Unsupported,
+            can_auto_setup: false,
+            secure_boot_enabled: false,
+            setup_hint: None,
+            pipewire_available: false,
         }
+    }
+}
+
+fn run_platform_setup(platform_dir: Option<&Path>) -> Result<CameraDiagnostics, Failure> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_v4l2::run_one_click_setup(platform_dir)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::run_one_click_setup(platform_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_one_click_setup(platform_dir)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = platform_dir;
+        Err(Failure::new(
+            "vcam-unsupported-os",
+            "Автоматическая настройка виртуальной камеры не поддерживается на данной ОС.",
+        ))
     }
 }
 
@@ -1235,12 +985,24 @@ fn open_platform_sink(
         let sink = linux_v4l2::V4l2Sink::open(path, width, height, fps)?;
         Ok(Box::new(sink))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = path;
+        let sink = windows::WindowsSharedMemorySink::open(width, height, fps)?;
+        Ok(Box::new(sink))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        let sink = macos::MacOsSharedMemorySink::open(width, height, fps)?;
+        Ok(Box::new(sink))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (path, width, height, fps);
         Err(Failure::new(
             "vcam-unsupported-os",
-            "Виртуальная камера v4l2loopback поддерживается только на Linux.",
+            "Виртуальная камера не поддерживается на данной ОС.",
         ))
     }
 }
@@ -1352,7 +1114,10 @@ mod tests {
             assert!(written.load(Ordering::Relaxed) >= 1);
             let stopped = host.stop();
             assert!(!stopped.running);
-            assert!(dropped.load(Ordering::Acquire), "sink must be dropped before stop() returns");
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "sink must be dropped before stop() returns"
+            );
         }
     }
 
@@ -1402,9 +1167,40 @@ mod tests {
 
     #[test]
     fn validates_video_device_path_strictly() {
-        assert_eq!(validate_video_device_path("/dev/video10").unwrap(), "/dev/video10");
+        assert_eq!(
+            validate_video_device_path("/dev/video10").unwrap(),
+            "/dev/video10"
+        );
         assert!(validate_video_device_path("/dev/sda").is_err());
         assert!(validate_video_device_path("/dev/video10/../etc").is_err());
         assert!(validate_video_device_path("").is_err());
+    }
+
+    #[test]
+    fn serializes_camera_backend_in_camel_case() {
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::V4l2Loopback).unwrap(),
+            "\"v4l2Loopback\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::PipeWire).unwrap(),
+            "\"pipeWire\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::WindowsMediaFoundation).unwrap(),
+            "\"windowsMediaFoundation\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::WindowsDirectShow).unwrap(),
+            "\"windowsDirectShow\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::MacOsCmio).unwrap(),
+            "\"macOsCmio\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CameraBackend::Unsupported).unwrap(),
+            "\"unsupported\""
+        );
     }
 }

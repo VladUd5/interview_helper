@@ -57,6 +57,45 @@ export async function addTransportProbes(db: Db, values: TransportProbeSample[])
   } finally { c.release(); }
 }
 
+export interface ProviderTransportStatus {
+  provider: string;
+  rttMs: number | null;
+  measuredAt: string | null;
+  stale: boolean;
+  ok: boolean;
+}
+
+export async function readProviderTransportStatus(db: Pick<Db, 'query'>): Promise<ProviderTransportStatus[]> {
+  const { rows } = await db.query<{ provider: string; rtt_ms: number | null; measured_at: Date | null }>(
+    `select p.provider, s.rtt_ms, s.at as measured_at
+     from (
+       select distinct provider
+       from catalog_models
+       where enabled = true and provider not in ('fake', 'codex-local', 'test', 'mock', 'vosk')
+     ) p
+     left join lateral (
+       select rtt_ms, at
+       from provider_transport_samples t
+       where t.provider = p.provider
+       order by t.at desc
+       limit 1
+     ) s on true
+     order by p.provider`,
+  );
+  const now = Date.now();
+  const maxAge = Math.max(loadCoreConfig().transportMeasurementMs, 90_000);
+  return rows.map((r) => {
+    const stale = !r.measured_at || now - r.measured_at.getTime() > maxAge;
+    return {
+      provider: r.provider,
+      rttMs: r.rtt_ms,
+      measuredAt: r.measured_at ? r.measured_at.toISOString() : null,
+      stale,
+      ok: !stale && r.rtt_ms !== null,
+    };
+  });
+}
+
 export interface RouteLatency {
   lastMs: number | null; p50Ms: number | null; p95Ms: number | null; sampleCount: number; measuredAt: string;
   source: 'live-traffic' | 'transport-probe'; boundary: string; mode: string;

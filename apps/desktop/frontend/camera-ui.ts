@@ -33,6 +33,14 @@ export interface CameraDeviceInfo {
   accessible: boolean;
 }
 
+export type CameraBackend =
+  | "v4l2Loopback"
+  | "pipeWire"
+  | "windowsMediaFoundation"
+  | "windowsDirectShow"
+  | "macOsCmio"
+  | "unsupported";
+
 export interface CameraDiagnostics {
   supportedOs: boolean;
   moduleLoaded: boolean;
@@ -42,6 +50,11 @@ export interface CameraDiagnostics {
   error: string | null;
   virtualDevices: CameraDeviceInfo[];
   physicalDevices: CameraDeviceInfo[];
+  backend: CameraBackend;
+  canAutoSetup: boolean;
+  secureBootEnabled: boolean;
+  setupHint: string | null;
+  pipewireAvailable: boolean;
 }
 
 export interface CameraBackendStatus {
@@ -101,6 +114,9 @@ interface MountedUi {
   eyeStatusEl: HTMLElement | null;
   diagnosticsEl: HTMLDetailsElement | null;
   diagnosticsTextEl: HTMLElement | null;
+  setupAutoBtn: HTMLButtonElement | null;
+  secureBootNoteEl: HTMLElement | null;
+  setupHintEl: HTMLElement | null;
   setupCmdInput: HTMLInputElement | null;
   copySetupBtn: HTMLButtonElement | null;
   feedbackEl: HTMLElement | null;
@@ -160,6 +176,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
 
   let active = false;
   let starting = false;
+  let settingUp = false;
   let runGeneration = 0;
   let testPatternRunning = false;
   let stream: MediaStream | null = null;
@@ -220,6 +237,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       btn.setAttribute("aria-pressed", String(btn.dataset.cameraCompare === settings.compareMode));
     }
     ui.toggleBtn.setAttribute("aria-pressed", String(active || starting));
+    ui.toggleBtn.disabled = settingUp;
     ui.toggleBtn.textContent = starting
       ? "Подключаем камеру… (нажмите для отмены)"
       : active
@@ -228,7 +246,13 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     if (ui.testPatternBtn) {
       ui.testPatternBtn.setAttribute("aria-pressed", String(testPatternRunning));
       ui.testPatternBtn.textContent = testPatternRunning ? "Остановить тест-сигнал" : "Тест-сигнал (30 fps)";
-      ui.testPatternBtn.disabled = active || starting;
+      ui.testPatternBtn.disabled = active || starting || settingUp;
+    }
+    if (ui.setupAutoBtn) {
+      ui.setupAutoBtn.disabled = settingUp;
+      ui.setupAutoBtn.textContent = settingUp
+        ? "Настраиваем камеру…"
+        : "Настроить камеру (1 клик)";
     }
     if (ui.feedbackEl) ui.feedbackEl.textContent = lastFeedback;
     if (!active && ui.telemetryEl) ui.telemetryEl.hidden = true;
@@ -242,30 +266,49 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     }
 
     const diag = backendStatus.diagnostics;
+    const showAutoSetup = !diag.virtualDeviceReady && Boolean(diag.canAutoSetup);
+    if (ui.setupAutoBtn) {
+      ui.setupAutoBtn.hidden = !showAutoSetup;
+      ui.setupAutoBtn.disabled = settingUp;
+    }
+    if (ui.secureBootNoteEl) {
+      const showSecureBoot = Boolean(diag.secureBootEnabled) && !diag.virtualDeviceReady;
+      ui.secureBootNoteEl.hidden = !showSecureBoot;
+      ui.secureBootNoteEl.textContent = showSecureBoot
+        ? "Включён Secure Boot: при ошибке загрузки модуля v4l2loopback потребуется подписать модуль через MOK (mokutil) или отключить Secure Boot в BIOS."
+        : "";
+    }
+    if (ui.setupHintEl) {
+      const hint = diag.setupHint?.trim() ?? "";
+      ui.setupHintEl.textContent = hint;
+      ui.setupHintEl.hidden = hint.length === 0;
+    }
+
     if (!diag.supportedOs) {
-      ui.vcamStatusEl.textContent = diag.error ?? "Виртуальная камера доступна только на Linux.";
+      ui.vcamStatusEl.textContent = diag.error ?? "Виртуальная камера не поддерживается на данной ОС.";
       if (ui.diagnosticsEl) ui.diagnosticsEl.hidden = true;
       return;
     }
 
     if (diag.virtualDeviceReady) {
       const dev = backendStatus.devicePath ?? diag.recommendedDevice ?? "/dev/video10";
+      const deviceName = diag.virtualDevices?.[0]?.name?.trim() || "HD USB Camera";
       if (backendStatus.running) {
         const modeLabel = backendStatus.testPattern ? "тест-сигнал" : "живое видео";
-        ui.vcamStatusEl.textContent = `Активна: Replika Camera (${dev}) · ${backendStatus.width}×${backendStatus.height} @ ${backendStatus.fps} fps (${modeLabel})`;
+        ui.vcamStatusEl.textContent = `Активна: ${deviceName} (${dev}) · ${backendStatus.width}×${backendStatus.height} @ ${backendStatus.fps} fps (${modeLabel})`;
       } else {
-        ui.vcamStatusEl.textContent = `Готова к работе: Replika Camera (${dev})`;
+        ui.vcamStatusEl.textContent = `Готова к работе: ${deviceName} (${dev})`;
       }
       if (ui.diagnosticsEl) ui.diagnosticsEl.hidden = true;
     } else {
-      ui.vcamStatusEl.textContent = diag.error ?? "Модуль v4l2loopback не настроен.";
+      ui.vcamStatusEl.textContent = diag.error ?? "Виртуальная камера не настроена.";
       if (ui.diagnosticsEl) {
         ui.diagnosticsEl.hidden = false;
-        ui.diagnosticsEl.open = true;
+        ui.diagnosticsEl.open = !showAutoSetup;
       }
       if (ui.diagnosticsTextEl) {
         ui.diagnosticsTextEl.textContent =
-          diag.error ?? "Установите v4l2loopback-dkms и загрузите модуль ядра одной командой:";
+          diag.error ?? "Выполните настройку драйвера виртуальной камеры:";
       }
       if (ui.setupCmdInput) {
         ui.setupCmdInput.value = diag.setupCommand;
@@ -286,7 +329,13 @@ export function createCameraController(bridge: CameraBridge): CameraController {
           if (dev.kind !== "videoinput") continue;
           if (!dev.deviceId) continue;
           // Hide our own virtual camera from the input list to prevent feedback loops.
-          if (dev.label && dev.label.toLowerCase().includes("replika camera")) continue;
+          if (
+            dev.label &&
+            (dev.label.toLowerCase().includes("hd usb camera") ||
+              dev.label.toLowerCase().includes("replika camera"))
+          ) {
+            continue;
+          }
           options.push({
             id: dev.deviceId,
             label: dev.label || `Веб-камера ${idx++}`,
@@ -687,6 +736,37 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     }
   }
 
+  async function runAutoSetup(): Promise<void> {
+    if (settingUp) return;
+    settingUp = true;
+    setFeedback("Запрашиваем права и настраиваем виртуальную камеру…");
+    syncControls();
+    try {
+      backendStatus = await bridge.invoke<CameraBackendStatus>("camera_setup");
+      testPatternRunning = backendStatus.running && backendStatus.testPattern;
+      settingUp = false;
+      renderBackendStatus();
+      await refreshInputDevices();
+      syncControls();
+      if (backendStatus.diagnostics.virtualDeviceReady) {
+        setFeedback("Виртуальная камера настроена и готова к работе.");
+      } else {
+        setFeedback(
+          backendStatus.diagnostics.error ??
+            "Настройка завершена, но виртуальная камера ещё не готова. Проверьте диагностику ниже.",
+        );
+      }
+    } catch (error) {
+      settingUp = false;
+      const message =
+        error && typeof error === "object" && "message" in error && typeof error.message === "string"
+          ? error.message
+          : "Не удалось настроить виртуальную камеру автоматически.";
+      setFeedback(message);
+      await refreshStatus();
+    }
+  }
+
   function detachCurrentUi(): void {
     if (!ui) return;
     if (ui.previewProcessor) {
@@ -730,6 +810,9 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       eyeStatusEl: byId<HTMLElement>("camera-eye-status"),
       diagnosticsEl: byId<HTMLDetailsElement>("camera-diagnostics"),
       diagnosticsTextEl: byId<HTMLElement>("camera-diagnostics-text"),
+      setupAutoBtn: byId<HTMLButtonElement>("camera-setup-auto"),
+      secureBootNoteEl: byId<HTMLElement>("camera-secure-boot-note"),
+      setupHintEl: byId<HTMLElement>("camera-setup-hint"),
       setupCmdInput: byId<HTMLInputElement>("camera-setup-command"),
       copySetupBtn: byId<HTMLButtonElement>("camera-copy-setup"),
       feedbackEl: byId<HTMLElement>("camera-feedback"),
@@ -752,6 +835,10 @@ export function createCameraController(bridge: CameraBridge): CameraController {
 
     if (mounted.refreshBtn) {
       mounted.refreshBtn.onclick = () => void refreshStatus();
+    }
+
+    if (mounted.setupAutoBtn) {
+      mounted.setupAutoBtn.onclick = () => void runAutoSetup();
     }
 
     mounted.inputSelect.onchange = () => {

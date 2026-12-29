@@ -47,7 +47,9 @@ export async function countAuthAttempt(db: Db, action: 'start' | 'confirm' | 'pa
   const windowStart = Math.floor(now.getTime() / OTP_RATE_WINDOW_MS) * OTP_RATE_WINDOW_MS;
   return inAccountTransaction(db, async (client) => {
     const count = async (dimension: 'ip' | 'email', value: string, limit: number) => {
-      const key = authDigest(policy.otpSecret, 'otp-rate-v1', action, dimension, value);
+      const key = policy.mode === 'commercial'
+        ? authDigest(policy.otpSecret, 'otp-rate-v1', action, dimension, value)
+        : createHash('sha256').update(JSON.stringify(['otp-rate-v1', action, dimension, value])).digest();
       const result = await client.query(
         `insert into auth_rate_buckets (bucket_key, window_start, request_count, expires_at)
          values ($1, $2, 1, $3)

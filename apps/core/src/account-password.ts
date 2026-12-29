@@ -37,14 +37,13 @@ function passwordKey(password: string, salt: Buffer): Promise<Buffer> {
 }
 
 export async function hasAccountPassword(db: Db, userId: string): Promise<boolean> {
-  if (commercialPolicy(db).mode !== 'commercial') return false;
   return Boolean((await db.query('select 1 from account_credentials where user_id = $1', [userId])).rowCount);
 }
 
 export async function setAccountPassword(
   db: Db, account: AuthenticatedAccount, password: string | null, now = new Date(),
 ): Promise<void> {
-  if (commercialPolicy(db).mode !== 'commercial') throw new CoreError('access_denied');
+  const mode = commercialPolicy(db).mode;
   await assertAccountSession(db, db, account, now, true);
   const salt = randomBytes(SALT_BYTES);
   const hash = password === null ? null : await passwordKey(accountPasswordSchema.parse(password), salt);
@@ -53,6 +52,13 @@ export async function setAccountPassword(
     await assertAccountAccess(db, userId, { client, lock: true });
     await assertAccountSession(db, client, account, now, true);
     if (hash) {
+      if (mode === 'beta') {
+        await client.query(
+          `insert into account_access (user_id, state, verified_at, created_at, updated_at)
+           values ($1, 'active', $2, $2, $2) on conflict (user_id) do nothing`,
+          [userId, now],
+        );
+      }
       await client.query(
         `insert into account_credentials (user_id, salt, password_hash, updated_at)
          values ($1, $2, $3, $4) on conflict (user_id)
@@ -87,16 +93,22 @@ export const desktopPasswordPlugin: FastifyPluginAsync<DesktopPasswordOptions> =
 ) => {
   app.post('/password', { bodyLimit: 2048 }, async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (commercialPolicy(db).mode !== 'commercial') return reply.code(404).send({ error: 'not_found', message: 'Не найдено' });
+    const mode = commercialPolicy(db).mode;
     const { email, password } = loginBody.parse(req.body);
     const addr = normalizeEmail(email);
     const invalid = () => reply.code(401).send({ error: 'invalid_credentials', message: 'Неверная почта или пароль' });
     const ip = commercialAuthIp(req.ip, req.headers['x-forwarded-for']);
     if (!(await countAuthAttempt(db, 'password', addr, ip, new Date(now())))) return invalid();
+    const credentialSql = mode === 'commercial'
+      ? `select u.id, c.salt, c.password_hash from users u
+         join account_access a on a.user_id = u.id join account_credentials c on c.user_id = u.id
+         where u.email = $1 and a.state = 'active' and a.verified_at is not null`
+      : `select u.id, c.salt, c.password_hash from users u
+         join allowed_emails ae on ae.email = u.email join account_credentials c on c.user_id = u.id
+         left join account_access a on a.user_id = u.id
+         where u.email = $1 and coalesce(a.state, 'active') <> 'deleting'`;
     const { rows: [credential] } = await db.query<{ salt: Buffer; password_hash: Buffer; id: string }>(
-      `select u.id, c.salt, c.password_hash from users u
-       join account_access a on a.user_id = u.id join account_credentials c on c.user_id = u.id
-       where u.email = $1 and a.state = 'active' and a.verified_at is not null`,
+      credentialSql,
       [addr],
     );
     let actual: Buffer;

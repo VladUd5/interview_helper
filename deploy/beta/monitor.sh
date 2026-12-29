@@ -117,6 +117,21 @@ check_external() {
        [[ $status != 200 ]]; then
       alert domain-https-unavailable "The domain endpoint https://${domain}/cabinet/ did not return HTTP 200."
     fi
+    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 10 --max-time 20 \
+        --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}' "https://$domain/" 2>/dev/null) ||
+       [[ $status != 200 ]]; then
+      alert domain-site-unavailable "The domain endpoint https://${domain}/ did not return HTTP 200."
+    fi
+    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 10 --max-time 20 \
+        --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}' "https://$domain/api/public/status" 2>/dev/null) ||
+       [[ $status != 200 ]]; then
+      alert domain-status-unavailable "The domain endpoint https://${domain}/api/public/status did not return HTTP 200."
+    fi
+    if ! status=$(curl -q --noproxy '*' --proto '=https' --silent --connect-timeout 10 --max-time 20 \
+        --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}' "https://$domain/api/public/desktop/latest" 2>/dev/null) ||
+       [[ $status != 200 ]]; then
+      alert domain-desktop-latest-unavailable "The domain endpoint https://${domain}/api/public/desktop/latest did not return HTTP 200."
+    fi
     if ! certificate=$(timeout 15s openssl s_client -connect "$domain:443" -servername "$domain" \
         -verify_hostname "$domain" -verify_return_error </dev/null 2>/dev/null |
         openssl x509 -outform PEM 2>/dev/null); then

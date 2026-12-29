@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ECHO_WINDOW_MS, EchoSuppressor } from '../../src/engine/echo.js';
+import { ECHO_WINDOW_MS, EchoSuppressor, REVERSE_ECHO_WINDOW_MS } from '../../src/engine/echo.js';
 
 describe('EchoSuppressor', () => {
   it('suppresses exact and near-exact speaker bleed from them into me', () => {
@@ -41,5 +41,61 @@ describe('EchoSuppressor', () => {
     echo.recordThem('в движке V8 и поколение young?', t0 + 600);
 
     expect(echo.isEcho('сборщик мусора в движке V8', '', t0 + 1100)).toBe(true);
+  });
+
+  it('suppresses fuzzy distorted echo endings and minor STT artifacts', () => {
+    const echo = new EchoSuppressor();
+    const t0 = 60_000;
+    echo.recordThem('Расскажите про микросервисы, балансировку нагрузки и транзакциями.', t0);
+
+    // Distorted Russian case endings / minor character artifact from room echo STT
+    expect(echo.isEcho('расскажи про микросервис балансировки нагрузке и транзакциях', '', t0 + 700)).toBe(true);
+    // Distinct user answer with a single shared topic word must NOT be suppressed
+    expect(echo.isEcho('В нашей архитектуре микросервисы общались через gRPC и брокер событий.', '', t0 + 900)).toBe(false);
+  });
+
+  it('does not suppress short whole-word candidate answers that are substrings of interviewer words', () => {
+    const echo = new EchoSuppressor();
+    const t0 = 65_000;
+    echo.recordThem('Почему интернет рвётся и какие метрики внутри сервиса?', t0);
+
+    // "нет" inside "интернет", "три" inside "метрики"/"внутри" must NOT be muted!
+    expect(echo.isEcho('Нет.', '', t0 + 600)).toBe(false);
+    expect(echo.isEcho('Три.', '', t0 + 700)).toBe(false);
+    expect(echo.isEcho('нет три', '', t0 + 800)).toBe(false);
+
+    // Exact whole-word single-word echo IS still suppressed within singleWordWindowMs
+    expect(echo.isEcho('интернет', '', t0 + 600)).toBe(true);
+    expect(echo.isEcho('метрики', '', t0 + 700)).toBe(true);
+  });
+
+  it('suppresses strict reverse cross-bleed from me into them without muting real interviewer questions', () => {
+    const echo = new EchoSuppressor();
+    const t0 = 70_000;
+    echo.recordMe('Я настраивал репликацию базы данных и партиционирование таблиц в продакшене.', t0);
+
+    // Direct cross-bleed duplicate of candidate speech on `them` within 2.5s
+    expect(echo.isReverseEcho('настраивал репликацию базы данных и партиционирование таблиц', '', t0 + 900)).toBe(true);
+    // Live open draft on `me` bleeding into `them`
+    expect(
+      echo.isReverseEcho(
+        'использовали пул соединений pgbouncer перед кластером',
+        'Мы использовали пул соединений pgbouncer перед кластером',
+        t0 + 1000,
+      ),
+    ).toBe(true);
+
+    // Short clarifying question from interviewer echoing 2 words with '?' must NOT be muted
+    expect(echo.isReverseEcho('Партиционирование таблиц?', '', t0 + 900)).toBe(false);
+    // Real follow-up question from interviewer sharing topic words must NOT be muted
+    expect(echo.isReverseEcho('А как именно вы мониторили лаг репликации базы данных?', '', t0 + 1000)).toBe(false);
+    // Expired outside reverse window (~2500 ms) must NOT be muted
+    expect(
+      echo.isReverseEcho(
+        'настраивал репликацию базы данных и партиционирование таблиц',
+        '',
+        t0 + REVERSE_ECHO_WINDOW_MS + 300,
+      ),
+    ).toBe(false);
   });
 });

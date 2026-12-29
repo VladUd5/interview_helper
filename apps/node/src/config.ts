@@ -15,6 +15,15 @@ export interface EngineConfig {
   llmBudget?: { softMs: number; hardMs: number };
   llmBreaker?: { failureThreshold: number; cooldownMs: number };
   desktopDocumentChars: number;
+  echoWindowMs: number;
+  singleWordEchoWindowMs: number;
+  echoTokenOverlap: number;
+  reverseEchoEnabled: boolean;
+  reverseEchoWindowMs: number;
+  reverseEchoTokenOverlap: number;
+  singleChannelEnabled: boolean;
+  singleChannelDiarize: boolean;
+  singleChannelWindowMs: number;
 }
 
 const num = (env: NodeJS.ProcessEnv, name: string, def: number): number => {
@@ -46,7 +55,7 @@ export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
     readerGraceMs: num(env, 'READER_GRACE_MS', 1000),
     earlyStart: flag(env, 'EARLY_START', true),
     classifierEnabled: flag(env, 'CLASSIFIER', true),
-    classifierTimeoutMs: num(env, 'CLASSIFIER_TIMEOUT_MS', 400),
+    classifierTimeoutMs: num(env, 'CLASSIFIER_TIMEOUT_MS', 2000),
     raceOnDeadline: flag(env, 'RACE_ON_DEADLINE', true),
     transcriptChars: num(env, 'TRANSCRIPT_CHARS', 6000),
     qaPairs: num(env, 'QA_PAIRS', 2),
@@ -68,6 +77,17 @@ export function loadEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
     showTracker: flag(env, 'SHOW_TRACKER', true),
     documentSearchMs: Math.max(1, Math.min(150, num(env, 'DOCUMENT_SEARCH_MS', 80))),
     desktopDocumentChars: Math.max(0, Math.min(9600, num(env, 'DESKTOP_DOCUMENT_CHARS', 4800))),
+    echoWindowMs: Math.max(500, Math.min(30_000, num(env, 'ECHO_WINDOW_MS', 6_000))),
+    singleWordEchoWindowMs: Math.max(500, Math.min(15_000, num(env, 'SINGLE_WORD_ECHO_WINDOW_MS', 3_500))),
+    echoTokenOverlap: Math.max(0.1, Math.min(1, num(env, 'ECHO_TOKEN_OVERLAP', 0.65))),
+    reverseEchoEnabled: flag(env, 'REVERSE_ECHO_ENABLED', true),
+    reverseEchoWindowMs: Math.max(500, Math.min(15_000, num(env, 'REVERSE_ECHO_WINDOW_MS', 2_500))),
+    reverseEchoTokenOverlap: Math.max(0.5, Math.min(1, num(env, 'REVERSE_ECHO_TOKEN_OVERLAP', 0.85))),
+    singleChannelEnabled: flag(env, 'SINGLE_CHANNEL_ENABLED', true),
+    singleChannelDiarize: env.SINGLE_CHANNEL_DIARIZE !== undefined && env.SINGLE_CHANNEL_DIARIZE.trim() !== ''
+      ? flag(env, 'SINGLE_CHANNEL_DIARIZE', false)
+      : flag(env, 'SPEECH_DIARIZE_SINGLE_CHANNEL', false),
+    singleChannelWindowMs: Math.max(1_000, Math.min(120_000, num(env, 'SINGLE_CHANNEL_WINDOW_MS', 15_000))),
   };
 }
 

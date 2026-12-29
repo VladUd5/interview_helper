@@ -4,7 +4,7 @@ defaults:
   speech: deepgram-nova-3
   text: getapi-claude-sonnet-55
   vision: getapi-vision-claude-sonnet-55
-  fast: getapi-claude-sonnet-55
+  fast: getapi-gpt-luna
 models:
   - {key: deepgram-nova-3, kind: speech, provider: deepgram, model: nova-3, title: Deepgram Nova 3}
   - key: getapi-claude-sonnet-55
@@ -12,6 +12,7 @@ models:
     provider: getapi
     model: claude-sonnet-5-5
     title: Claude Sonnet 5.5 · GetAPI
+    reasoning: low
     firstTokenDeadlineMs: 10000
     fallbacks: [getapi-claude-opus-55, getapi-gpt-luna]
   - key: getapi-claude-opus-55

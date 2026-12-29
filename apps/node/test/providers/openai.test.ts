@@ -104,6 +104,41 @@ describe('OpenAiText', () => {
     expect(server.lastBody).not.toHaveProperty('max_tokens');
     expect(server.lastBody).toHaveProperty('reasoning', { effort: 'medium' });
   });
+  it('автоматический fallback с effort=none (400) на effort=low с кэшированием модели', async () => {
+    const seenEfforts: string[] = [];
+    const custom = http.createServer((rq, rs) => {
+      const chunks: Buffer[] = [];
+      rq.on('data', (d: Buffer) => chunks.push(d));
+      rq.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString()) as { reasoning?: { effort?: string } };
+        const effort = parsed.reasoning?.effort ?? '';
+        seenEfforts.push(effort);
+        if (effort === 'none') {
+          rs.writeHead(400, { 'content-type': 'application/json' });
+          rs.end('{"error":{"message":"effort none unsupported"}}');
+          return;
+        }
+        rs.writeHead(200, { 'content-type': 'text/event-stream' });
+        rs.write('data: {"choices":[{"delta":{"content":"OK"}}]}\n\n');
+        rs.write('data: [DONE]\n\n');
+        rs.end();
+      });
+    });
+    await new Promise<void>((r) => custom.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(custom.address() as AddressInfo).port}/v1`;
+    const p = new OpenAiText({ baseUrl: url, apiKey: 'k', log: pino({ level: 'silent' }) });
+    try {
+      const first = await collect(p.stream(req({ model: 'openai/gpt-oss-120b', reasoning: 'off' })));
+      expect(first).toEqual([{ type: 'delta', text: 'OK' }]);
+      expect(seenEfforts).toEqual(['none', 'low']);
+      const second = await collect(p.stream(req({ model: 'openai/gpt-oss-120b', reasoning: 'off' })));
+      expect(second).toEqual([{ type: 'delta', text: 'OK' }]);
+      expect(seenEfforts).toEqual(['none', 'low', 'low']);
+    } finally {
+      await p.close();
+      await new Promise<void>((r) => custom.close(() => r()));
+    }
+  });
   it('поток: фрагменты и расход', async () => {
     server.reply(['{"choices":[{"delta":{"content":"При"}}]}', '{"choices":[{"delta":{"content":""}}]}', '{"choices":[{"delta":{"content":"вет"}}]}',
       '{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}', '[DONE]']);
@@ -159,6 +194,20 @@ describe('OpenAiText', () => {
     const dead = new OpenAiText({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', log: pino({ level: 'silent' }) });
     await expect(dead.warm()).resolves.toBeUndefined();
     await dead.close();
+  });
+  it('transportProbe использует заданный probePath и переиспользует keep-alive соединение', async () => {
+    const custom = new OpenAiText({ baseUrl: base, apiKey: 'test-key', log: pino({ level: 'silent' }), probePath: '/key' });
+    try {
+      const probe = await custom.transportProbe();
+      expect(server.lastUrl).toBe('GET /v1/key');
+      expect(typeof probe.rttMs).toBe('number');
+      expect(probe.rttMs).toBeGreaterThanOrEqual(0);
+      await new Promise((r) => setTimeout(r, 20));
+      await collect(custom.stream(req({})));
+      expect(server.connections).toBe(1);
+    } finally {
+      await custom.close();
+    }
   });
 });
 

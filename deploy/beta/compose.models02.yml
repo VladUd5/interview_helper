@@ -1,19 +1,34 @@
 # Explicit MODELS-02 / FINAL-02 Nexara target overlay; compose with deploy/compose.yml
 # and deploy/beta/compose.yml only after authenticated Nexara readiness is verified.
+# At least one of NEXARA_API_KEY, NEXARA_API_KEYS, or NEXARA_API_KEYS_FILE must be set;
+# Docker Compose v2 evaluates nested `${A:-${B:?...}}` eagerly, so multi-source
+# fail-closed validation is enforced in deploy/beta/deploy-remote.sh preflight.
 services:
   node:
     environment:
-      MAX_MEETINGS: "4"
+      MAX_MEETINGS: ${MAX_MEETINGS:-4}
       SPEECH_PROVIDER: nexara
       DEEPGRAM_API_KEY: ""
       FAKE_SPEECH_SCRIPT: ""
       REPLIKA_CODEX_BIN: ""
-      NEXARA_API_KEY: ${NEXARA_API_KEY:?NEXARA_API_KEY is required for the MODELS-02 target}
+      NEXARA_API_KEY: ${NEXARA_API_KEY:-}
+      NEXARA_API_KEYS: ${NEXARA_API_KEYS:-}
+      NEXARA_API_KEYS_FILE: ${NEXARA_API_KEYS_FILE:-}
       NEXARA_DELAY_MS: ${NEXARA_DELAY_MS:-80}
       NEXARA_MAX_STREAMS: ${NEXARA_MAX_STREAMS:-8}
+      NEXARA_KEY_STATE_FILE: ${NEXARA_KEY_STATE_FILE:-/var/lib/replika/nexara-state/usage.json}
+      NEXARA_KEY_DEFAULT_MINUTES: ${NEXARA_KEY_DEFAULT_MINUTES:-120}
+      NEXARA_REALTIME_RATE_PER_SEC: ${NEXARA_REALTIME_RATE_PER_SEC:-}
+      NEXARA_BILLING_SYNC_ENABLED: ${NEXARA_BILLING_SYNC_ENABLED:-1}
+      NEXARA_BILLING_SYNC_INTERVAL_MS: ${NEXARA_BILLING_SYNC_INTERVAL_MS:-86400000}
+      OPENROUTER_STT_FALLBACK: ${OPENROUTER_STT_FALLBACK:-1}
+      OPENROUTER_STT_MODEL: ${OPENROUTER_STT_MODEL:-google/gemini-2.5-flash}
       LLM_FIRST_TOKEN_HARD_MS: ${LLM_FIRST_TOKEN_HARD_MS:-12000}
       LLM_FIRST_TOKEN_SOFT_MS: ${LLM_FIRST_TOKEN_SOFT_MS:-6000}
       RACE_ON_DEADLINE: "0"
+    volumes:
+      - ${NEXARA_KEYS_HOST_DIR:-/etc/replika/nexara-keys.d}:/run/secrets/nexara:ro
+      - ${NEXARA_STATE_HOST_DIR:-/var/lib/replika/nexara-state}:/var/lib/replika/nexara-state:rw
   core:
     environment:
       EXPECTED_SPEECH_PROVIDER: nexara

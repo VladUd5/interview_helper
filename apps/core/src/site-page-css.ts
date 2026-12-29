@@ -98,7 +98,15 @@ h1 { font-size: clamp(40px,4.25vw,64px); line-height: 1.1; font-weight: 720; let
   background: radial-gradient(ellipse 66% 85% at 50% 30%,#18243f,#101527 83%);
   box-shadow: 0 27px 75px #0002,0 0 64px #436ab21c,inset 0 1px 0 #6f80b419;
 }
-.mascot { position: absolute; width: clamp(130px,14.4vw,189px); bottom: calc(100% - 15px); right: 3.5%; transform: rotate(7deg); pointer-events: none; image-rendering: pixelated; filter: drop-shadow(0 10px 22px #309cf938); }
+.mascot { position: absolute; width: clamp(130px,14.4vw,189px); bottom: calc(100% - 15px); right: 3.5%; transform: rotate(5deg); pointer-events: none; }
+.mascot-ghost { width: 100%; height: auto; image-rendering: pixelated; filter: drop-shadow(0 10px 22px #309cf938); animation: mascot-float 4.8s ease-in-out infinite; }
+.mascot-bubble { position: absolute; top: -15%; right: -20%; width: 48%; height: auto; image-rendering: pixelated; filter: drop-shadow(0 6px 14px #38bdf842); animation: mascot-bubble-float 4.8s ease-in-out -0.9s infinite; }
+.mascot-dot { animation: mascot-dot-wave 1.35s ease-in-out infinite; }
+.mascot-dot:nth-of-type(2) { animation-delay: .22s; }
+.mascot-dot:nth-of-type(3) { animation-delay: .44s; }
+@keyframes mascot-float { 0%,100% { transform: translateY(0) rotate(-1.5deg); } 50% { transform: translateY(-7px) rotate(2.5deg); } }
+@keyframes mascot-bubble-float { 0%,100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-5px) scale(1.03); } }
+@keyframes mascot-dot-wave { 0%,60%,100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-1.4px); opacity: 1; } }
 .demo-head { gap: 16px; min-height: 65px; border-bottom: 1px solid var(--stroke); color: #c4cfe2; font-size: 12px; line-height: 1.4; }
 .lights { display: flex; gap: 8px; }
 .lights i { width: 10px; height: 10px; }
@@ -247,7 +255,7 @@ summary { cursor: pointer; }
   .header-inner nav a { padding: 12px; }
   .hero { padding-top: 52px; }
   .demo { margin-top: 58px; }
-  .mascot { width: 110px; right: 0; }
+  .mascot { width: 110px; right: 2.5%; }
   .demo-head { gap: 12px; min-height: 52px; font-size: 11px; }
   .demo-caption { display: none; }
   .app-shot { width: 85%; right: 5%; top: 5%; }
@@ -281,7 +289,7 @@ summary { cursor: pointer; }
   .hero { padding-top: 38px; padding-bottom: 0; background: radial-gradient(ellipse at 50% 36%,#10233d,transparent 73%); }
   .intro .pill { font-size: 10px; }
   .demo { margin-top: 47px; padding-bottom: 16px; --pad: 12px; }
-  .mascot { right: 1.5%; width: 102px; bottom: calc(100% - 54px); }
+  .mascot { right: 4%; width: 96px; bottom: calc(100% - 50px); }
   .lights { gap: 5px; }
   .lights i { width: 7px; height: 7px; }
   .demo-title { max-width: calc(100% - 132px); font-size: 10px; }

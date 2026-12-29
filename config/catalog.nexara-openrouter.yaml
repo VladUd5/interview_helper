@@ -1,0 +1,150 @@
+# Beta VPS: Nexara Realtime (80 ms) speech + OpenRouter top-10 text & 5 vision models.
+defaults:
+  speech: nexara-realtime
+  text: claude-sonnet
+  vision: vision-gemini-flash
+  fast: gpt-oss-120b
+models:
+  - key: nexara-realtime
+    kind: speech
+    provider: nexara
+    model: nexara-realtime
+    title: Nexara Realtime · 80 ms
+    features: [realtime, two-lanes, fixed-delay-80ms]
+
+  # Text models (DAG fallbacks, no cycles)
+  - key: gpt-oss-120b
+    kind: text
+    provider: openrouter
+    model: openai/gpt-oss-120b
+    title: GPT-OSS 120B (быстрая)
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 8000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: claude-sonnet
+    kind: text
+    provider: openrouter
+    model: anthropic/claude-sonnet-5.6
+    title: Claude Sonnet 5.6
+    features: [streaming]
+    reasoning: low
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: gpt-sol
+    kind: text
+    provider: openrouter
+    model: openai/gpt-6-sol
+    title: GPT-6 Sol
+    features: [streaming]
+    reasoning: low
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: gpt-41-mini
+    kind: text
+    provider: openrouter
+    model: openai/gpt-4.1-mini
+    title: GPT-4.1 Mini
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: deepseek-flash
+    kind: text
+    provider: openrouter
+    model: deepseek/deepseek-v4.1-flash
+    title: DeepSeek Flash
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: qwen-flash
+    kind: text
+    provider: openrouter
+    model: qwen/qwen3.8-omni-flash
+    title: Qwen 3.8 Omni Flash
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: grok-fast
+    kind: text
+    provider: openrouter
+    model: x-ai/grok-4.3
+    title: Grok Fast
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [claude-haiku, gpt-luna]
+  - key: claude-haiku
+    kind: text
+    provider: openrouter
+    model: anthropic/claude-haiku-5.5
+    title: Claude Haiku 5.5
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [gpt-luna, gemini-flash]
+  - key: gpt-luna
+    kind: text
+    provider: openrouter
+    model: openai/gpt-6-luna
+    title: GPT-6 Luna
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [gemini-flash]
+  - key: gemini-flash
+    kind: text
+    provider: openrouter
+    model: google/gemini-3.8-flash
+    title: Gemini Flash
+    features: [streaming]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+
+  # Vision models (DAG fallbacks, no cycles)
+  - key: vision-gemini-flash
+    kind: vision
+    provider: openrouter
+    model: google/gemini-3.8-flash
+    title: Gemini Flash (скриншоты)
+    features: [streaming, vision]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [vision-gpt-luna, vision-claude-haiku]
+  - key: vision-claude-sonnet
+    kind: vision
+    provider: openrouter
+    model: anthropic/claude-sonnet-5.6
+    title: Claude Sonnet 5.6 (скриншоты)
+    features: [streaming, vision]
+    reasoning: low
+    firstTokenDeadlineMs: 12000
+    fallbacks: [vision-gpt-luna, vision-claude-haiku]
+  - key: vision-gpt-sol
+    kind: vision
+    provider: openrouter
+    model: openai/gpt-6-sol
+    title: GPT-6 Sol (скриншоты)
+    features: [streaming, vision]
+    reasoning: low
+    firstTokenDeadlineMs: 12000
+    fallbacks: [vision-gpt-luna, vision-claude-haiku]
+  - key: vision-gpt-luna
+    kind: vision
+    provider: openrouter
+    model: openai/gpt-6-luna
+    title: GPT-6 Luna (скриншоты)
+    features: [streaming, vision]
+    reasoning: off
+    firstTokenDeadlineMs: 10000
+    fallbacks: [vision-claude-haiku]
+  - key: vision-claude-haiku
+    kind: vision
+    provider: openrouter
+    model: anthropic/claude-haiku-5.5
+    title: Claude Haiku 5.5 (скриншоты)
+    features: [streaming, vision]
+    reasoning: off
+    firstTokenDeadlineMs: 10000

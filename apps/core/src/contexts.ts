@@ -147,3 +147,32 @@ export async function setActiveContext(db: Db, userId: string, raw: { text: stri
 export async function clearContext(db: Db, userId: string): Promise<void> {
   await tx(db, userId, async (client) => client.query("update contexts set text = '', terms = '{}', updated_at = now() where user_id = $1 and active", [userId]));
 }
+
+export async function upsertLocalContext(db: Db, userId: string, input: { title: string; text: string }): Promise<ContextDto> {
+  const title = titleValue(input.title);
+  const text = contextText(input.text);
+  return tx(db, userId, async (client) => {
+    await client.query('update contexts set active = false where user_id = $1 and active', [userId]);
+    const { rows: existingLocal } = await client.query<{ id: string }>(
+      `select id from contexts where user_id = $1 and fields->>'source' = 'local' order by updated_at desc, id limit 1`,
+      [userId],
+    );
+    if (existingLocal[0]) {
+      const { rows } = await client.query<{ id: string; fields: Record<string, unknown>; text: string; terms: string[]; active: boolean; updated_at: Date }>(
+        `update contexts set fields = jsonb_build_object('title', $3::text, 'source', 'local'), text = $4, terms = '{}', active = true, updated_at = now()
+         where id = $1 and user_id = $2 returning id, fields, text, terms, active, updated_at`,
+        [existingLocal[0].id, userId, title, text],
+      );
+      return dto(rows[0]!);
+    }
+    const { rows: existing } = await client.query<{ n: string }>('select count(*)::text as n from contexts where user_id = $1', [userId]);
+    if (Number(existing[0]?.n ?? 0) >= MAX_CONTEXTS) throw new CoreError('not_resumable', 'Достигнут лимит контекстов');
+    const { rows } = await client.query<{ id: string; fields: Record<string, unknown>; text: string; terms: string[]; active: boolean; updated_at: Date }>(
+      `insert into contexts (id, user_id, active, text, terms, fields)
+       values ($1, $2, true, $3, '{}', jsonb_build_object('title', $4::text, 'source', 'local'))
+       returning id, fields, text, terms, active, updated_at`,
+      [randomUUID(), userId, text, title],
+    );
+    return dto(rows[0]!);
+  });
+}

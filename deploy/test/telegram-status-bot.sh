@@ -97,5 +97,68 @@ server_txt = mod.format_server(snap)
 assert "🟢 review-worker: running" in server_txt
 assert "TLS: 62 дн." in server_txt
 
+# 4. Unknown status renders neutral dot (never false red) + transport, IP TLS, speechConnections, reviewWorker modelStatus
+assert mod.status_dot("unknown") == "⚪"
+assert mod.status_dot("verified") == "🟢"
+assert mod.status_dot("red") == "🔴"
+
+snap_ext = {
+    **snap,
+    "docker": [
+        *snap["docker"][:-1],
+        {"service": "db", "state": "running", "health": "healthy", "uptime": "2д 1ч", "restarts": 2, "oom_killed": False},
+    ],
+    "host": {**snap["host"], "tls_ip_hours": 115, "swap_used_mb": 12, "swap_total_mb": 1024, "load1": 0.42},
+    "public_status": {
+        "servers": {
+            "speech": {"status": "unknown", "statusLabel": "Недостаточно данных"},
+            "llm": {"status": "unknown", "statusLabel": "Недостаточно данных"},
+        },
+        "models": [
+            {"name": "Nexara Realtime", "kind": "speech", "status": "unknown", "latencyMs": None},
+        ],
+    },
+    "node_metrics": {
+        **snap["node_metrics"],
+        "audioBytesDropped": 0,
+        "speechConnections": {"provider": "nexara", "active": 1, "opened": 3, "closed": 2, "failed": 0, "audioBytesSent": 2048},
+    },
+    "core_metrics": {
+        **snap["core_metrics"],
+        "providerTransport": [
+            {"provider": "openrouter", "rttMs": 32, "stale": False, "ok": True},
+            {"provider": "nexara", "rttMs": 44, "stale": False, "ok": True},
+        ],
+    },
+}
+sum_ext = mod.format_summary(snap_ext)
+assert "🟢 GhostTalk VPS" in sum_ext
+assert "⚪ Недостаточно данных" in sum_ext
+assert "🔴 Недостаточно данных" not in sum_ext
+assert "🔌 Провайдеры: 🟢 openrouter (32 мс) · 🟢 nexara (44 мс)" in sum_ext
+assert "домен 62 дн. · IP 115 ч." in sum_ext
+assert "Рестарты/OOM: db: 2" in sum_ext
+
+mod_ext = mod.format_models(snap_ext)
+assert "Транспорт: 🟢 openrouter (32 мс) · 🟢 nexara (44 мс)" in mod_ext
+assert "⚪ Nexara Realtime [speech] · —" in mod_ext
+
+met_ext = mod.format_metrics(snap_ext)
+assert "STT (nexara): active=1 · opened=3 · failed=0 · audio=2.0 КБ" in met_ext
+
+srv_ext = mod.format_server(snap_ext)
+assert "рестартов: 2" in srv_ext
+assert "TLS IP: 115 ч." in srv_ext
+assert "Load: 0.42" in srv_ext
+assert "Swap: 12/1024 МБ" in srv_ext
+
+snap_bad_rw = {
+    **snap_ext,
+    "core_health": {"ok": True, "reviewWorker": {"online": True, "compatible": True, "modelStatus": "unavailable", "lastError": "auth_error"}},
+}
+sum_bad_rw = mod.format_summary(snap_bad_rw)
+assert "🔴 GhostTalk VPS" in sum_bad_rw
+assert "🔴 модель недоступна (auth_error)" in sum_bad_rw
+
 print("Telegram status bot offline test passed")
 PY

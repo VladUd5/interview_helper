@@ -18,6 +18,7 @@ import { trackCore } from './core/tracked.js';
 import { startProbes, startTransportProbes } from './engine/probes.js';
 import { Outbox } from './engine/outbox.js';
 import { FakeSpeech } from './providers/speech-fake.js';
+import type { NexaraKeyPoolSummary } from './providers/nexara-key-pool.js';
 import { createProviders } from './providers/registry.js';
 import { createMetrics } from './metrics.js';
 import { createSpeechConnections } from './providers/speech-connections.js';
@@ -113,7 +114,18 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   });
   const probes = commercial ? undefined : startProbes({ core, text: providers.text, config: cfg.engine, log,
     allowInference: env.RUN_PAID_LATENCY_PROBES === '1' });
-  const stopTransportProbes = commercial ? undefined : startTransportProbes({ core, text: providers.text, log });
+  const speech = providers.speech as typeof providers.speech & {
+    transportProbe?: () => Promise<{ rttMs: number | null; at: number }>;
+    keyPoolSummary?: () => NexaraKeyPoolSummary | undefined;
+  };
+  const stopTransportProbes = commercial ? undefined : startTransportProbes({
+    core,
+    text: providers.text,
+    log,
+    ...('transportProbe' in speech && typeof speech.transportProbe === 'function'
+      ? { speechProbe: { provider: 'nexara', probe: () => speech.transportProbe!() } }
+      : {}),
+  });
   const verifier = createVerifier(core, Date.now, log, accounts ? async (userId, token, expiresAt) => {
     if (runtimeBearer() !== token) throw new CoreError('access_denied');
     await accounts.verifyToken(userId, token, expiresAt);
@@ -127,7 +139,16 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
   const http = createHttpServer({
     ...(commercial ? { ready: () => ensureMode(true).then(() => true, () => false) } : {}),
     health: () => ({ ok: true, meetings: engine.activeMeetings().length, core: tracked.state(), outbox: outbox.size() }),
-    metrics: () => ({ ...metrics.read({ meetings: engine.activeMeetings().length, lanes: engine.activeLanes(), outbox: outbox.size() }), speechConnections: speechConnections.read() }),
+    metrics: () => {
+      const nexaraKeys = 'keyPoolSummary' in speech && typeof speech.keyPoolSummary === 'function'
+        ? speech.keyPoolSummary()
+        : undefined;
+      return {
+        ...metrics.read({ meetings: engine.activeMeetings().length, lanes: engine.activeLanes(), outbox: outbox.size() }),
+        speechConnections: speechConnections.read(),
+        ...(nexaraKeys ? { nexaraKeys } : {}),
+      };
+    },
   });
   let stopping: Promise<void> | null = null;
 

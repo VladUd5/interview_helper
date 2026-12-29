@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
 import { MemoryCore } from '../../src/core/memory-core.js';
-import { startProbes } from '../../src/engine/probes.js';
+import { startProbes, startTransportProbes } from '../../src/engine/probes.js';
 import { FakeText } from '../../src/providers/text-fake.js';
 
 describe('startProbes', () => {
@@ -111,5 +111,51 @@ describe('startProbes', () => {
     expect(done).toBe(true);
     expect(core.latency.some((s) => s.model === 'fake-backup')).toBe(false); expect(core.latency.length).toBeGreaterThan(0);
     p2.stop();
+  });
+});
+
+describe('startTransportProbes', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('probes enabled openrouter text/vision and nexara speech providers, forwards failures as null, and cleans timers on stop', async () => {
+    vi.useFakeTimers();
+    const baseCore = new MemoryCore();
+    const pushed: { provider: string; rttMs: number | null; at: number }[][] = [];
+    const core = Object.assign(baseCore, {
+      async pushTransportProbes(samples: { provider: string; rttMs: number | null; at: number }[]) {
+        pushed.push(samples);
+      },
+    });
+    vi.spyOn(core, 'catalog').mockResolvedValue([
+      { key: 'nexara-realtime', kind: 'speech', title: 'Nexara', provider: 'nexara', model: 'nexara-realtime', reasoning: 'off', firstTokenDeadlineMs: 1000, medianFirstTokenMs: null, features: ['streaming'], fallbacks: [], enabled: true },
+      { key: 'gpt-oss-120b', kind: 'text', title: 'GPT-OSS', provider: 'openrouter', model: 'openai/gpt-oss-120b', reasoning: 'off', firstTokenDeadlineMs: 1000, medianFirstTokenMs: null, features: ['streaming'], fallbacks: [], enabled: true },
+      { key: 'vision-gemini', kind: 'vision', title: 'Gemini', provider: 'openrouter', model: 'google/gemini-3.8-flash', reasoning: 'off', firstTokenDeadlineMs: 1000, medianFirstTokenMs: null, features: ['streaming', 'vision'], fallbacks: [], enabled: true },
+      { key: 'disabled-getapi', kind: 'text', title: 'Disabled', provider: 'getapi', model: 'x', reasoning: 'off', firstTokenDeadlineMs: 1000, medianFirstTokenMs: null, features: ['streaming'], fallbacks: [], enabled: false },
+    ]);
+    const textProbe = vi.fn(async () => ({ rttMs: 32, at: 1_700_000_000_000 }));
+    const speechProbe = vi.fn(async () => ({ rttMs: 44, at: 1_700_000_000_001 }));
+    const stop = startTransportProbes({
+      core,
+      text: () => ({ stream: () => { throw new Error('unused'); }, warm: async () => {}, transportProbe: textProbe }),
+      log: pino({ level: 'silent' }),
+      speechProbe: { provider: 'nexara', probe: speechProbe },
+    });
+
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(textProbe).toHaveBeenCalledTimes(1);
+    expect(speechProbe).toHaveBeenCalledTimes(1);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toEqual(expect.arrayContaining([
+      { provider: 'openrouter', rttMs: 32, at: 1_700_000_000_000 },
+      { provider: 'nexara', rttMs: 44, at: 1_700_000_000_001 },
+    ]));
+
+    speechProbe.mockRejectedValueOnce(new Error('network down'));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]!.find((s) => s.provider === 'nexara')?.rttMs).toBeNull();
+
+    await stop();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

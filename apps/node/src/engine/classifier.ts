@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { TextModel } from '@ia/shared';
-import type { TextProviders } from '../providers/text.js';
+import type { TextProviders, TextRequest } from '../providers/text.js';
+import type { MeterText } from './generation.js';
 import type { Prompts } from './prompt.js';
 
 /** Fixed by the design: the check answers one word. */
@@ -13,6 +14,7 @@ const YES = /^\s*(yes|да)/i;
  */
 export async function classify(a: {
   text: string; fast: TextModel; providers: TextProviders; prompts: Prompts; timeoutMs: number; signal?: AbortSignal;
+  meter?: MeterText;
   /** Failures go here with the model key and the error class, never the text. */
   log?: Logger; meetingId?: string;
 }): Promise<boolean> {
@@ -30,10 +32,13 @@ export async function classify(a: {
   });
   const ask = (async (): Promise<boolean> => {
     let answer = '';
-    const stream = a.providers(a.fast.provider).stream({
+    const req: TextRequest = {
       model: a.fast.model, reasoning: 'off', system: a.prompts.classifier,
       messages: [{ role: 'user', parts: [{ type: 'text', text: a.text }] }], maxTokens: CLASSIFIER_MAX_TOKENS, signal: ac.signal,
-    });
+    };
+    const stream = a.meter
+      ? a.meter(a.fast, 'text', req, (r) => a.providers(a.fast.provider).stream(r))
+      : a.providers(a.fast.provider).stream(req);
     for await (const ev of stream) if (ev.type === 'delta') answer += ev.text;
     return YES.test(answer);
   })().catch((err: unknown) => {

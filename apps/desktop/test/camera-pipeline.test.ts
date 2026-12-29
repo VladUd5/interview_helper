@@ -122,20 +122,21 @@ describe("Stage 1: Rust v4l2loopback backend, binary IPC packet & setup script",
     expect(packet[FRAME_PACKET_HEADER_LEN]).toBe(180);
   });
 
-  it("wires camera.rs, Tauri commands, RAII exit cleanup, and Linux setup script", () => {
-    const cameraRs = readDesktopFile("src/camera.rs");
+  it("wires camera module, Tauri commands, RAII exit cleanup, and Linux setup script", () => {
+    const cameraRs = `${readDesktopFile("src/camera/mod.rs")}\n${readDesktopFile("src/camera/linux_v4l2.rs")}`;
     expect(cameraRs).toContain("pub trait FrameSink");
     expect(cameraRs).toContain("V4L2_PIX_FMT_YUV420");
     expect(cameraRs).toContain("V4L2_PIX_FMT_NV12");
     expect(cameraRs).toContain("impl Drop for ActiveSession");
     expect(cameraRs).toContain("libc::O_NONBLOCK");
     expect(cameraRs).toContain("negotiated.pixelformat != expected_fourcc");
-    expect(cameraRs).toContain('card_label=\\"Replika Camera\\"');
+    expect(cameraRs).toContain('card_label=\\"HD USB Camera\\"');
 
     const mainRs = readDesktopFile("src/main.rs");
     expect(mainRs).toContain("mod camera;");
     expect(mainRs).toContain(".manage(camera::Host::new())");
     expect(mainRs).toContain("camera_status");
+    expect(mainRs).toContain("camera_setup");
     expect(mainRs).toContain("camera_start");
     expect(mainRs).toContain("camera_push_frame");
     expect(mainRs).toContain("camera_stop");
@@ -144,6 +145,8 @@ describe("Stage 1: Rust v4l2loopback backend, binary IPC packet & setup script",
     const script = readDesktopFile("packaging/setup-v4l2loopback.sh");
     expect(script).toContain("/etc/modules-load.d/replika-v4l2loopback.conf");
     expect(script).toContain("/etc/modprobe.d/replika-v4l2loopback.conf");
+    expect(script).toContain("/etc/udev/rules.d/70-replika-camera.rules");
+    expect(script).toContain('TAG+="uaccess"');
     expect(script).toContain("exclusive_caps=1");
     expect(script).toContain("if ! modprobe -r v4l2loopback; then");
   });

@@ -250,6 +250,30 @@ export function mountHistoryReview(root: HTMLElement, meetingId: string, api: Re
     progressLine.hidden = !text;
   }
 
+  function appendFormattedInline(target: HTMLElement, text: string): void {
+    const tokenRe = /\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*/g;
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > last) target.append(document.createTextNode(text.slice(last, match.index)));
+      if (match[1] !== undefined) {
+        const el = document.createElement("strong");
+        el.textContent = match[1];
+        target.append(el);
+      } else if (match[2] !== undefined) {
+        const el = document.createElement("code");
+        el.textContent = match[2];
+        target.append(el);
+      } else if (match[3] !== undefined) {
+        const el = document.createElement("em");
+        el.textContent = match[3];
+        target.append(el);
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < text.length) target.append(document.createTextNode(text.slice(last)));
+  }
+
   function renderFindings(result: Extract<HistoryReview, { state: "ready" | "partial" }>): void {
     if (result.meetingId !== meetingId || (result.reviewVersion !== 1 && result.reviewVersion !== 2)) {
       throw new Error("Unsupported review");
@@ -259,7 +283,7 @@ export function mountHistoryReview(root: HTMLElement, meetingId: string, api: Re
       const category = document.createElement("strong");
       category.textContent = kinds[item.kind];
       const text = document.createElement("p");
-      text.textContent = item.text;
+      appendFormattedInline(text, item.text);
       row.append(category, text, buildEvidenceList(item.evidence));
       items.append(row);
     }
@@ -282,7 +306,7 @@ export function mountHistoryReview(root: HTMLElement, meetingId: string, api: Re
       const heading = document.createElement("strong");
       heading.textContent = `${questionStatusLabels[entry.status]} · ${entry.question}`;
       const summary = document.createElement("p");
-      summary.textContent = entry.summary;
+      appendFormattedInline(summary, entry.summary);
       row.append(heading, summary, buildEvidenceList(entry.evidence));
       return row;
     }));
@@ -292,7 +316,7 @@ export function mountHistoryReview(root: HTMLElement, meetingId: string, api: Re
       const heading = document.createElement("strong");
       heading.textContent = entry.topic;
       const detail = document.createElement("p");
-      detail.textContent = entry.gap;
+      appendFormattedInline(detail, entry.gap);
       row.append(heading, detail, buildEvidenceList(entry.evidence));
       return row;
     }));
@@ -302,7 +326,7 @@ export function mountHistoryReview(root: HTMLElement, meetingId: string, api: Re
       const heading = document.createElement("strong");
       heading.textContent = `${entry.topic} · ${priorityLabels[entry.priority]}`;
       const rec = document.createElement("p");
-      rec.textContent = entry.recommendation;
+      appendFormattedInline(rec, entry.recommendation);
       row.append(heading, rec, buildEvidenceList(entry.evidence));
       return row;
     }));

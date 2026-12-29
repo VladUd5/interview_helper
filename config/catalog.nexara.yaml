@@ -4,7 +4,7 @@ defaults:
   speech: nexara-realtime
   text: getapi-claude-sonnet-55
   vision: getapi-vision-claude-sonnet-55
-  fast: getapi-claude-sonnet-55
+  fast: getapi-gpt-luna
 models:
   - key: nexara-realtime
     kind: speech
@@ -18,7 +18,7 @@ models:
     model: claude-sonnet-5-5
     title: Claude Sonnet 5.5 · GetAPI
     features: [streaming]
-    reasoning: off
+    reasoning: low
     firstTokenDeadlineMs: 10000
     fallbacks: [getapi-claude-opus-55, getapi-gpt-luna]
   - key: getapi-claude-opus-55

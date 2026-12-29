@@ -93,6 +93,19 @@ const page = `<!doctype html>
       <div id="model-latency-list" class="status-strip-grid" aria-live="polite"></div>
     </section>
     <div id="model-forms"></div>
+    <section id="account-password-section" aria-labelledby="account-password-heading">
+      <h2 id="account-password-heading">Пароль для входа в приложение</h2>
+      <p id="account-password-status" role="status">Проверяем статус пароля…</p>
+      <p>Пароль позволяет входить в десктопное приложение без кода из письма. Смена или удаление пароля отзывает активные сессии на других устройствах и требует недавнего входа в кабинет по коду.</p>
+      <form id="account-password-form">
+        <label for="account-password-input">Новый пароль — от 12 до 128 символов</label>
+        <input id="account-password-input" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+        <div class="actions">
+          <button id="account-password-save" type="submit">Сохранить пароль</button>
+          <button id="account-password-delete" type="button" class="secondary" hidden>Удалить пароль</button>
+        </div>
+      </form>
+    </section>
   </section>
   <section id="documents" hidden>
     <button id="documents-back" type="button" class="secondary">К списку встреч</button>

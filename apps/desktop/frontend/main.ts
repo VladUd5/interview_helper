@@ -4,7 +4,7 @@ import { bindFocusGuide, closeActiveFocusGuide, maybeAutoOpenFocusGuide } from "
 import { copySelected, protectionReport, speak } from "./onboarding.js";
 import { mountHistoryReview, type HistoryReview, type ReviewHandle, type ReviewSource } from "./history-review.js";
 
-type Privacy = { status: "checking" | "verified" | "unsupported" | "lost" | "visible"; generation: number };
+type Privacy = { status: "checking" | "verified" | "unsupported" | "lost" | "visible"; generation: number; reason?: string };
 type AccountAccess = { mode: "beta" | "commercial"; policyVersion: string | null; consentRequired: boolean };
 type Usage = "live_seconds" | "practice_turns" | "review_jobs" | "document_count" | "text_requests" | "vision_requests" | "embedding_requests";
 type Billing = { mode: "beta" | "commercial"; billingEnabled: boolean;
@@ -12,13 +12,18 @@ type Billing = { mode: "beta" | "commercial"; billingEnabled: boolean;
 type Goal = { id: string; title: string; stage: string; contextId: string | null };
 type PreflightIntent = "start" | "resume" | "capture" | "policy";
 type Preflight = { permittedUse: true; version: string | null; goalId?: string };
-type InputState = { clickThrough: boolean; clickThroughAvailable: boolean; modeShortcut: string; clickThroughShortcut: string; modeShortcutRegistered: boolean;
-  clickThroughShortcutRegistered: boolean; hotkeyPrivacy: "unsupported"; reason: string; clickThroughReason: string | null };
+type InputState = { clickThrough: boolean; clickThroughAvailable: boolean; modeShortcut: string; clickThroughShortcut: string; bossKeyShortcut?: string; modeShortcutRegistered: boolean;
+  clickThroughShortcutRegistered: boolean; bossKeyRegistered?: boolean; hotkeyPrivacy: "unsupported"; reason: string; clickThroughReason: string | null };
 type WindowMode = { expanded: boolean; revision: number };
 type Context = { title: string | null; revision: string };
 type ContextChoice = { id: string; title: string; active: boolean };
 type ContextPicker = { context: Context; contexts: ContextChoice[] };
 type ModelKind = "speech" | "text" | "vision";
+type ModelSlot = ModelKind | "fast";
+type UserReasoningEffort = "off" | "low" | "medium";
+type ReasoningSlot = "fast" | "text" | "vision";
+const LOCAL_FILE_CONTEXT_VALUE = "__local_file__";
+const MAX_LOCAL_CONTEXT_CHARS = 20_000;
 type LatencyMetric = {
   lastMs: number | null; p50Ms: number | null; p95Ms: number | null; sampleCount: number;
   measuredAt: string | null; source: "live-traffic" | "live-benchmark" | "transport-probe" | "offline-fixture";
@@ -28,12 +33,15 @@ type ModelReconciliationNotice = {
   kind: ModelKind; previousKey: string; fallbackKey: string | null; reason: "disabled" | "missing" | "wrong_kind";
 };
 type ModelProfiles = {
-  choices: Record<ModelKind, string | null>;
-  defaults: Record<ModelKind, string | null>;
+  dualAnswer?: boolean;
+  choices: Record<ModelKind, string | null> & { fast?: string | null };
+  reasoningChoices?: Partial<Record<ReasoningSlot, UserReasoningEffort | null>>;
+  defaults: Record<ModelKind, string | null> & { fast?: string | null };
   unavailable?: ModelKind[];
   reconciliationNotices?: ModelReconciliationNotice[];
   models: { key: string; kind: ModelKind; title: string; provider: string; reasoning: "off" | "low" | "medium" | "high";
-    enabled?: boolean; features?: string[]; medianFirstTokenMs?: number; fallbacks?: string[] }[];
+    enabled?: boolean; features?: string[]; medianFirstTokenMs?: number; fallbacks?: string[];
+    supportedEfforts?: UserReasoningEffort[]; estimatedTtftMs?: Partial<Record<UserReasoningEffort, number>> }[];
   latency?: { models?: Record<string, { apiRtt?: LatencyMetric | null; ttft?: LatencyMetric | null }>;
     speech?: { connection?: string; firstWord?: LatencyMetric | null; silenceToFinal?: LatencyMetric | null };
     updatedAt?: string | null };
@@ -58,7 +66,15 @@ type TimelineEvent = Materials & {
 };
 type Detail = { meeting: Summary; events: TimelineEvent[]; nextCursor: string | null };
 type Track = "microphone" | "system";
-type Source = { id: string; label: string };
+type Source = { id: string; label: string; isDefault?: boolean; isVirtual?: boolean };
+type AudioTrackMode = "off" | "local-preview" | "streaming";
+type AudioTrackStateEvent = {
+  track: Track; mode: AudioTrackMode; selectedDeviceId: string; resolvedDeviceId?: string | null;
+  suspended: boolean; fallbackActive: boolean; lastError?: string | null;
+};
+type AudioLevelEvent = {
+  track: Track; rms: number; peak: number; bands: number[]; mode: AudioTrackMode; suspended: boolean;
+};
 type DesktopEvent = Materials & {
   text?: string; kind?: string; track?: Track; lane?: string; message?: string; enabled?: boolean;
   peak?: number;
@@ -72,9 +88,9 @@ type DesktopEvent = Materials & {
   section?: AnswerSectionName; partIndex?: number; sectionOutcome?: string;
 };
 type Preview = { id: number; dataUrl: string | null };
-type Operation = "check-update" | "restore-session" | "browser-login-start" | "browser-login-poll" | "browser-login-cancel" | "password-login" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" |
+type Operation = "check-update" | "restore-session" | "browser-login-start" | "browser-login-poll" | "browser-login-cancel" | "password-login" | "request-code" | "confirm-code" | "sign-out" | "context" | "models" | "models-set" | "dual-answer-set" | "reasoning-set" |
   "history" | "history-detail" | "history-summary" | "history-delete" | "history-turn" | "history-material" | "summarize" |
-  "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" |
+  "history-review" | "history-review-request" | "history-event" | "contexts" | "context-activate" | "context-local" |
   "active" | "start" | "resume" | "ask" | "end" | "audio-sources" | "audio-level" | "audio-start" | "audio-stop" |
   "ask-last" | "ask-image" | "set-auto" | "watch-start" | "watch-stop" |
   "account-access" | "account-consent" | "account-goal" | "billing" | "authorize-capture";
@@ -92,10 +108,10 @@ declare global { interface Window { __TAURI__: Bridge } }
 
 const { core, event } = window.__TAURI__;
 const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const shell = document.querySelector<HTMLElement>(".shell")!;
 const surface = byId("surface");
 const nav = byId("navigation");
 const focusTopbar = byId("focus-topbar");
-const windowActions = byId<HTMLDetailsElement>("window-actions");
 const focusPreferenceKey = "replika.focus.v1";
 const focusShortcuts = [
   { button: "ask-last", label: "last-key", setting: "last-binding", action: "ответить на последний вопрос", digit: "1" },
@@ -105,6 +121,7 @@ type ShortcutModifier = "Shift" | "Alt";
 type FocusShortcut = typeof focusShortcuts[number];
 const focusPreferences = readFocusPreferences();
 let privacy: Privacy = { status: "checking", generation: -1 };
+let hideFromCapture = true;
 let inputState: InputState | undefined;
 let changingInput = false;
 let authenticated = false;
@@ -136,6 +153,7 @@ let modelRefreshTimer: number | undefined;
 let modelRefreshBackoff = 15_000;
 let modelRefreshPending = false;
 let modelRefreshSerial = 0;
+let modelsSavedTimer: number | undefined;
 let active: Active | undefined;
 let liveQuestion = "";
 let liveAnswer = "";
@@ -170,14 +188,31 @@ let view = 0;
 const lifecycleOps = new Map<"start" | "resume" | "end", Record<string, unknown>>();
 const tracks: Track[] = ["microphone", "system"];
 const trackName: Record<Track, string> = { microphone: "Микрофон", system: "Системный звук" };
-let sources: Record<Track, Source[]> = { microphone: [], system: [] };
-let choices: Record<Track, string> = { microphone: "", system: "" };
+const defaultAudioSource: Source = { id: "default", label: "Системное по умолчанию", isDefault: true, isVirtual: true };
+let sources: Record<Track, Source[]> = { microphone: [defaultAudioSource], system: [defaultAudioSource] };
+let choices: Record<Track, string> = { microphone: "default", system: "default" };
 let playing: Record<Track, boolean> = { microphone: false, system: false };
+let audioStreamAttached: Record<Track, boolean> = { microphone: false, system: false };
 let transcript: { track: Track; text: string }[] = [];
+const liveTranscriptDraft: Partial<Record<Track, { text: string; updatedAt: number }>> = {};
 let audioEpoch = 0;
 const audioStatus: Partial<Record<Track, string>> = {};
 const audioLevel: Partial<Record<Track, number>> = {};
 const liveAudioPeak: Partial<Record<Track, number>> = {};
+const WAVE_BARS_PER_CHANNEL = 12;
+const waveTarget: Record<Track, Float32Array> = {
+  microphone: new Float32Array(WAVE_BARS_PER_CHANNEL),
+  system: new Float32Array(WAVE_BARS_PER_CHANNEL),
+};
+const waveCurrent: Record<Track, Float32Array> = {
+  microphone: new Float32Array(WAVE_BARS_PER_CHANNEL),
+  system: new Float32Array(WAVE_BARS_PER_CHANNEL),
+};
+const waveLastUpdate: Record<Track, number> = { microphone: 0, system: 0 };
+let waveRafId: number | undefined;
+let waveElRef: HTMLElement | null = null;
+let waveBarsCache: HTMLElement[] = [];
+const waveLastScale = new Float32Array(WAVE_BARS_PER_CHANNEL * 2);
 const pendingAudio = new Set<Track>();
 const audioLoss = new Set<Track>();
 let preview: Preview | undefined;
@@ -204,6 +239,135 @@ let composingQuestion = false;
 const fitBatchMs = 200;
 const questionIdleMs = 650;
 const fitStepPx = 24;
+const AUTO_SCROLL_THRESHOLD_PX = 24;
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+interface SmartAutoScrollHandle {
+  sync(): void;
+  reset(): void;
+  dispose(): void;
+}
+
+function isTextSelectionAllowed(target: EventTarget | null): boolean {
+  const element = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null;
+  if (!element) return false;
+  if (element.closest("#login-step")) return true;
+  if (element instanceof HTMLTextAreaElement) return true;
+  if (element instanceof HTMLInputElement) {
+    if (!element.readOnly && !NON_TEXT_INPUT_TYPES.has(element.type.toLowerCase())) {
+      return true;
+    }
+    if (element.id === "protection-report" && element.style.userSelect === "text") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createSmartAutoScroll(
+  element: HTMLElement,
+  visibilityContainer: HTMLElement = element,
+): SmartAutoScrollHandle {
+  let following = true;
+  let rafId: number | undefined;
+  let programmaticScroll = false;
+  let programmaticTargetTop = 0;
+  let wasHidden = Boolean(element.hidden || visibilityContainer.hidden);
+  let disposed = false;
+
+  const isHidden = (): boolean => Boolean(element.hidden || visibilityContainer.hidden);
+  const isNearBottom = (): boolean =>
+    element.scrollHeight - element.scrollTop - element.clientHeight <= AUTO_SCROLL_THRESHOLD_PX;
+
+  const onScroll = (): void => {
+    if (disposed) return;
+    if (programmaticScroll) {
+      const matched = Math.abs(element.scrollTop - programmaticTargetTop) <= 1;
+      programmaticScroll = false;
+      if (matched) return;
+    }
+    following = isNearBottom();
+  };
+
+  element.addEventListener("scroll", onScroll, { passive: true });
+
+  const scheduleScroll = (): void => {
+    if (disposed || rafId !== undefined) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined;
+      if (disposed || isHidden() || !following) return;
+      const before = element.scrollTop;
+      element.scrollTop = element.scrollHeight;
+      if (element.scrollTop !== before) {
+        programmaticScroll = true;
+        programmaticTargetTop = element.scrollTop;
+      }
+    });
+  };
+
+  return {
+    sync(): void {
+      if (disposed) return;
+      const hiddenNow = isHidden();
+      if (wasHidden && !hiddenNow) {
+        following = true;
+      }
+      wasHidden = hiddenNow;
+      if (hiddenNow || !following) return;
+      scheduleScroll();
+    },
+    reset(): void {
+      if (disposed) return;
+      following = true;
+      programmaticScroll = false;
+      wasHidden = isHidden();
+      if (rafId !== undefined) {
+        cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== undefined) {
+        cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+      element.removeEventListener("scroll", onScroll);
+    },
+  };
+}
+
+let recentUtteranceAutoScroll: SmartAutoScrollHandle | undefined;
+let liveTranscriptAutoScroll: SmartAutoScrollHandle | undefined;
+
+function disposeTranscriptAutoScroll(): void {
+  recentUtteranceAutoScroll?.dispose();
+  recentUtteranceAutoScroll = undefined;
+  liveTranscriptAutoScroll?.dispose();
+  liveTranscriptAutoScroll = undefined;
+}
+
+function bindTranscriptAutoScroll(): void {
+  disposeTranscriptAutoScroll();
+  recentUtteranceAutoScroll = createSmartAutoScroll(byId("recent-utterance"));
+  liveTranscriptAutoScroll = createSmartAutoScroll(byId("live-transcript"), byId("transcript-panel"));
+}
 
 function disposeActiveReview(): void {
   activeReviewHandle?.dispose();
@@ -234,13 +398,142 @@ function render(template: string): number {
   activeCameraUi?.detach();
   activeCameraUi = undefined;
   stopFocusFit();
+  stopWaveAnimation();
+  disposeTranscriptAutoScroll();
   focusTopbar.replaceChildren();
-  windowActions.open = false;
   const element = byId<HTMLTemplateElement>(`${template}-template`);
   surface.dataset.view = template;
+  shell.dataset.view = template;
   if (template !== "focus") surface.classList.remove("live-focus");
   surface.replaceChildren(element.content.cloneNode(true));
+  document.getSelection()?.removeAllRanges();
   return ++view;
+}
+
+let temporarilyLoweredAlwaysOnTop = false;
+
+function setAlwaysOnTop(enabled: boolean): void {
+  if (enabled && !temporarilyLoweredAlwaysOnTop) return;
+  temporarilyLoweredAlwaysOnTop = !enabled;
+  void core.invoke("set_always_on_top", { enabled }).catch(() => undefined);
+}
+
+function appendInlineMarkdown(target: HTMLElement, text: string): void {
+  const tokenRe = /\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) target.append(document.createTextNode(text.slice(last, match.index)));
+    if (match[1] !== undefined) {
+      const el = document.createElement("strong");
+      el.textContent = match[1];
+      target.append(el);
+    } else if (match[2] !== undefined) {
+      const el = document.createElement("code");
+      el.textContent = match[2];
+      target.append(el);
+    } else if (match[3] !== undefined) {
+      const el = document.createElement("em");
+      el.textContent = match[3];
+      target.append(el);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < text.length) target.append(document.createTextNode(text.slice(last)));
+}
+
+function parseMarkdownTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) return null;
+  const cells = trimmed.slice(1, -1).split("|").map(cell => cell.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const cells = parseMarkdownTableRow(line);
+  return Boolean(cells && cells.every(cell => /^:?-{2,}:?$/.test(cell)));
+}
+
+function renderFormattedSummary(container: HTMLElement, text: string): void {
+  container.replaceChildren();
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let list: HTMLUListElement | HTMLOListElement | null = null;
+  let listTag: "ul" | "ol" | null = null;
+  const closeList = () => { list = null; listTag = null; };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    const headerCells = parseMarkdownTableRow(line);
+    if (headerCells && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]!)) {
+      closeList();
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const cell of headerCells) {
+        const th = document.createElement("th");
+        appendInlineMarkdown(th, cell);
+        headRow.append(th);
+      }
+      thead.append(headRow);
+      table.append(thead);
+      const tbody = document.createElement("tbody");
+      i += 2;
+      while (i < lines.length) {
+        const rowCells = parseMarkdownTableRow(lines[i]!);
+        if (!rowCells) { i -= 1; break; }
+        const tr = document.createElement("tr");
+        for (const cell of rowCells) {
+          const td = document.createElement("td");
+          appendInlineMarkdown(td, cell);
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i += 1;
+      }
+      table.append(tbody);
+      container.append(table);
+      continue;
+    }
+    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (headingMatch) {
+      closeList();
+      const h = document.createElement("h3");
+      appendInlineMarkdown(h, headingMatch[1]!);
+      container.append(h);
+      continue;
+    }
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      if (listTag !== "ul") {
+        list = document.createElement("ul");
+        listTag = "ul";
+        container.append(list);
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, bulletMatch[1]!);
+      list!.append(li);
+      continue;
+    }
+    const orderedMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (orderedMatch) {
+      if (listTag !== "ol") {
+        list = document.createElement("ol");
+        listTag = "ol";
+        container.append(list);
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, orderedMatch[1]!);
+      list!.append(li);
+      continue;
+    }
+    closeList();
+    const p = document.createElement("p");
+    appendInlineMarkdown(p, line);
+    container.append(p);
+  }
 }
 
 function readFocusPreferences() {
@@ -253,7 +546,8 @@ function readFocusPreferences() {
     "shot-binding": stored?.shortcuts?.["shot-binding"] === "Alt" ? "Alt" : "Shift",
   };
   return { ...normalizeAppearance(stored), expanded: stored?.expanded === true,
-    recent: stored?.recent !== false, attachScreenshot: stored?.attachScreenshot === true, shortcuts };
+    recent: stored?.recent !== false, attachScreenshot: stored?.attachScreenshot === true,
+    nonActivating: stored?.nonActivating !== false, shortcuts };
 }
 
 function saveFocusPreferences(): void {
@@ -261,25 +555,91 @@ function saveFocusPreferences(): void {
   catch { /* Keep non-sensitive preferences for this run. */ }
 }
 
+let lastNativeWindowOpacity: number | null = null;
+function syncNativeWindowOpacity(percent: number): void {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  if (lastNativeWindowOpacity === clamped) return;
+  lastNativeWindowOpacity = clamped;
+  void core.invoke("set_window_opacity", { percent: clamped }).catch(() => {
+    if (lastNativeWindowOpacity === clamped) lastNativeWindowOpacity = null;
+  });
+}
+
+let lastNonActivating: boolean | null = null;
+function syncNonActivatingState(forceEditingFocus = false): void {
+  const hasActiveMeeting = Boolean(active?.meeting?.meetingId);
+  const hasOpenDialog = Boolean(
+    document.querySelector("#focus-settings[open], #preflight[open], #previous-turns-dialog[open]"),
+  );
+  const activeEl = document.activeElement;
+  const editingField =
+    forceEditingFocus ||
+    activeEl instanceof HTMLInputElement ||
+    activeEl instanceof HTMLTextAreaElement ||
+    activeEl instanceof HTMLSelectElement;
+  const enabled = hasActiveMeeting && focusPreferences.nonActivating && !hasOpenDialog && !editingField;
+  if (lastNonActivating === enabled) return;
+  const shouldFocusWindow = !enabled && (editingField || hasOpenDialog);
+  lastNonActivating = enabled;
+  if (typeof core?.invoke === "function") {
+    void core.invoke("set_non_activating", { enabled, focusWindow: shouldFocusWindow }).catch(() => {
+      if (lastNonActivating === enabled) lastNonActivating = null;
+    });
+  }
+}
+
 function drawFocusPreferences(): void {
   const layout = focusPreferences.expanded ? "expanded" : "compact";
-  document.documentElement.dataset.theme = focusPreferences.theme;
-  document.documentElement.dataset.focusLayout = layout;
-  document.documentElement.dataset.focusFont = focusPreferences.font;
-  document.documentElement.style.setProperty("--focus-background", `${focusPreferences.background}%`);
-  document.documentElement.style.setProperty("--focus-text-visibility", String(focusPreferences.textVisibility / 100));
-  byId("size").textContent = focusPreferences.expanded ? "Свернуть" : "Развернуть";
+  const root = document.documentElement;
+  if (root.dataset.theme !== focusPreferences.theme) root.dataset.theme = focusPreferences.theme;
+  if (root.dataset.focusLayout !== layout) root.dataset.focusLayout = layout;
+  if (root.dataset.focusFont !== focusPreferences.font) root.dataset.focusFont = focusPreferences.font;
+  const bgValue = `${focusPreferences.background}%`;
+  syncNativeWindowOpacity(focusPreferences.background);
+  const textVisValue = String(focusPreferences.textVisibility / 100);
+  if (surface.style.getPropertyValue("--focus-text-visibility") !== textVisValue) {
+    surface.style.setProperty("--focus-text-visibility", textVisValue);
+  }
+  const sizeButton = document.getElementById("size");
+  const sizeLabel = focusPreferences.expanded ? "Свернуть" : "Развернуть";
+  if (sizeButton && sizeButton.textContent !== sizeLabel) sizeButton.textContent = sizeLabel;
   if (!document.getElementById("focus-settings")) return;
-  byId<HTMLSelectElement>("focus-layout").value = layout;
-  byId<HTMLSelectElement>("appearance-theme").value = focusPreferences.theme;
-  byId<HTMLSelectElement>("focus-font").value = focusPreferences.font;
-  byId<HTMLInputElement>("focus-background").value = String(focusPreferences.background);
-  byId<HTMLInputElement>("focus-text-visibility").value = String(focusPreferences.textVisibility);
-  byId<HTMLOutputElement>("focus-background-value").value = `${focusPreferences.background}%`;
-  byId<HTMLOutputElement>("focus-text-visibility-value").value = `${focusPreferences.textVisibility}%`;
-  byId<HTMLInputElement>("focus-recent").checked = focusPreferences.recent;
-  byId<HTMLInputElement>("attach-screenshot").checked = focusPreferences.attachScreenshot;
-  byId("transcript-panel").hidden = !focusPreferences.expanded;
+  const layoutSelect = byId<HTMLSelectElement>("focus-layout");
+  if (layoutSelect.value !== layout) layoutSelect.value = layout;
+  const privacyModeSelect = document.getElementById("window-privacy-mode") as HTMLSelectElement | null;
+  const privacyModeValue = hideFromCapture ? "hidden" : "visible";
+  if (privacyModeSelect && privacyModeSelect.value !== privacyModeValue) privacyModeSelect.value = privacyModeValue;
+  const themeSelect = byId<HTMLSelectElement>("appearance-theme");
+  if (themeSelect.value !== focusPreferences.theme) themeSelect.value = focusPreferences.theme;
+  const fontSelect = byId<HTMLSelectElement>("focus-font");
+  if (fontSelect.value !== focusPreferences.font) fontSelect.value = focusPreferences.font;
+  const bgInput = byId<HTMLInputElement>("focus-background");
+  const bgStr = String(focusPreferences.background);
+  if (bgInput.value !== bgStr) bgInput.value = bgStr;
+  const textVisInput = byId<HTMLInputElement>("focus-text-visibility");
+  const textVisStr = String(focusPreferences.textVisibility);
+  if (textVisInput.value !== textVisStr) textVisInput.value = textVisStr;
+  const bgOutput = byId<HTMLOutputElement>("focus-background-value");
+  if (bgOutput.value !== bgValue) bgOutput.value = bgValue;
+  const textVisOutput = byId<HTMLOutputElement>("focus-text-visibility-value");
+  const textVisLabel = `${focusPreferences.textVisibility}%`;
+  if (textVisOutput.value !== textVisLabel) textVisOutput.value = textVisLabel;
+  const recentInput = byId<HTMLInputElement>("focus-recent");
+  if (recentInput.checked !== focusPreferences.recent) recentInput.checked = focusPreferences.recent;
+  const attachInput = byId<HTMLInputElement>("attach-screenshot");
+  if (attachInput.checked !== focusPreferences.attachScreenshot) attachInput.checked = focusPreferences.attachScreenshot;
+  const nonActivatingInput = document.getElementById("stealth-non-activating") as HTMLInputElement | null;
+  if (nonActivatingInput && nonActivatingInput.checked !== focusPreferences.nonActivating) {
+    nonActivatingInput.checked = focusPreferences.nonActivating;
+  }
+  const transcriptPanel = byId("transcript-panel");
+  const transcriptHidden = !focusPreferences.expanded;
+  const transcriptBecameVisible = transcriptPanel.hidden && !transcriptHidden;
+  if (transcriptPanel.hidden !== transcriptHidden) transcriptPanel.hidden = transcriptHidden;
+  if (transcriptBecameVisible) {
+    liveTranscriptAutoScroll?.reset();
+    liveTranscriptAutoScroll?.sync();
+  }
   drawRecentUtterance();
 }
 
@@ -383,7 +743,7 @@ function startFocusFit(): void {
   for (const item of [...chrome, content]) observer.observe(item, { box: "border-box" });
   const dialogObserver = new MutationObserver(onReadingOrDialogChange);
   for (const dialog of dialogs) dialogObserver.observe(dialog, { attributes: true, attributeFilter: ["open"] });
-  scroll.addEventListener("scroll", onReadingOrDialogChange);
+  scroll.addEventListener("scroll", onReadingOrDialogChange, { passive: true });
   document.addEventListener("selectionchange", onReadingOrDialogChange);
   focusFit = { schedule, cancel, dispose: () => {
     disposed = true;
@@ -396,15 +756,20 @@ function startFocusFit(): void {
   } };
 }
 
-function feedback(text: string): void {
+function feedback(text: string, tone: "error" | "info" | "success" = "error"): void {
   const settings = document.querySelector<HTMLDialogElement>("#focus-settings[open]");
   const item = document.getElementById(settings ? "settings-feedback" : "feedback");
-  if (item) item.textContent = text;
+  if (item) {
+    item.textContent = text;
+    if (text) item.dataset.tone = tone;
+    else delete item.dataset.tone;
+  }
 }
 
 class UnconfirmedAnswerError extends Error {}
 
 function failure(error: unknown): { code?: string; message: string } {
+  if (typeof error === "string" && error.trim()) return { message: error.trim() };
   if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
     return { code: "code" in error && typeof error.code === "string" ? error.code : undefined, message: error.message };
   }
@@ -438,6 +803,7 @@ function clearSession(): void {
   modelProfiles = undefined;
   modelsNotice = "";
   active = undefined;
+  syncNonActivatingState();
   liveQuestion = liveAnswer = draft = "";
   clearLiveTelemetry();
   liveSections.clear();
@@ -448,9 +814,9 @@ function clearSession(): void {
   operationEpoch++;
   turnEpoch++;
   lifecycleOps.clear();
-  sources = { microphone: [], system: [] };
-  choices = { microphone: "", system: "" };
-  resetAudio();
+  sources = { microphone: [defaultAudioSource], system: [defaultAudioSource] };
+  choices = { microphone: "default", system: "default" };
+  resetAudio(true);
   forgetPreview();
   resetWatch();
   nav.hidden = true;
@@ -519,6 +885,8 @@ function showNeutral(): void {
   const actions = byId("protection-actions");
   const result = privacy.status === "lost"
     ? ["Защита потеряна", "Защита окна больше не подтверждается", "Я скрыл данные и остановил локальный захват. Проверьте защиту ещё раз или продолжите в видимом окне."]
+    : privacy.status === "unsupported" && privacy.reason === "linux-wayland"
+    ? ["Защита не подтверждена", "Окно не скрыто в Wayland", "Вы работаете в сессии Wayland — этот протокол Linux не позволяет скрыть окно от захвата экрана. Выйдите из системы, нажмите значок шестерёнки на экране входа и выберите сессию X11 / Xorg, чтобы заработали сокрытие окна и сквозные клики."]
     : privacy.status === "unsupported"
     ? ["Защита не подтверждена", "Окно может быть видно", "Я не смог подтвердить, что система исключает окно из захвата. Окно может попасть в запись или демонстрацию экрана."]
     : privacy.status === "visible"
@@ -548,7 +916,6 @@ function showNeutral(): void {
     catch { if (generation === privacy.generation) message.textContent = "Не удалось продолжить. Повторите проверку."; }
     finally { retry.disabled = accept.disabled = false; }
   };
-  title.focus();
 }
 
 async function retryProtection(button: HTMLButtonElement, other?: HTMLButtonElement): Promise<void> {
@@ -596,8 +963,18 @@ function updatePrivacy(next: Privacy): void {
   if (next.generation <= privacy.generation) return;
   privacy = next;
   clearSession();
-  byId("end-meeting").hidden = true;
+  const endMeetingBtn = document.getElementById("end-meeting");
+  if (endMeetingBtn) endMeetingBtn.hidden = true;
   byId("visible-window-warning").hidden = next.status !== "visible";
+  const verifiedBadge = document.getElementById("verified-protection");
+  if (verifiedBadge) verifiedBadge.hidden = next.status !== "verified";
+  const warningRetry = document.getElementById("visible-window-retry") as HTMLButtonElement | null;
+  if (warningRetry) {
+    warningRetry.textContent = hideFromCapture ? "Проверить защиту" : "Включить сокрытие";
+    warningRetry.title = hideFromCapture
+      ? "Окно может попасть в запись или демонстрацию экрана. Нажмите, чтобы проверить защиту."
+      : "Сокрытие экрана отключено в настройках. Нажмите, чтобы включить сокрытие.";
+  }
   showNeutral();
   if (allowsAccount()) {
     void tryRestoreOrLogin(next.generation, next.status === "verified" && Boolean(appVersion));
@@ -625,7 +1002,8 @@ async function tryRestoreOrLogin(generation: number, announceResult: boolean): P
 }
 
 function showLogin(): void {
-  byId("end-meeting").hidden = true;
+  const endMeetingBtn = document.getElementById("end-meeting");
+  if (endMeetingBtn) endMeetingBtn.hidden = true;
   if (surface.dataset.view !== "onboarding") render("onboarding");
   else {
     disposeLogin?.();
@@ -645,52 +1023,84 @@ function showLogin(): void {
   const passwordEmail = byId<HTMLInputElement>("password-email");
   const code = byId<HTMLInputElement>("code");
   const password = byId<HTMLInputElement>("account-password");
-  const title = byId("login-title");
+  const togglePassword = byId<HTMLButtonElement>("toggle-password");
   const description = byId("login-description");
   const emailForm = byId<HTMLFormElement>("email-form");
   const codeForm = byId<HTMLFormElement>("code-form");
   const passwordForm = byId<HTMLFormElement>("password-form");
   const browserWait = byId("browser-login-wait");
+  const browserWaitStatus = byId("browser-wait-status");
+  const browserWaitLabel = byId("browser-wait-label");
+  const browserLinkPanel = byId("browser-link-panel");
   const browserLink = byId<HTMLInputElement>("browser-link");
+  const openBrowserLink = byId<HTMLButtonElement>("open-browser-link");
+  const retryBrowserLogin = byId<HTMLButtonElement>("retry-browser-login");
   const copyLink = byId<HTMLButtonElement>("copy-browser-link");
+  const cancelBrowserButton = byId<HTMLButtonElement>("cancel-browser-login");
   const methods = {
     code: byId<HTMLButtonElement>("code-method"),
     browser: byId<HTMLButtonElement>("browser-login"),
     password: byId<HTMLButtonElement>("password-method"),
   };
-  const controls = ["request-code", "submit-code", "resend-code", "edit-email", "submit-password"];
+  const controls = ["request-code", "submit-code", "resend-code", "edit-email", "submit-password", "password-forgot"];
   let requestedFor = "";
-  let browserAttempt: { id: string; abort: AbortController; linkReady: boolean } | undefined;
+  let browserAttempt: { id: string; abort: AbortController; linkReady: boolean; handoffId?: string } | undefined;
   let submitting = false;
   const isCurrent = () => token === view && generation === privacy.generation;
   const browserArgs = (id: string) => ({ attemptId: id });
+
+  const setPasswordVisible = (visible: boolean): void => {
+    password.type = visible ? "text" : "password";
+    togglePassword.setAttribute("aria-pressed", String(visible));
+    togglePassword.setAttribute("aria-label", visible ? "Скрыть пароль" : "Показать пароль");
+    togglePassword.textContent = visible ? "Скрыть" : "Показать";
+  };
+
+  const resetBrowserUi = (): void => {
+    browserLink.value = "";
+    browserWaitStatus.hidden = true;
+    browserLinkPanel.hidden = true;
+    openBrowserLink.hidden = true;
+    retryBrowserLogin.hidden = true;
+    copyLink.hidden = true;
+    cancelBrowserButton.textContent = "Отменить";
+  };
 
   const cancelBrowser = async (): Promise<void> => {
     const current = browserAttempt;
     browserAttempt = undefined;
     current?.abort.abort();
-    browserLink.value = "";
-    browserWait.hidden = true;
-    copyLink.hidden = true;
+    resetBrowserUi();
+    setAlwaysOnTop(true);
     if (current && generation === privacy.generation) {
-      await call("browser-login-cancel", browserArgs(current.id));
+      await call("browser-login-cancel", browserArgs(current.id)).catch(() => undefined);
     }
   };
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === "Escape" && browserAttempt && !submitting) {
+      event.preventDefault();
+      cancelBrowserButton.click();
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
   disposeLogin = () => {
+    window.removeEventListener("keydown", onKeyDown);
     browserAttempt?.abort.abort();
     browserAttempt = undefined;
+    setAlwaysOnTop(true);
+    setPasswordVisible(false);
     password.value = code.value = browserLink.value = "";
   };
   const setMethod = (method: keyof typeof methods): void => {
     for (const [key, button] of Object.entries(methods)) button.setAttribute("aria-pressed", String(key === method));
+    setPasswordVisible(false);
     code.value = password.value = "";
     emailForm.hidden = method !== "code" || Boolean(requestedFor);
     codeForm.hidden = method !== "code" || !requestedFor;
     passwordForm.hidden = method !== "password";
     browserWait.hidden = method !== "browser";
-    description.textContent = method === "browser" ? "Подтвердите вход в личном кабинете."
-      : method === "password" ? "Используйте пароль, который задали в кабинете."
-      : requestedFor ? `Введите код, отправленный на ${requestedFor}.` : "Получите код на почту вашего аккаунта.";
+    description.textContent = method === "code" && requestedFor ? `Введите код, отправленный на ${requestedFor}.` : "";
+    description.hidden = !description.textContent;
   };
 
   const submit = async (action: () => Promise<void>): Promise<void> => {
@@ -711,40 +1121,27 @@ function showLogin(): void {
     if (!isCurrent()) return;
     browserAttempt?.abort.abort();
     browserAttempt = undefined;
+    setAlwaysOnTop(true);
     authenticated = true;
     showFocus();
     await refreshFocus();
   };
 
-  byId("cancel-browser-login").onclick = () => void submit(async () => {
-    await cancelBrowser();
-    if (!isCurrent()) return;
-    setMethod("code");
-    feedback("Ожидание входа через браузер отменено.");
-    methods.code.focus();
-  });
-  methods.code.onclick = () => void submit(async () => {
-    await cancelBrowser();
-    if (!isCurrent()) return;
-    setMethod("code");
-    (requestedFor ? code : email).focus();
-  });
-  methods.password.onclick = () => void submit(async () => {
-    await cancelBrowser();
-    if (!isCurrent()) return;
-    passwordEmail.value = email.value;
-    setMethod("password");
-    passwordEmail.focus();
-  });
-  methods.browser.onclick = () => {
+  const startBrowserLogin = (): void => {
     if (submitting || browserAttempt) return;
-    const current = { id: crypto.randomUUID(), abort: new AbortController(), linkReady: false };
+    const current: { id: string; abort: AbortController; linkReady: boolean; handoffId?: string } = {
+      id: crypto.randomUUID(),
+      abort: new AbortController(),
+      linkReady: false,
+    };
     browserAttempt = current;
     const stillWaiting = () => isCurrent() && browserAttempt === current && !current.abort.signal.aborted;
     setMethod("browser");
-    byId("browser-link-panel").hidden = true;
-    copyLink.hidden = true;
-    feedback("Создаём ссылку для входа…");
+    resetBrowserUi();
+    browserWaitStatus.hidden = false;
+    browserWaitLabel.textContent = "Создаём ссылку для входа…";
+    cancelBrowserButton.textContent = "Отменить";
+    feedback("");
     void (async () => {
       try {
         const started = await call<{ handoffId: string; expiresInSec: number }>("browser-login-start", browserArgs(current.id));
@@ -752,64 +1149,148 @@ function showLogin(): void {
         const launch = { generation, handoffId: started.handoffId };
         const url = await core.invoke<string>("browser_login_url", launch);
         if (!stillWaiting()) return;
+        current.handoffId = started.handoffId;
         browserLink.value = url;
         current.linkReady = true;
-        byId("browser-link-panel").hidden = copyLink.hidden = false;
+        browserWaitLabel.textContent = "Ожидаем подтверждение в браузере…";
+        browserLinkPanel.hidden = false;
+        openBrowserLink.hidden = false;
+        copyLink.hidden = false;
+        setAlwaysOnTop(false);
         void core.invoke("open_browser_login", launch).catch(() => {
-          if (stillWaiting()) feedback("Не удалось открыть браузер. Скопируйте ссылку и вставьте её вручную.");
+          setAlwaysOnTop(true);
+          if (stillWaiting()) feedback("Не удалось открыть браузер автоматически. Нажмите «Открыть в браузере» или скопируйте ссылку.");
         });
-        feedback("Подтвердите вход в браузере. Если вкладка не открылась, скопируйте ссылку.");
+        feedback("Подтвердите вход в открывшейся вкладке браузера.", "info");
         const deadline = Date.now() + started.expiresInSec * 1000;
+        let transientErrors = 0;
         while (stillWaiting() && Date.now() < deadline) {
           await waitForBrowserPoll(current.abort.signal);
           if (!stillWaiting()) return;
-          const result = await call<{ status: "pending" | "approved" }>("browser-login-poll", browserArgs(current.id));
-          if (!stillWaiting()) return;
-          if (result.status === "approved") {
-            await finish();
-            return;
+          try {
+            const result = await call<{ status: "pending" | "approved" }>("browser-login-poll", browserArgs(current.id));
+            if (!stillWaiting()) return;
+            transientErrors = 0;
+            if (result.status === "approved") {
+              await finish();
+              return;
+            }
+          } catch (pollError) {
+            if (!stillWaiting()) return;
+            const info = failure(pollError);
+            if (info.code === "unavailable" && ++transientErrors <= 3) continue;
+            throw pollError;
           }
         }
         if (stillWaiting()) {
           await cancelBrowser();
           if (!isCurrent()) return;
-          setMethod("code");
+          retryBrowserLogin.hidden = false;
+          cancelBrowserButton.textContent = "Назад";
           feedback("Время ожидания истекло. Запросите новую ссылку.");
         }
       } catch (error) {
         if (!stillWaiting()) return;
         await cancelBrowser().catch(() => undefined);
         if (!isCurrent()) return;
-        setMethod("code");
+        retryBrowserLogin.hidden = false;
+        cancelBrowserButton.textContent = "Назад";
         feedback(failure(error).message);
       }
     })();
+  };
+
+  cancelBrowserButton.onclick = () => void submit(async () => {
+    const wasActive = Boolean(browserAttempt);
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    setMethod("code");
+    if (wasActive) feedback("Ожидание входа через браузер отменено.", "info");
+    methods.code.focus();
+  });
+  methods.code.onclick = () => void submit(async () => {
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    if (!requestedFor && passwordEmail.value.trim() && !email.value.trim()) {
+      email.value = passwordEmail.value.trim();
+    }
+    setMethod("code");
+    (requestedFor ? code : email).focus();
+  });
+  methods.password.onclick = () => void submit(async () => {
+    await cancelBrowser();
+    if (!isCurrent()) return;
+    if (email.value.trim()) passwordEmail.value = email.value.trim();
+    setMethod("password");
+    (passwordEmail.value.trim() ? password : passwordEmail).focus();
+  });
+  methods.browser.onclick = () => startBrowserLogin();
+  retryBrowserLogin.onclick = () => startBrowserLogin();
+  openBrowserLink.onclick = () => {
+    const handoffId = browserAttempt?.handoffId;
+    if (!handoffId) return;
+    setAlwaysOnTop(false);
+    void core.invoke("open_browser_login", { generation, handoffId }).then(() => {
+      if (isCurrent() && browserAttempt?.handoffId === handoffId) {
+        feedback("Открыли страницу подтверждения в браузере.", "info");
+      }
+    }).catch(() => {
+      setAlwaysOnTop(true);
+      if (isCurrent() && browserAttempt?.handoffId === handoffId) {
+        feedback("Не удалось открыть браузер. Скопируйте ссылку и вставьте её вручную.");
+      }
+    });
   };
   copyLink.onclick = async () => {
     if (!browserAttempt?.linkReady) return;
     const current = browserAttempt;
     const copied = await copySelected(browserLink);
     if (isCurrent() && browserAttempt === current) {
-      feedback(copied ? "Ссылка скопирована. Откройте её в браузере." : "Ссылка выделена. Нажмите Ctrl+C для копирования.");
+      feedback(copied ? "Ссылка скопирована. Откройте её в браузере." : "Не удалось скопировать ссылку автоматически.", copied ? "success" : "error");
     }
+  };
+  togglePassword.onclick = () => {
+    setPasswordVisible(password.type === "password");
+    password.focus();
+  };
+  byId("password-forgot").onclick = () => {
+    if (submitting) return;
+    if (!requestedFor && passwordEmail.value.trim()) email.value = passwordEmail.value.trim();
+    setMethod("code");
+    feedback("Введите почту — мы отправим одноразовый код для входа.", "info");
+    (requestedFor ? code : email).focus();
   };
   emailForm.onsubmit = event => {
     event.preventDefault();
+    const address = email.value.trim();
+    email.value = address;
+    if (!address) {
+      feedback("Введите электронную почту.");
+      email.focus();
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      feedback("Введите корректный адрес электронной почты.");
+      email.focus();
+      return;
+    }
     void submit(async () => {
-      const address = email.value.trim();
+      feedback("Отправляем код…", "info");
       await call("request-code", { email: address });
       if (!isCurrent()) return;
       requestedFor = address;
       setMethod("code");
+      feedback("Код отправлен. Проверьте почту и папку «Спам».", "success");
       code.focus();
     });
   };
   byId("resend-code").onclick = () => void submit(async () => {
+    feedback("Отправляем новый код…", "info");
     await call("request-code", { email: requestedFor });
     if (!isCurrent()) return;
     code.value = "";
     code.focus();
-    feedback("Запрошен новый код.");
+    feedback("Новый код отправлен на почту.", "success");
   });
   byId("edit-email").onclick = () => {
     if (submitting) return;
@@ -820,24 +1301,48 @@ function showLogin(): void {
   };
   codeForm.onsubmit = event => {
     event.preventDefault();
+    const value = code.value.trim();
+    if (!value) {
+      feedback("Введите код из письма.");
+      code.focus();
+      return;
+    }
     void submit(async () => {
-      const value = code.value.trim();
       code.value = "";
+      feedback("Проверяем код…", "info");
       await call("confirm-code", { email: requestedFor, code: value });
       await finish();
     });
   };
   passwordForm.onsubmit = event => {
     event.preventDefault();
+    const address = passwordEmail.value.trim();
+    passwordEmail.value = address;
+    const value = password.value;
+    if (!address) {
+      feedback("Введите электронную почту.");
+      passwordEmail.focus();
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      feedback("Введите корректный адрес электронной почты.");
+      passwordEmail.focus();
+      return;
+    }
+    if (!value) {
+      feedback("Введите пароль.");
+      password.focus();
+      return;
+    }
     void submit(async () => {
-      const value = password.value;
       password.value = "";
-      await call("password-login", { email: passwordEmail.value.trim(), password: value });
+      feedback("Выполняем вход…", "info");
+      await call("password-login", { email: address, password: value });
       await finish();
     });
   };
   byId("open-registration").onclick = () => void openCabinet("register");
-  title.focus();
+  document.getSelection()?.removeAllRanges();
 }
 
 function waitForBrowserPoll(signal: AbortSignal): Promise<void> {
@@ -870,18 +1375,24 @@ function drawFocus(): void {
   const picker = byId<HTMLSelectElement>("context-picker");
   picker.replaceChildren(new Option(contextChoices.length ? "Выберите контекст" : "Контекстов пока нет", ""));
   for (const choice of contextChoices) picker.add(new Option(choice.title, choice.id));
+  picker.add(new Option("Выбрать файл с компьютера…", LOCAL_FILE_CONTEXT_VALUE));
   picker.value = contextChoices.find(choice => choice.active)?.id ?? "";
-  picker.disabled = contextBusy || Boolean(active?.meeting) || !contextChoices.length;
+  picker.disabled = contextBusy || Boolean(active?.meeting);
   byId<HTMLButtonElement>("refresh-context-list").disabled = contextBusy;
-  byId("context-list-status").textContent = contextBusy ? "Обновляем контекст…" : contextNotice || (contextChoices.length ? "Выбор применяется к следующим встречам." : "Создайте контекст в кабинете, затем обновите список.");
-  byId("meeting-title").textContent = meeting?.title || "Фокус";
-  byId("models-next-meeting-warning").hidden = !meeting;
+  const contextStatus = byId("context-list-status");
+  contextStatus.textContent = contextBusy ? "Обновляем контекст…" : contextNotice || (contextChoices.length ? "" : "Создайте контекст в кабинете, затем обновите список.");
+  contextStatus.hidden = !contextStatus.textContent;
+  const meetingTitle = byId("meeting-title");
+  meetingTitle.textContent = meeting?.title || "Фокус";
+  meetingTitle.hidden = !meeting;
+  const modelsNextMeetingWarning = document.getElementById("models-next-meeting-warning");
+  if (modelsNextMeetingWarning) modelsNextMeetingWarning.hidden = !meeting;
   byId("verified-protection").hidden = privacy.status !== "verified";
   byId("authorize-capture").hidden = !meeting?.canContinue || captureApprovedFor === meetingKey(meeting);
   drawAccountState();
   drawMeetingModelStatus();
   setStatus("meeting-state", !active ? "Проверяем текущую встречу…"
-    : !meeting ? "Готово к проверке перед встречей"
+    : !meeting ? "Готово к встрече"
     : meeting.canContinue ? "Встреча идёт" : "Встреча активна, но безопасное продолжение недоступно");
   byId("open-meeting-models").hidden = !active || Boolean(meeting);
   byId("start-meeting").hidden = Boolean(!context || !active || meeting);
@@ -892,8 +1403,11 @@ function drawFocus(): void {
   byId("resume-meeting").hidden = !meeting?.canResume || meeting.canContinue;
   byId("replace-meeting").hidden = !meeting || meeting.canContinue || !context;
   byId("open-ended-history").hidden = !lastEndedMeetingId || Boolean(meeting);
-  byId("end-meeting").hidden = !meeting;
-  byId("focus-context").hidden = Boolean(meeting?.canContinue);
+  const endMeetingBtn = document.getElementById("end-meeting");
+  if (endMeetingBtn) endMeetingBtn.hidden = !meeting;
+  const topbarEnd = document.getElementById("topbar-end-meeting");
+  if (topbarEnd) topbarEnd.hidden = !meeting?.canContinue;
+  byId("focus-context").hidden = Boolean(meeting?.canContinue) || contextChoices.length > 0;
   byId("ask-form").hidden = !meeting?.canContinue;
   surface.classList.toggle("live-focus", Boolean(meeting?.canContinue));
   byId("audio-controls").hidden = false;
@@ -943,13 +1457,14 @@ function preserveReadingPosition(): (() => void) | undefined {
 }
 
 function drawAnswerText(element: Element, value: string): void {
-  const text = element.firstChild;
-  if (!(text instanceof Text)) {
-    if (value) element.append(document.createTextNode(value));
-  } else if (text.data !== value) {
-    if (value.startsWith(text.data)) text.appendData(value.slice(text.length));
-    else text.data = value;
+  if (!(element instanceof HTMLElement)) return;
+  if (element.dataset.rawAnswer === value) return;
+  element.dataset.rawAnswer = value;
+  if (!value) {
+    element.replaceChildren();
+    return;
   }
+  renderFormattedSummary(element, value);
 }
 
 function drawLiveAnswer(): void {
@@ -975,15 +1490,6 @@ function drawLiveAnswer(): void {
   materials.hidden = !hasText || !materials.childElementCount;
 }
 
-function drawLiveLatencySummary(): void {
-  const summary = document.getElementById("live-latency-summary");
-  if (!summary) return;
-  const clientRtt = clientNodeRttMs !== undefined ? `${Math.round(clientNodeRttMs)} мс (client-monotonic)` : "нет данных";
-  const q2a = questionEndToAnswerMs !== undefined ? `${Math.round(questionEndToAnswerMs)} мс (client-monotonic)` : "нет данных";
-  const ttft = currentAnswerTTFT !== undefined ? `${Math.round(currentAnswerTTFT)} мс (node-monotonic)` : "нет данных";
-  summary.textContent = `Клиент→Node RTT: ${clientRtt} · Вопрос → первый ответ: ${q2a} · Последний TTFT: ${ttft}`;
-}
-
 function drawMeetingModelStatus(): void {
   const status = document.getElementById("meeting-model-status");
   if (!status) return;
@@ -1003,8 +1509,6 @@ function drawMeetingModelStatus(): void {
   const speed = latestAnswerSpeed !== undefined ? `${Math.round(latestAnswerSpeed)} символов/с` : "";
   status.textContent = [speech, recognized, clientRtt, answer, fallback, timing, endToEnd, speed].filter(Boolean).join(" · ");
   status.hidden = !status.textContent;
-  drawSpeechMeasurements();
-  drawLiveLatencySummary();
 }
 
 function clearPreviousTurns(): void {
@@ -1124,8 +1628,115 @@ function drawPreviousTurn(item: PreviousTurn): void {
   detail.append(materials);
 }
 
+let nextWindowDragId = 0;
+
+function bindWindowDrag(element: HTMLElement): void {
+  let activePointerId: number | null = null;
+  let activeDragId: number | null = null;
+  let customDragging = false;
+  let stepInFlight = false;
+  let stepQueued = false;
+
+  const flushStep = (): void => {
+    if (!customDragging || stepInFlight) return;
+    stepInFlight = true;
+    stepQueued = false;
+    void core.invoke("step_window_drag")
+      .catch(() => undefined)
+      .finally(() => {
+        stepInFlight = false;
+        if (stepQueued && customDragging) {
+          requestAnimationFrame(flushStep);
+        }
+      });
+  };
+
+  const onWindowBlur = (): void => {
+    if (activePointerId !== null) stopDrag();
+  };
+
+  const stopDrag = (): void => {
+    const pid = activePointerId;
+    const dragId = activeDragId;
+    const wasCustom = customDragging;
+    activePointerId = null;
+    activeDragId = null;
+    customDragging = false;
+    stepQueued = false;
+    window.removeEventListener("blur", onWindowBlur);
+    if (pid !== null) {
+      try {
+        if (element.hasPointerCapture(pid)) element.releasePointerCapture(pid);
+      } catch { /* ignore */ }
+    }
+    if (wasCustom && dragId !== null) {
+      void core.invoke("end_window_drag", { dragId }).catch(() => undefined);
+    }
+  };
+
+  element.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, input, select, textarea, a, label, [role='button']")) return;
+    if (activePointerId !== null) stopDrag();
+    const pointerId = event.pointerId;
+    const dragId = ++nextWindowDragId;
+    activePointerId = pointerId;
+    activeDragId = dragId;
+    customDragging = false;
+    window.addEventListener("blur", onWindowBlur);
+    try { element.setPointerCapture(pointerId); } catch { /* ignore */ }
+    void core.invoke<boolean>("begin_window_drag", { dragId })
+      .then((started) => {
+        if (activeDragId !== dragId || activePointerId !== pointerId) {
+          if (started) void core.invoke("end_window_drag", { dragId }).catch(() => undefined);
+          return;
+        }
+        if (started) {
+          customDragging = true;
+        } else {
+          stopDrag();
+          void core.invoke("plugin:window|start_dragging").catch(() => undefined);
+        }
+      })
+      .catch(() => {
+        if (activeDragId === dragId && activePointerId === pointerId) {
+          stopDrag();
+          void core.invoke("plugin:window|start_dragging").catch(() => undefined);
+        }
+      });
+  });
+
+  element.addEventListener("pointermove", (event) => {
+    if (!customDragging || activePointerId !== event.pointerId) return;
+    if ((event.buttons & 1) === 0) {
+      stopDrag();
+      return;
+    }
+    stepQueued = true;
+    if (!stepInFlight) requestAnimationFrame(flushStep);
+  });
+
+  element.addEventListener("pointerup", (event) => {
+    if (activePointerId === event.pointerId) stopDrag();
+  });
+  element.addEventListener("pointercancel", (event) => {
+    if (activePointerId === event.pointerId) stopDrag();
+  });
+  element.addEventListener("lostpointercapture", (event) => {
+    if (activePointerId === event.pointerId) stopDrag();
+  });
+}
+
+function bindDialogDrag(dialog: HTMLDialogElement): void {
+  const heading = dialog.querySelector<HTMLElement>(".settings-heading");
+  if (!heading) return;
+  bindWindowDrag(heading);
+}
+
 function bindPreviousTurns(): void {
   const dialog = byId<HTMLDialogElement>("previous-turns-dialog");
+  bindDialogDrag(dialog);
   const trigger = byId<HTMLButtonElement>("previous-turns");
   trigger.onclick = () => {
     appendPreviousTurns();
@@ -1134,11 +1745,12 @@ function bindPreviousTurns(): void {
     buttons.item(buttons.length - 1)?.click();
     dialog.hidden = false;
     dialog.showModal();
+    syncNonActivatingState();
     list.scrollTop = list.scrollHeight;
   };
   dialog.onclose = () => {
     dialog.hidden = true;
-    refreshCompositor();
+    syncNonActivatingState();
     trigger.focus({ preventScroll: true });
   };
 }
@@ -1256,7 +1868,8 @@ function drawAccountState(): void {
   const commercial = accountAccess?.mode === "commercial";
   const pendingLegal = Boolean(accountAccess?.consentRequired);
   const grant = accountBilling?.entitlements;
-  panel.hidden = Boolean(active?.meeting?.canContinue && !pendingLegal);
+  const needsAttention = pendingLegal || Boolean(accountAvailability) || (commercial && Boolean(accountBilling) && !grant);
+  panel.hidden = Boolean(active?.meeting?.canContinue && !pendingLegal) || !needsAttention;
   byId("review-policy").hidden = !pendingLegal;
   byId("access-billing").hidden = accountAccess?.mode === "beta";
   const expiry = grant ? Date.parse(grant.endsAt) : NaN;
@@ -1336,6 +1949,7 @@ function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
     if (measuring && current()) void call("audio-stop", { track: "microphone" }).catch(() => undefined);
     dialog.close();
     dialog.remove();
+    syncNonActivatingState();
     if (opener.isConnected && !opener.hidden) opener.focus();
   };
   disposePreflight = close;
@@ -1364,7 +1978,8 @@ function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
     feedback.textContent = "Говорите в микрофон. Проверяем только локальный уровень…";
     update();
     try {
-      const level = await call<{ peak: number }>("audio-level", { track: "microphone", sourceId });
+      const level = await core.invoke<{ rms: number; peak: number }>("audio_check_level", { track: "microphone", deviceId: sourceId })
+        .catch(() => call<{ peak: number }>("audio-level", { track: "microphone", sourceId }));
       if (!current()) return;
       choices.microphone = sourceId;
       meter.value = level.peak;
@@ -1419,7 +2034,8 @@ function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
       byId("preflight-mic-status").textContent = "Ищем доступные входы…";
       byId("preflight-system-status").textContent = "Ищем доступные выходы…";
       const [backend, catalog, devices, billing, nextGoal] = await Promise.allSettled([
-        readActive(), call<ModelProfiles>("models"), call<Record<Track, Source[]>>("audio-sources"),
+        readActive(), call<ModelProfiles>("models"),
+        core.invoke<Record<Track, Source[]>>("audio_list_devices").catch(() => call<Record<Track, Source[]>>("audio-sources")),
         inspected.mode === "commercial" ? call<Billing>("billing") : undefined,
         intent === "start" ? call<{ goal: Goal | null }>("account-goal")
           .catch(error => { if (failure(error).code !== "not_found") throw error; return { goal: null }; }) : undefined,
@@ -1442,7 +2058,8 @@ function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
       const system = devices.status === "fulfilled" ? devices.value?.system ?? [] : [];
       mic.replaceChildren(new Option("Выберите вход", ""), ...microphones.map(source => new Option(source.label, source.id)));
       if (microphones.some(source => source.id === choices.microphone)) mic.value = choices.microphone;
-      else if (microphones.length === 1) mic.value = microphones[0].id;
+      else if (microphones.some(source => source.id === "default")) mic.value = "default";
+      else if (microphones.length >= 1) mic.value = microphones[0].id;
       mic.disabled = !microphones.length;
       byId("preflight-mic-status").textContent = microphones.length ? "Доступен для локальной проверки"
         : "Нет доступных входов. Можно продолжить без микрофона.";
@@ -1512,13 +2129,43 @@ function openPreflight(intent: PreflightIntent, opener: HTMLButtonElement,
   };
 
   dialog.showModal();
+  syncNonActivatingState();
   void inspect();
+}
+
+function runWithOptionalPreflight(
+  intent: Exclude<PreflightIntent, "policy">,
+  opener: HTMLButtonElement,
+  submit: (value: Preflight) => Promise<void>,
+): void {
+  if (busy || !authenticated || !allowsAccount()) return;
+  if (accountAccess?.consentRequired === true) {
+    openPreflight(intent, opener, submit);
+    return;
+  }
+  void (async () => {
+    let needsPreflight = false;
+    await run(async () => {
+      const access = accountAccess ?? validateAccess(await call<AccountAccess>("account-access"));
+      accountAccess = access;
+      if (access.consentRequired) {
+        needsPreflight = true;
+        return;
+      }
+      await submit({ permittedUse: true, version: access.policyVersion });
+    });
+    if (needsPreflight && authenticated && allowsAccount()) {
+      drawAccountState();
+      openPreflight(intent, opener, submit);
+    }
+  })();
 }
 
 function showFocus(): void {
   const token = render("focus");
   focusTopbar.append(surface.querySelector(".focus-toolbar")!);
   select("focus");
+  bindTranscriptAutoScroll();
   drawFocus();
   drawLiveMaterials();
   const input = byId<HTMLTextAreaElement>("question");
@@ -1544,13 +2191,17 @@ function showFocus(): void {
     focusFit?.cancel();
     focusFit?.schedule();
   };
-  input.oninput = () => { markEdit(); draft = input.value; draftRevision++; };
+  const resizeQuestion = () => {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 96)}px`;
+  };
+  input.oninput = () => { markEdit(); draft = input.value; draftRevision++; resizeQuestion(); };
   input.addEventListener("compositionstart", () => { composingQuestion = true; focusFit?.cancel(); });
   input.addEventListener("compositionend", () => { composingQuestion = false; markEdit(); });
   input.onblur = () => { composingQuestion = false; focusFit?.schedule(); };
   input.onkeydown = (event) => {
     markEdit();
-    if (event.ctrlKey && event.key === "Enter" && !event.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       input.form?.requestSubmit();
     }
@@ -1558,14 +2209,10 @@ function showFocus(): void {
   startFocusFit();
   byId("refresh-context").onclick = () => void run(refreshFocus);
   byId("refresh-context-list").onclick = () => void run(loadContextChoices);
-  byId("open-cabinet").onclick = () => void run(async () => {
-    try { await core.invoke("open_cabinet", { section: "settings" }); }
-    catch { feedback("Не удалось открыть кабинет. Проверьте адрес ядра и доступность браузера."); }
-  });
   byId("open-cabinet-documents").onclick = () => void run(() => openCabinet("documents"));
-  byId("open-cabinet-history").onclick = () => void run(() => openCabinet("history"));
   for (const section of ["practice", "privacy", "billing"] as const) {
-    byId(`open-cabinet-${section}`).onclick = () => void openCabinet(section);
+    const openBtn = document.getElementById(`open-cabinet-${section}`);
+    if (openBtn) openBtn.onclick = () => void openCabinet(section);
     byId(`access-${section}`).onclick = () => void openCabinet(section);
   }
   byId("access-refresh").onclick = () => {
@@ -1574,8 +2221,30 @@ function showFocus(): void {
   };
   byId("review-policy").onclick = event => openPreflight("policy", event.currentTarget as HTMLButtonElement, async () => refreshFocus());
   byId<HTMLSelectElement>("context-picker").onchange = event => {
-    const id = (event.currentTarget as HTMLSelectElement).value;
+    const select = event.currentTarget as HTMLSelectElement;
+    const id = select.value;
+    if (id === LOCAL_FILE_CONTEXT_VALUE) {
+      select.value = contextChoices.find(choice => choice.active)?.id ?? "";
+      const fileInput = byId<HTMLInputElement>("local-context-file");
+      fileInput.value = "";
+      fileInput.click();
+      return;
+    }
     if (id) void run(() => activateContext(id));
+  };
+  byId<HTMLInputElement>("local-context-file").onchange = event => {
+    const inputEl = event.currentTarget as HTMLInputElement;
+    const file = inputEl.files?.[0];
+    inputEl.value = "";
+    if (!file) return;
+    void run(async () => {
+      const maxReadBytes = MAX_LOCAL_CONTEXT_CHARS * 4 + 1024;
+      const raw = (await file.slice(0, maxReadBytes).text()).replace(/\0/g, "");
+      const truncated = file.size > maxReadBytes || raw.length > MAX_LOCAL_CONTEXT_CHARS;
+      const textContent = truncated ? raw.slice(0, MAX_LOCAL_CONTEXT_CHARS) : raw;
+      const title = file.name.trim().slice(0, 200) || "Локальный файл";
+      await uploadLocalContext(title, textContent, truncated);
+    });
   };
   byId("open-ended-history").onclick = () => {
     const meetingId = lastEndedMeetingId;
@@ -1587,8 +2256,8 @@ function showFocus(): void {
     showLogin();
     if (result?.serverRevoked === false) feedback("Локальный вход завершён. Сервер не подтвердил выход; завершите сеанс в кабинете.");
   }, true);
-  byId("start-meeting").onclick = event => openPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight));
-  byId("resume-meeting").onclick = event => openPreflight("resume", event.currentTarget as HTMLButtonElement, async preflight => {
+  byId("start-meeting").onclick = event => runWithOptionalPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight));
+  byId("resume-meeting").onclick = event => runWithOptionalPreflight("resume", event.currentTarget as HTMLButtonElement, async preflight => {
     const resumed = await submitLifecycle("resume", async () => {
       const previous = active?.meeting;
       const current = (await readActive()).meeting;
@@ -1605,14 +2274,18 @@ function showFocus(): void {
     resetWatch();
     forgetPreview();
     await refreshFocus();
+    syncMeetingAudioStreams();
   });
-  byId("authorize-capture").onclick = event => openPreflight("capture", event.currentTarget as HTMLButtonElement, async preflight => {
+  byId("authorize-capture").onclick = event => runWithOptionalPreflight("capture", event.currentTarget as HTMLButtonElement, async preflight => {
     const scope = await commandScope();
     const meeting = await call<Meeting>("authorize-capture", { ...scope, ...preflight });
     if (token !== view || meetingKey(meeting) !== meetingKey(active?.meeting)) return;
     captureApprovedFor = meetingKey(meeting);
     drawFocus();
-    feedback("Захват разрешён. Звуковые каналы по-прежнему выключены.");
+    syncMeetingAudioStreams();
+    feedback(tracks.some(track => playing[track])
+      ? "Захват разрешён. Активные дорожки переведены в режим встречи."
+      : "Захват разрешён. Звуковые каналы можно включить в любой момент.");
   });
   const confirmReplace = byId("replace-confirm");
   byId("replace-meeting").onclick = () => {
@@ -1622,7 +2295,7 @@ function showFocus(): void {
   byId("cancel-replace").onclick = () => { confirmReplace.hidden = true; };
   byId("confirm-replace").onclick = event => {
     const expected = active?.meeting?.meetingId;
-    if (expected) openPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight, expected));
+    if (expected) runWithOptionalPreflight("start", event.currentTarget as HTMLButtonElement, preflight => startMeeting(preflight, expected));
   };
 
   async function startMeeting(preflight: Preflight, replaceExpectedId?: string): Promise<void> {
@@ -1649,6 +2322,7 @@ function showFocus(): void {
     resetWatch();
     forgetPreview();
     await refreshFocus();
+    syncMeetingAudioStreams();
   }
   byId<HTMLFormElement>("ask-form").onsubmit = (event) => {
     event.preventDefault();
@@ -1685,17 +2359,25 @@ function showFocus(): void {
     });
   };
   const confirmEnd = byId("end-confirm");
-  byId("end-meeting").onclick = () => {
-    const actions = document.getElementById("window-actions") as HTMLDetailsElement | null;
-    if (actions) actions.open = false;
+  const requestEndMeeting = () => {
+    const settingsDialog = document.getElementById("focus-settings") as HTMLDialogElement | null;
+    if (settingsDialog?.open) settingsDialog.close();
     if (draft) {
       confirmEnd.hidden = false;
       confirmEnd.scrollIntoView({ block: "nearest" });
     }
     else void run(endMeeting, true);
   };
+  const endMeetingButton = document.getElementById("end-meeting");
+  if (endMeetingButton) endMeetingButton.onclick = requestEndMeeting;
+  const topbarEndButton = document.getElementById("topbar-end-meeting");
+  if (topbarEndButton) topbarEndButton.onclick = requestEndMeeting;
   const clickThroughBtn = document.getElementById("click-through") as HTMLButtonElement | null;
   if (clickThroughBtn) clickThroughBtn.onclick = () => void toggleClickThrough();
+  const menuClickThroughBtn = document.getElementById("menu-click-through") as HTMLButtonElement | null;
+  if (menuClickThroughBtn) menuClickThroughBtn.onclick = () => void toggleClickThrough();
+  const quitBtn = document.getElementById("quit");
+  if (quitBtn) quitBtn.onclick = () => void core.invoke("quit");
   if (inputState) drawInputState(inputState);
   byId("confirm-end").onclick = () => void run(endMeeting, true);
   byId("cancel-end").onclick = () => { confirmEnd.hidden = true; };
@@ -1716,6 +2398,9 @@ function showFocus(): void {
     if (!ended) return;
     lastEndedMeetingId = meetingId;
     active = undefined;
+  syncNonActivatingState();
+    const endBtn = document.getElementById("end-meeting");
+    if (endBtn) endBtn.hidden = true;
     draft = liveAnswer = liveQuestion = "";
     clearLiveTelemetry();
     liveSections.clear();
@@ -1730,8 +2415,12 @@ function showFocus(): void {
 }
 
 async function openCabinet(section: "history" | "documents" | "settings" | "practice" | "privacy" | "billing" | "register"): Promise<void> {
+  setAlwaysOnTop(false);
   try { await core.invoke("open_cabinet", { section }); }
-  catch { feedback("Не удалось открыть раздел кабинета. Проверьте адрес ядра и доступность браузера."); }
+  catch {
+    setAlwaysOnTop(true);
+    feedback("Не удалось открыть раздел кабинета. Проверьте адрес ядра и доступность браузера.");
+  }
 }
 
 function bindToolbarTooltips(): void {
@@ -1779,14 +2468,40 @@ function bindToolbarTooltips(): void {
 
 function bindFocusSettings(): void {
   const dialog = byId<HTMLDialogElement>("focus-settings");
+  bindDialogDrag(dialog);
   activeCameraUi?.detach();
   activeCameraUi = cameraController.attachUi(copySelected);
+  const settingsBody = dialog.querySelector<HTMLElement>(".settings-body");
+  const settingsTabs = [...dialog.querySelectorAll<HTMLButtonElement>("[data-settings-tab]")];
+  const settingsPanels = [...dialog.querySelectorAll<HTMLElement>("[data-settings-panel]")];
+  function selectSettingsTab(tab: "general" | "models" | "camera" | "account"): void {
+    closeAllModelPickers(dialog);
+    for (const btn of settingsTabs) {
+      btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === tab));
+    }
+    for (const panel of settingsPanels) {
+      panel.hidden = panel.dataset.settingsPanel !== tab;
+    }
+    if (settingsBody) settingsBody.scrollTop = 0;
+    dialog.scrollTop = 0;
+    if (tab === "models") {
+      if (modelProfiles) void refreshModelLatency(false);
+      else void loadModelProfiles();
+    }
+  }
+  for (const btn of settingsTabs) {
+    btn.onclick = () => selectSettingsTab((btn.dataset.settingsTab as "general" | "models" | "camera" | "account") ?? "general");
+  }
   function openSettings(section?: HTMLElement): void {
     feedback("");
     byId("settings-feedback").textContent = "";
+    const targetTab = (section?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel as "general" | "models" | "camera" | "account" | undefined) ?? "general";
+    selectSettingsTab(targetTab);
     dialog.hidden = false;
     dialog.showModal();
+    syncNonActivatingState();
     startModelRefresh();
+    if (settingsBody) settingsBody.scrollTop = 0;
     dialog.scrollTop = 0;
     if (section) {
       section.focus({ preventScroll: true });
@@ -1797,18 +2512,76 @@ function bindFocusSettings(): void {
   }
   byId("open-settings").onclick = () => openSettings();
   byId("open-meeting-models").onclick = () => openSettings(byId("models-heading"));
+  let visibilityDirty = false;
+  const flushVisibilitySliders: (() => void)[] = [];
   dialog.addEventListener("close", stopModelRefresh);
   dialog.addEventListener("close", () => {
+    closeAllModelPickers(dialog);
+    if (modelsSavedTimer !== undefined) {
+      window.clearTimeout(modelsSavedTimer);
+      modelsSavedTimer = undefined;
+    }
+    const savedBadge = document.getElementById("models-saved-badge");
+    if (savedBadge) savedBadge.hidden = true;
+    if (visibilityDirty) {
+      for (const flush of flushVisibilitySliders) flush();
+      visibilityDirty = false;
+      saveFocusPreferences();
+    }
     dialog.hidden = true;
-    refreshCompositor();
+    syncNonActivatingState();
   });
-  byId<HTMLButtonElement>("refresh-model-latency").onclick = () => void refreshModelLatency(true);
-  for (const kind of ["speech", "text", "vision"] as const) {
-    byId<HTMLSelectElement>(`${kind}-model`).onchange = () => drawModelSave(kind);
-    byId(`save-${kind}-model`).onclick = () => void saveModelProfile(kind);
+  dialog.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target?.closest(".model-picker")) closeAllModelPickers(dialog);
+  });
+  dialog.addEventListener("keydown", (event) => {
+    const key = event as KeyboardEvent;
+    if (key.key === "Escape") {
+      const openMenu = dialog.querySelector<HTMLElement>(".model-picker-menu:not([hidden])");
+      if (openMenu) {
+        key.preventDefault();
+        key.stopPropagation();
+        const trigger = openMenu.closest(".model-picker")?.querySelector<HTMLButtonElement>(".model-picker-trigger");
+        closeAllModelPickers(dialog);
+        trigger?.focus();
+      }
+    }
+  });
+  dialog.addEventListener("cancel", (event) => {
+    const openMenu = dialog.querySelector<HTMLElement>(".model-picker-menu:not([hidden])");
+    if (openMenu) {
+      event.preventDefault();
+      const trigger = openMenu.closest(".model-picker")?.querySelector<HTMLButtonElement>(".model-picker-trigger");
+      closeAllModelPickers(dialog);
+      trigger?.focus();
+    }
+  });
+  const dualToggle = document.getElementById("dual-answer-toggle") as HTMLInputElement | null;
+  if (dualToggle) {
+    dualToggle.onchange = () => void saveDualAnswer(dualToggle.checked);
   }
-  for (const kind of ["text", "vision"] as const) {
-    byId(`reset-${kind}-model`).onclick = () => void saveModelProfile(kind, true);
+  for (const kind of ["speech", "fast", "text", "vision"] as const) {
+    const select = document.getElementById(`${kind}-model`) as HTMLSelectElement | null;
+    if (select) {
+      select.onchange = () => {
+        void saveModelProfile(kind);
+      };
+    }
+    const picker = dialog.querySelector<HTMLElement>(`.model-picker[data-model-picker="${kind}"]`);
+    const trigger = picker?.querySelector<HTMLButtonElement>(".model-picker-trigger");
+    const menu = picker?.querySelector<HTMLElement>(".model-picker-menu");
+    if (picker && trigger && menu) {
+      trigger.onclick = () => {
+        if (trigger.disabled) return;
+        const willOpen = menu.hidden;
+        closeAllModelPickers(dialog);
+        if (willOpen) {
+          menu.hidden = false;
+          trigger.setAttribute("aria-expanded", "true");
+        }
+      };
+    }
   }
   drawModelProfiles();
   const layout = byId<HTMLSelectElement>("focus-layout");
@@ -1820,15 +2593,59 @@ function bindFocusSettings(): void {
   }
   const theme = byId<HTMLSelectElement>("appearance-theme");
   theme.onchange = () => applyAppearance({ ...focusPreferences, theme: theme.value });
+  const privacyMode = document.getElementById("window-privacy-mode") as HTMLSelectElement | null;
+  if (privacyMode) {
+    privacyMode.onchange = () => {
+      const nextHide = privacyMode.value !== "visible";
+      if (nextHide === hideFromCapture) return;
+      privacyMode.disabled = true;
+      feedback("Сохраняем режим сокрытия и перезапускаем приложение…", "info");
+      void core.invoke("set_window_privacy_mode", { hideFromCapture: nextHide }).catch(error => {
+        privacyMode.value = hideFromCapture ? "hidden" : "visible";
+        privacyMode.disabled = false;
+        feedback(failure(error).message);
+      });
+    };
+  }
   const font = byId<HTMLSelectElement>("focus-font");
   font.onchange = () => applyAppearance({ ...focusPreferences, font: font.value });
   byId("reset-appearance").onclick = () => applyAppearance(DEFAULT_APPEARANCE);
   for (const [id, key] of [["focus-background", "background"], ["focus-text-visibility", "textVisibility"]] as const) {
     const input = byId<HTMLInputElement>(id);
+    const output = byId<HTMLOutputElement>(`${id}-value`);
+    let rafId: number | undefined;
+    const applySlider = (value: number): void => {
+      focusPreferences[key] = value;
+      const label = `${value}%`;
+      if (output.value !== label) output.value = label;
+      if (key === "background") {
+        syncNativeWindowOpacity(value);
+      } else {
+        surface.style.setProperty("--focus-text-visibility", String(value / 100));
+      }
+    };
+    const flush = (): void => {
+      if (rafId !== undefined) {
+        cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+      applySlider(normalizeVisibility(input.valueAsNumber, DEFAULT_APPEARANCE[key]));
+    };
+    flushVisibilitySliders.push(flush);
     input.oninput = () => {
-      focusPreferences[key] = normalizeVisibility(input.valueAsNumber, DEFAULT_APPEARANCE[key]);
+      const value = normalizeVisibility(input.valueAsNumber, DEFAULT_APPEARANCE[key]);
+      focusPreferences[key] = value;
+      visibilityDirty = true;
+      if (rafId !== undefined) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = undefined;
+        applySlider(focusPreferences[key]);
+      });
+    };
+    input.onchange = () => {
+      flush();
+      visibilityDirty = false;
       saveFocusPreferences();
-      drawFocusPreferences();
     };
   }
   const recent = byId<HTMLInputElement>("focus-recent");
@@ -1842,6 +2659,14 @@ function bindFocusSettings(): void {
     focusPreferences.attachScreenshot = attach.checked;
     saveFocusPreferences();
   };
+  const nonActivating = document.getElementById("stealth-non-activating") as HTMLInputElement | null;
+  if (nonActivating) {
+    nonActivating.onchange = () => {
+      focusPreferences.nonActivating = nonActivating.checked;
+      saveFocusPreferences();
+      syncNonActivatingState();
+    };
+  }
   for (const shortcut of focusShortcuts) {
     const select = byId<HTMLSelectElement>(shortcut.setting);
     const update = () => {
@@ -1860,90 +2685,104 @@ function bindFocusSettings(): void {
   drawFocusPreferences();
 }
 
-function drawModelSave(kind: ModelKind): void {
-  const select = byId<HTMLSelectElement>(`${kind}-model`);
-  if (!select) return;
-  const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
-  const selected = modelProfiles?.models.find(model => model.kind === kind && model.key === select.value);
-  const fallbacks = (selected?.fallbacks ?? []).map(key => modelProfiles?.models.find(model => model.key === key)?.title).filter(Boolean);
-  const details = byId(`${kind}-model-status`);
-  const reconciliation = modelProfiles?.reconciliationNotices?.find(item => item.kind === kind);
-  const modelName = (key: string) => modelProfiles?.models.find((model) => model.key === key)?.title ?? key;
-  const choiceStatus = reconciliation
-    ? `Прежний выбор (${modelName(reconciliation.previousKey)}) стал недоступен — для следующей встречи выбран профиль по умолчанию. `
-    : modelProfiles?.unavailable?.includes(kind) ? "Прежний выбор недоступен. " : "";
-  const current = active?.meeting?.[`${kind}Model`] || undefined;
-  const pinned = current ? ` Сейчас: ${modelName(current)}.` : "";
-  const pending = current && effective && current !== effective ? ` Со следующей встречи: ${modelName(effective)}.` : "";
-  details.textContent = modelProfiles ? choiceStatus + (modelProfiles.choices[kind] ? "Настроено в аккаунте." :
-    modelProfiles.defaults[kind] ? "По умолчанию." : "Модель по умолчанию недоступна.")
-    + (selected ? ` Провайдер: ${selected.provider}.` : "")
-    + (kind === "speech" && selected?.features?.includes("fixed-delay-80ms") ? " Конфигурация модели: 80 мс (фиксированная, не измеренная задержка)." : "")
-    + (fallbacks.length ? ` Резерв в каталоге: ${fallbacks.join(", ")}.` : "") + pinned + pending : pinned;
-  details.hidden = !details.textContent;
-  byId<HTMLButtonElement>(`save-${kind}-model`).disabled = modelsBusy || !selected || selected.enabled === false || select.value === effective;
-  if (kind !== "speech") {
-    const reset = byId<HTMLButtonElement>(`reset-${kind}-model`);
-    reset.hidden = !(modelProfiles?.choices[kind] || modelProfiles?.unavailable?.includes(kind));
-    reset.disabled = modelsBusy || modelSavePending || !modelProfiles?.defaults[kind];
+function cleanModelTitle(model: { title: string; provider: string }): string {
+  if (model.provider === "codex-local") return "Codex";
+  return model.title
+    .replace(/\s*[·•]\s*.*$/, "")
+    .replace(/\s*\(скриншоты\)\s*$/i, "")
+    .trim() || model.title.trim();
+}
+
+function resolveModelPingMs(model: ModelProfiles["models"][number]): number | null {
+  const metrics = modelProfiles?.latency?.models?.[model.key];
+  const valid = (metric?: LatencyMetric | null): number | null => {
+    if (!metric || metric.stale || metric.status === "stale" || metric.status === "unavailable" || metric.status === "Недоступна") {
+      return null;
+    }
+    if (metric.p50Ms !== null && Number.isFinite(metric.p50Ms) && metric.p50Ms >= 0) return metric.p50Ms;
+    if (metric.lastMs !== null && Number.isFinite(metric.lastMs) && metric.lastMs >= 0) return metric.lastMs;
+    return null;
+  };
+  const live = valid(metrics?.apiRtt) ?? valid(metrics?.ttft);
+  if (live !== null) return Math.round(live);
+  if (typeof model.medianFirstTokenMs === "number" && Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0) {
+    return Math.round(model.medianFirstTokenMs);
   }
-  if (kind === "vision") byId("vision-model-note").hidden = selected?.provider !== "fake";
-  if (kind !== "speech") {
-    const estimate = byId(`${kind}-model-latency`);
-    estimate.hidden = false;
-    estimate.textContent = selected ? describeModelLatency(selected.key) : "Нет замеров";
+  return null;
+}
+
+function pingTier(ms: number | null): "fast" | "mid" | "slow" | "none" {
+  if (ms === null) return "none";
+  if (ms < 100) return "fast";
+  if (ms <= 400) return "mid";
+  return "slow";
+}
+
+function effectiveReasoningEffort(slot: ReasoningSlot, model?: ModelProfiles["models"][number]): UserReasoningEffort {
+  const saved = modelProfiles?.reasoningChoices?.[slot];
+  const supported = model?.supportedEfforts;
+  if (saved && (!supported || supported.includes(saved))) return saved;
+  const fallback = model?.reasoning;
+  if (fallback === "off" || fallback === "low" || fallback === "medium") {
+    if (!supported || supported.includes(fallback)) return fallback;
+  }
+  return supported?.[0] ?? "off";
+}
+
+function resolveModelTtft(model: ModelProfiles["models"][number], effort?: UserReasoningEffort): { ms: number; estimated: boolean } | null {
+  const ttft = modelProfiles?.latency?.models?.[model.key]?.ttft;
+  if (ttft && !ttft.stale && ttft.status !== "stale" && ttft.status !== "unavailable" && ttft.status !== "Недоступна") {
+    const live = ttft.p50Ms !== null && Number.isFinite(ttft.p50Ms) && ttft.p50Ms >= 0 ? ttft.p50Ms
+      : ttft.lastMs !== null && Number.isFinite(ttft.lastMs) && ttft.lastMs >= 0 ? ttft.lastMs
+      : null;
+    if (live !== null) return { ms: Math.round(live), estimated: false };
+  }
+  const estMap = model.estimatedTtftMs;
+  if (estMap) {
+    const key = effort ?? (model.reasoning === "off" || model.reasoning === "low" || model.reasoning === "medium" ? model.reasoning : "off");
+    const est = estMap[key];
+    if (typeof est === "number" && Number.isFinite(est) && est >= 0) return { ms: Math.round(est), estimated: true };
+  }
+  return null;
+}
+
+function formatTtftLabel(ttft: { ms: number; estimated: boolean } | null): string {
+  if (!ttft) return "";
+  const prefix = ttft.estimated ? "~" : "";
+  const val = ttft.ms >= 1000 ? `${(ttft.ms / 1000).toFixed(1)} с` : `${ttft.ms} мс`;
+  return `TTFT ${prefix}${val}`;
+}
+
+function closeAllModelPickers(root: ParentNode = document): void {
+  for (const menu of root.querySelectorAll<HTMLElement>(".model-picker-menu")) {
+    menu.hidden = true;
+  }
+  for (const trigger of root.querySelectorAll<HTMLButtonElement>(".model-picker-trigger")) {
+    trigger.setAttribute("aria-expanded", "false");
   }
 }
 
-function formatMetric(metric: LatencyMetric | null | undefined, label: string): string {
-  if (!metric) return `${label}: Нет замеров`;
-  if (metric.status === "unavailable" || metric.status === "Недоступна") return `${label}: Недоступна`;
-  if (metric.status === "unchecked" || metric.status === "Не проверено") return `${label}: Не проверено`;
-  if (metric.stale || metric.status === "stale" || metric.status === "Устарело") return `${label}: Устарело`;
-  const p50 = metric.p50Ms;
-  const p95 = metric.p95Ms;
-  const last = metric.lastMs;
-  const valid = (value: number | null) => value !== null && Number.isFinite(value) && value >= 0;
-  if (!valid(p50) && !valid(last)) return `${label}: Нет замеров`;
-  const summary = valid(p50) ? `p50 ${Math.round(p50!)} мс${valid(p95) ? ` / p95 ${Math.round(p95!)} мс` : ""}` : `последнее ${Math.round(last!)} мс`;
-  const exploratory = metric.sampleCount < 30 ? " · p95 предварительный" : "";
-  const source = metric.source === "live-traffic" ? "живой трафик" : metric.source === "live-benchmark" ? "бенчмарк" :
-    metric.source === "transport-probe" ? "API RTT" : "offline fixture";
-  const measuredAt = metric.measuredAt ? ` · ${new Date(metric.measuredAt).toLocaleString("ru-RU")}` : "";
-  return `${label}: ${summary} · ${metric.sampleCount} зам. · ${source} · ${metric.boundary}; ${metric.mode}${exploratory}${measuredAt}`;
-}
-
-function describeModelLatency(key: string): string {
-  const metrics = modelProfiles?.latency?.models?.[key];
-  return `${formatMetric(metrics?.apiRtt, "Провайдер API RTT")} · ${formatMetric(metrics?.ttft, "Первый токен TTFT")}`;
-}
-
-function drawSpeechMeasurements(): void {
-  const panel = byId("speech-model-latency");
-  if (!panel) return;
-  const speech = modelProfiles?.latency?.speech;
-  const key = modelProfiles?.choices.speech ?? modelProfiles?.defaults.speech;
-  const activeModel = modelProfiles?.models.find(model => model.key === key && model.kind === "speech");
-  const fixed = activeModel?.features?.includes("fixed-delay-80ms");
-  const connections = Object.entries(speechConnections).map(([lane, item]) => {
-    const laneLabel = lane === "me" || lane === "microphone" ? "Микрофон" : "Системный звук";
-    const gap = item.lostAudioBytes ? ` (потеряно ${item.lostAudioBytes} байт)` : "";
-    const rtt = item.apiRttMs !== undefined && Number.isFinite(item.apiRttMs) && item.apiRttMs >= 0
-      ? ` · WS RTT ${Math.round(item.apiRttMs)} мс` : "";
-    return `${laneLabel}: ${item.status}${gap}${rtt}`;
-  }).join(" / ");
-  const connection = connections || speech?.connection || "Не проверено";
-  panel.textContent = `${activeModel?.title ?? "Профиль речи не выбран"}${fixed ? " · фиксированная задержка модели 80 мс (конфигурация, не замер)" : ""}. ` +
-    `Соединение: ${connection}. ${formatMetric(speech?.firstWord, "Первое слово")} · ${formatMetric(speech?.silenceToFinal, "Сигнал тишины → финал")}`;
+function flashModelsSaved(): void {
+  const badge = document.getElementById("models-saved-badge");
+  if (!badge) return;
+  badge.hidden = false;
+  if (modelsSavedTimer !== undefined) window.clearTimeout(modelsSavedTimer);
+  modelsSavedTimer = window.setTimeout(() => {
+    modelsSavedTimer = undefined;
+    const current = document.getElementById("models-saved-badge");
+    if (current) current.hidden = true;
+  }, 1500);
 }
 
 function startModelRefresh(): void {
   stopModelRefresh();
   modelRefreshBackoff = 15_000;
   const tick = () => {
-    if (!byId<HTMLDialogElement>("focus-settings").open || !authenticated) return;
+    const dialog = document.getElementById("focus-settings") as HTMLDialogElement | null;
+    if (!dialog?.open || !authenticated) return;
     void refreshModelLatency(false).finally(() => {
-      if (!byId<HTMLDialogElement>("focus-settings").open || !authenticated) return;
+      const activeDialog = document.getElementById("focus-settings") as HTMLDialogElement | null;
+      if (!activeDialog?.open || !authenticated) return;
       modelRefreshTimer = window.setTimeout(tick, modelRefreshBackoff);
     });
   };
@@ -1953,6 +2792,8 @@ function startModelRefresh(): void {
 function stopModelRefresh(): void {
   if (modelRefreshTimer !== undefined) window.clearTimeout(modelRefreshTimer);
   modelRefreshTimer = undefined;
+  if (modelsSavedTimer !== undefined) window.clearTimeout(modelsSavedTimer);
+  modelsSavedTimer = undefined;
   modelRefreshSerial++;
   modelRefreshPending = false;
 }
@@ -1961,91 +2802,177 @@ async function refreshModelLatency(manual: boolean): Promise<void> {
   if (modelRefreshPending || modelsBusy || modelSavePending || !authenticated || !allowsAccount()) return;
   const serial = ++modelRefreshSerial;
   const epoch = sessionEpoch;
-  const oldValues = Object.fromEntries((['speech', 'text', 'vision'] as const).map(kind =>
-    [kind, byId<HTMLSelectElement>(`${kind}-model`).value]));
   modelRefreshPending = true;
-  if (manual) modelsNotice = "Обновляем кэшированные задержки…";
-  drawModelProfiles();
   try {
     const result = await call<ModelProfiles>("models");
-    if (serial !== modelRefreshSerial || epoch !== sessionEpoch || !authenticated || !byId<HTMLDialogElement>("focus-settings").open) return;
+    const dialog = document.getElementById("focus-settings") as HTMLDialogElement | null;
+    if (serial !== modelRefreshSerial || epoch !== sessionEpoch || !authenticated || !dialog?.open) return;
     modelProfiles = result;
     modelRefreshBackoff = 15_000;
-    modelsNotice = result.latency?.updatedAt ? `Замеры обновлены: ${new Date(result.latency.updatedAt).toLocaleTimeString("ru-RU")}.` : "Кэшированные данные обновлены; новых замеров пока нет.";
     drawModelProfiles();
-    // A refresh is observational and must not replace an unsaved model choice.
-    for (const kind of ["speech", "text", "vision"] as const) {
-      const select = byId<HTMLSelectElement>(`${kind}-model`);
-      if (oldValues[kind] && [...select.options].some(option => option.value === oldValues[kind])) select.value = oldValues[kind]!;
-      drawModelSave(kind);
-    }
   } catch (error) {
     if (serial !== modelRefreshSerial || epoch !== sessionEpoch) return;
     modelRefreshBackoff = Math.min(120_000, Math.max(15_000, modelRefreshBackoff * 2));
-    modelsNotice = manual ? failure(error).message : "Не удалось обновить задержки; повторим позже.";
-    if (manual) onError(error);
-    byId("models-feedback").textContent = modelsNotice;
+    if (manual) {
+      modelsNotice = failure(error).message;
+      onError(error);
+      const fb = document.getElementById("models-feedback");
+      if (fb) fb.textContent = modelsNotice;
+    }
   } finally {
     if (serial === modelRefreshSerial) {
       modelRefreshPending = false;
-      byId<HTMLButtonElement>("refresh-model-latency").disabled = modelsBusy || modelSavePending;
     }
   }
 }
 
 function drawModelProfiles(): void {
   if (!document.getElementById("text-model")) return;
-  for (const kind of ["speech", "text", "vision"] as const) {
-    const select = byId<HTMLSelectElement>(`${kind}-model`);
-    const available = modelProfiles?.models.filter(model => model.kind === kind).sort((a, b) => {
-      const left = modelProfiles?.latency?.models?.[a.key]?.ttft?.p50Ms;
-      const right = modelProfiles?.latency?.models?.[b.key]?.ttft?.p50Ms;
-      const leftMetric = modelProfiles?.latency?.models?.[a.key]?.ttft;
-      const rightMetric = modelProfiles?.latency?.models?.[b.key]?.ttft;
-      const leftFresh = left !== null && left !== undefined && !leftMetric?.stale && leftMetric?.status !== "stale";
-      const rightFresh = right !== null && right !== undefined && !rightMetric?.stale && rightMetric?.status !== "stale";
-      if (leftFresh !== rightFresh) return leftFresh ? -1 : 1;
-      return leftFresh && rightFresh ? left! - right! : a.title.localeCompare(b.title, "ru");
-    }) ?? [];
+  const dualEnabled = modelProfiles?.dualAnswer !== false;
+  const dualToggle = document.getElementById("dual-answer-toggle") as HTMLInputElement | null;
+  if (dualToggle) {
+    dualToggle.checked = dualEnabled;
+    dualToggle.disabled = modelsBusy || modelSavePending || !modelProfiles;
+  }
+  const fastRow = document.getElementById("fast-model-row");
+  if (fastRow) fastRow.hidden = !dualEnabled;
+
+  for (const kind of ["speech", "fast", "text", "vision"] as const) {
+    const select = document.getElementById(`${kind}-model`) as HTMLSelectElement | null;
+    if (!select) continue;
+    const catalogKind: ModelKind = kind === "fast" ? "text" : kind;
+    const enabledProfiles = (modelProfiles?.models.filter(model => model.kind === catalogKind && model.enabled !== false) ?? [])
+      .sort((a, b) => {
+        const left = resolveModelPingMs(a);
+        const right = resolveModelPingMs(b);
+        if ((left !== null) !== (right !== null)) return left !== null ? -1 : 1;
+        return left !== null && right !== null ? left - right : cleanModelTitle(a).localeCompare(cleanModelTitle(b), "ru");
+      });
+
+    if (kind === "speech") {
+      const speechRow = document.getElementById("speech-model-row");
+      if (speechRow) speechRow.hidden = enabledProfiles.length <= 1;
+    }
+
     const effective = modelProfiles?.choices[kind] ?? modelProfiles?.defaults[kind];
     select.replaceChildren();
-    for (const model of available) {
+    for (const model of enabledProfiles) {
       const option = document.createElement("option");
       option.value = model.key;
-      option.disabled = model.enabled === false;
-      const metrics = modelProfiles?.latency?.models?.[model.key];
-      const badge = (metric: LatencyMetric | null | undefined, label: string) =>
-        metric && !metric.stale && metric.p50Ms !== null && metric.status !== "unavailable"
-          ? ` · ${label} ${Math.round(metric.p50Ms)} мс` : "";
-      option.textContent = (model.provider === "codex-local" ? "Codex · модель по умолчанию" : model.title) +
-        (model.enabled === false ? " · Недоступна (отключена сервером)" : "") +
-        badge(metrics?.ttft, "TTFT p50") + badge(metrics?.apiRtt, "API RTT p50") +
-        (model.reasoning === "off" ? "" : ` · рассуждение: ${model.reasoning}`);
+      option.textContent = cleanModelTitle(model);
       select.append(option);
     }
-    if (!effective || !available.some(model => model.key === effective)) {
+    if (!effective || !enabledProfiles.some(model => model.key === effective)) {
       const unavailable = document.createElement("option");
       unavailable.value = effective ?? "";
-      unavailable.textContent = effective ? "Сохранённый профиль недоступен" : "Профиль не выбран";
+      unavailable.textContent = effective ? "Профиль недоступен" : "—";
       unavailable.disabled = true;
       select.prepend(unavailable);
     }
     select.value = effective ?? "";
-    const enabledProfiles = available.filter(model => model.enabled !== false);
-    const lockedSpeech = kind === "speech" && enabledProfiles.length === 1 && enabledProfiles[0]?.features?.includes("fixed-delay-80ms");
-    select.disabled = modelsBusy || !available.length || Boolean(lockedSpeech);
-    byId<HTMLButtonElement>(`save-${kind}-model`).hidden = Boolean(lockedSpeech);
-    drawModelSave(kind);
+    select.disabled = modelsBusy || modelSavePending || !enabledProfiles.length;
+
+    const selectedModel = enabledProfiles.find(model => model.key === select.value);
+    if (kind === "vision") {
+      const visionNote = document.getElementById("vision-model-note");
+      if (visionNote) visionNote.hidden = selectedModel?.provider !== "fake";
+    }
+
+    const picker = document.querySelector<HTMLElement>(`.model-picker[data-model-picker="${kind}"]`);
+    const trigger = picker?.querySelector<HTMLButtonElement>(".model-picker-trigger");
+    const nameEl = trigger?.querySelector<HTMLElement>(".model-picker-name");
+    const pingEl = trigger?.querySelector<HTMLElement>(".model-picker-ping");
+    const ttftEl = trigger?.querySelector<HTMLElement>(".model-picker-ttft");
+    const menu = picker?.querySelector<HTMLElement>(".model-picker-menu");
+    const slotEffort = kind === "speech" ? undefined : effectiveReasoningEffort(kind, selectedModel);
+    if (trigger && nameEl && pingEl && menu) {
+      trigger.disabled = modelsBusy || modelSavePending || !enabledProfiles.length;
+      if (selectedModel) {
+        const pingMs = resolveModelPingMs(selectedModel);
+        nameEl.textContent = cleanModelTitle(selectedModel);
+        pingEl.textContent = pingMs !== null ? `${pingMs} мс` : "—";
+        pingEl.dataset.ping = pingTier(pingMs);
+        if (ttftEl) {
+          const ttft = kind === "speech" ? null : resolveModelTtft(selectedModel, slotEffort);
+          const label = formatTtftLabel(ttft);
+          ttftEl.textContent = label;
+          ttftEl.hidden = !label;
+          ttftEl.dataset.ttft = ttft ? (ttft.estimated ? "est" : "live") : "none";
+        }
+      } else {
+        nameEl.textContent = modelsBusy && !modelProfiles ? "Загрузка…" : "—";
+        pingEl.textContent = "—";
+        pingEl.dataset.ping = "none";
+        if (ttftEl) {
+          ttftEl.textContent = "";
+          ttftEl.hidden = true;
+          ttftEl.dataset.ttft = "none";
+        }
+      }
+      menu.replaceChildren(...enabledProfiles.map(model => {
+        const optionBtn = document.createElement("button");
+        optionBtn.type = "button";
+        optionBtn.className = "model-picker-option";
+        optionBtn.setAttribute("role", "option");
+        optionBtn.setAttribute("aria-selected", String(model.key === select.value));
+        const optName = document.createElement("span");
+        optName.className = "model-picker-name";
+        optName.textContent = cleanModelTitle(model);
+        const optPing = document.createElement("span");
+        optPing.className = "model-picker-ping";
+        const pingMs = resolveModelPingMs(model);
+        optPing.textContent = pingMs !== null ? `${pingMs} мс` : "—";
+        optPing.dataset.ping = pingTier(pingMs);
+        optionBtn.append(optName, optPing);
+        if (kind !== "speech") {
+          const optTtftLabel = formatTtftLabel(resolveModelTtft(model, effectiveReasoningEffort(kind, model)));
+          if (optTtftLabel) {
+            const optTtft = document.createElement("span");
+            optTtft.className = "model-picker-ttft";
+            optTtft.textContent = optTtftLabel;
+            optionBtn.append(optTtft);
+          }
+        }
+        optionBtn.onclick = () => {
+          closeAllModelPickers();
+          if (select.value === model.key) return;
+          void saveModelProfile(kind, false, model.key);
+        };
+        return optionBtn;
+      }));
+    }
+    if (kind !== "speech") {
+      const effortRow = document.querySelector<HTMLElement>(`.model-effort-row[data-effort-row="${kind}"]`);
+      if (effortRow) {
+        const supported = selectedModel?.supportedEfforts ?? [];
+        effortRow.hidden = !selectedModel || supported.length <= 1;
+        const currentEffort = effectiveReasoningEffort(kind, selectedModel);
+        for (const btn of effortRow.querySelectorAll<HTMLButtonElement>(".model-effort-btn")) {
+          const btnEffort = btn.dataset.effort as UserReasoningEffort | undefined;
+          const allowed = Boolean(btnEffort && supported.includes(btnEffort));
+          btn.hidden = !allowed;
+          btn.setAttribute("aria-pressed", String(btnEffort === currentEffort));
+          btn.disabled = modelsBusy || modelSavePending;
+          btn.onclick = () => {
+            if (!btnEffort || btnEffort === currentEffort) return;
+            void saveReasoningEffort(kind, btnEffort);
+          };
+        }
+      }
+    }
   }
-  byId("models-feedback").textContent = modelsNotice;
+
+  const fb = document.getElementById("models-feedback");
+  if (fb) fb.textContent = modelsNotice;
   const reconcile = document.getElementById("models-reconciliation-notice");
   if (reconcile) {
     const notices = modelProfiles?.reconciliationNotices ?? [];
     if (notices.length) {
       const kindLabels: Record<ModelKind, string> = { speech: "Речь", text: "Текст", vision: "Снимок" };
       reconcile.textContent = notices.map((item) => {
-        const fallbackTitle = modelProfiles?.models.find(model => model.key === item.fallbackKey)?.title ?? item.fallbackKey ?? "не задана";
-        return `${kindLabels[item.kind]}: прежний профиль (${item.previousKey}) недоступен, для следующей встречи применяется «${fallbackTitle}».`;
+        const fallbackModel = modelProfiles?.models.find(model => model.key === item.fallbackKey);
+        const fallbackTitle = fallbackModel ? cleanModelTitle(fallbackModel) : item.fallbackKey ?? "не задана";
+        return `${kindLabels[item.kind]}: прежний профиль недоступен, используется «${fallbackTitle}».`;
       }).join(" ");
       reconcile.hidden = false;
     } else {
@@ -2053,10 +2980,6 @@ function drawModelProfiles(): void {
       reconcile.hidden = true;
     }
   }
-  const refresh = byId<HTMLButtonElement>("refresh-model-latency");
-  if (refresh) refresh.disabled = modelRefreshPending || modelsBusy || modelSavePending;
-  drawSpeechMeasurements();
-  drawLiveLatencySummary();
 }
 
 async function loadModelProfiles(): Promise<void> {
@@ -2066,13 +2989,13 @@ async function loadModelProfiles(): Promise<void> {
   const request = ++modelsRequest;
   const isCurrent = () => authenticated && epoch === sessionEpoch && generation === privacy.generation && request === modelsRequest;
   modelsBusy = true;
-  modelsNotice = "Загружаем профили…";
+  modelsNotice = "";
   drawModelProfiles();
   try {
     const result = await call<ModelProfiles>("models");
     if (!isCurrent()) return;
     modelProfiles = result;
-    modelsNotice = "Выбор сохраняется в аккаунте только кнопкой «Сохранить».";
+    modelsNotice = "";
   } catch (error) {
     if (!isCurrent()) return;
     modelsNotice = failure(error).message;
@@ -2082,22 +3005,123 @@ async function loadModelProfiles(): Promise<void> {
   }
 }
 
-async function saveModelProfile(kind: ModelKind, reset = false): Promise<void> {
-  if (modelsBusy || busy || contextBusy || !authenticated || !allowsAccount()) return;
-  if (lifecycleOps.has("start")) {
-    modelsNotice = "Сначала уточните результат начала встречи повтором команды.";
+async function saveReasoningEffort(kind: ReasoningSlot, effort: UserReasoningEffort): Promise<void> {
+  if (modelsBusy || busy || contextBusy || !authenticated || !allowsAccount()) {
     drawModelProfiles();
     return;
   }
-  const key = reset ? null : byId<HTMLSelectElement>(`${kind}-model`).value;
-  if (key !== null && !modelProfiles?.models.some(model => model.kind === kind && model.key === key && model.enabled !== false)) return;
+  const epoch = sessionEpoch;
+  const generation = privacy.generation;
+  const request = ++modelsRequest;
+  const isCurrent = () => authenticated && epoch === sessionEpoch && generation === privacy.generation && request === modelsRequest;
+  const previousProfiles = modelProfiles;
+  modelsBusy = true;
+  modelSavePending = true;
+  modelsNotice = "";
+  if (modelProfiles) {
+    modelProfiles = {
+      ...modelProfiles,
+      reasoningChoices: { ...(modelProfiles.reasoningChoices ?? {}), [kind]: effort },
+    };
+  }
+  drawModelProfiles();
+  try {
+    const result = await call<ModelProfiles>("reasoning-set", { kind, effort });
+    if (!isCurrent()) return;
+    modelProfiles = result;
+    modelsNotice = "";
+    flashModelsSaved();
+    try {
+      contextEpoch++;
+      const refreshed = await call<ContextPicker>("contexts");
+      if (!isCurrent()) return;
+      context = refreshed.context;
+      contextChoices = refreshed.contexts;
+      contextReady = true;
+    } catch {
+      /* Preserve existing context so start-meeting remains available. */
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    modelProfiles = previousProfiles;
+    modelsNotice = failure(error).message;
+    onError(error);
+  } finally {
+    if (isCurrent()) {
+      modelsBusy = false;
+      modelSavePending = false;
+      drawModelProfiles();
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
+}
+
+async function saveDualAnswer(enabled: boolean): Promise<void> {
+  if (modelsBusy || busy || contextBusy || !authenticated || !allowsAccount()) {
+    drawModelProfiles();
+    return;
+  }
   const epoch = sessionEpoch;
   const generation = privacy.generation;
   const request = ++modelsRequest;
   const isCurrent = () => authenticated && epoch === sessionEpoch && generation === privacy.generation && request === modelsRequest;
   modelsBusy = true;
   modelSavePending = true;
-  modelsNotice = "Сохраняем выбор…";
+  modelsNotice = "";
+  contextEpoch++;
+  context = undefined;
+  drawModelProfiles();
+  try {
+    const result = await call<ModelProfiles>("dual-answer-set", { enabled });
+    if (!isCurrent()) return;
+    modelProfiles = result;
+    contextEpoch++;
+    const refreshed = await call<ContextPicker>("contexts");
+    if (!isCurrent()) return;
+    context = refreshed.context;
+    contextChoices = refreshed.contexts;
+    contextReady = true;
+    modelsNotice = "";
+    flashModelsSaved();
+  } catch (error) {
+    if (!isCurrent()) return;
+    modelsNotice = failure(error).message;
+    onError(error);
+  } finally {
+    if (isCurrent()) {
+      modelsBusy = false;
+      modelSavePending = false;
+      drawModelProfiles();
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
+}
+
+async function saveModelProfile(kind: ModelSlot, reset = false, explicitKey?: string): Promise<void> {
+  if (modelsBusy || busy || contextBusy || !authenticated || !allowsAccount()) {
+    drawModelProfiles();
+    return;
+  }
+  if (lifecycleOps.has("start")) {
+    modelsNotice = "Сначала уточните результат начала встречи повтором команды.";
+    drawModelProfiles();
+    return;
+  }
+  const catalogKind: ModelKind = kind === "fast" ? "text" : kind;
+  const select = byId<HTMLSelectElement>(`${kind}-model`);
+  const key = reset ? null : (explicitKey ?? select.value);
+  if (key !== null && !modelProfiles?.models.some(model => model.kind === catalogKind && model.key === key && model.enabled !== false)) {
+    drawModelProfiles();
+    return;
+  }
+  if (key !== null) select.value = key;
+  const epoch = sessionEpoch;
+  const generation = privacy.generation;
+  const request = ++modelsRequest;
+  const isCurrent = () => authenticated && epoch === sessionEpoch && generation === privacy.generation && request === modelsRequest;
+  modelsBusy = true;
+  modelSavePending = true;
+  modelsNotice = "";
   // A timed-out PUT may still have committed: no Start may reuse the old account revision.
   contextEpoch++;
   context = undefined;
@@ -2118,8 +3142,8 @@ async function saveModelProfile(kind: ModelKind, reset = false): Promise<void> {
     context = refreshed.context;
     contextChoices = refreshed.contexts;
     contextReady = true;
-    modelsNotice = key === null ? "Восстановлен профиль по умолчанию."
-      : active?.meeting ? "Выбор сохранён для следующей встречи." : "Выбор сохранён в аккаунте.";
+    modelsNotice = "";
+    flashModelsSaved();
   } catch (error) {
     if (!isCurrent()) return;
     modelsNotice = saved
@@ -2239,6 +3263,39 @@ async function activateContext(id: string): Promise<void> {
   }
 }
 
+async function uploadLocalContext(title: string, textContent: string, truncated: boolean): Promise<void> {
+  if (active?.meeting || contextBusy || modelSavePending) return;
+  const request = ++contextsRequest;
+  const epoch = sessionEpoch;
+  contextEpoch++;
+  contextBusy = true;
+  contextReady = false;
+  contextNotice = "";
+  drawFocus();
+  try {
+    const result = await call<ContextPicker>("context-local", { title, text: textContent });
+    if (request !== contextsRequest || epoch !== sessionEpoch || !authenticated || active?.meeting) return;
+    context = result.context;
+    contextChoices = result.contexts;
+    contextReady = true;
+    contextNotice = "";
+    feedback(truncated
+      ? `Файл «${title}» загружен (обрезан до ${MAX_LOCAL_CONTEXT_CHARS} знаков).`
+      : `Контекст из файла «${title}» загружен для следующей встречи.`);
+  } catch (error) {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      contextReady = Boolean(context);
+      contextNotice = failure(error).message || "Не удалось загрузить файл контекста.";
+      onError(error);
+    }
+  } finally {
+    if (request === contextsRequest && epoch === sessionEpoch) {
+      contextBusy = false;
+      if (selectedTab === "focus") drawFocus();
+    }
+  }
+}
+
 function canCapture(): boolean {
   return Boolean(active?.meeting?.canContinue && captureApprovedFor === meetingKey(active.meeting));
 }
@@ -2250,6 +3307,7 @@ function meetingKey(meeting?: Meeting | null): string {
 function applyActive(current: Active): void {
   const previous = active?.meeting;
   active = current;
+  syncNonActivatingState();
   if (captureApprovedFor && (captureApprovedFor !== meetingKey(current.meeting) || !current.meeting?.canContinue)) captureApprovedFor = "";
   if (meetingKey(previous) === meetingKey(current.meeting) && previous?.canContinue === current.meeting?.canContinue) return;
   const interrupted = manualAnswer || Boolean(watchTurn && liveQuestion);
@@ -2336,6 +3394,7 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
       commandLease: meeting.commandLease, afterSeq: watchSeq }, (value) => {
       if (epoch !== watchEpoch) return;
       if (value.kind === "watch-error" || value.kind === "watch-stopped") {
+        clearLiveTranscriptDrafts();
         if (value.code === "unauthorized") {
           void call("sign-out").catch(() => undefined).finally(() => { if (epoch === watchEpoch) onError(value); });
           return;
@@ -2345,6 +3404,7 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
         if (watchTimer === undefined) scheduleWatchRetry(epoch, key);
       } else if (value.epoch === meeting.epoch && typeof value.seq === "number" && value.seq > watchSeq) {
         if (value.seq !== watchSeq + 1 && value.kind !== "gap") {
+          clearLiveTranscriptDrafts();
           watchKey = "";
           watchReady = autoEnabled = false;
           void call("watch-stop").catch(() => undefined).finally(() => {
@@ -2354,6 +3414,7 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
         }
         watchSeq = value.seq;
         if (value.kind === "gap") {
+          clearLiveTranscriptDrafts();
           const lostTurn = manualAnswer ? "" : liveTurn;
           if (watchTurn) announceLiveStatus("");
           watchTurn = "";
@@ -2380,7 +3441,23 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
             apiRttMs: value.apiRttMs,
             lostAudioBytes: typeof value.lostAudioBytes === "number" && value.lostAudioBytes > 0 ? value.lostAudioBytes : undefined,
           };
+          if (rawStatus === "reconnecting" || rawStatus === "unavailable") {
+            const draftTrack: Track = value.lane === "me" ? "microphone" : "system";
+            if (liveTranscriptDraft[draftTrack]) {
+              delete liveTranscriptDraft[draftTrack];
+              if (selectedTab === "focus" && surface.dataset.view === "focus") drawTranscriptDrafts();
+            }
+          }
           drawMeetingModelStatus();
+        } else if (value.kind === "transcriptDraft" && value.lane) {
+          const draftTrack: Track = value.lane === "me" ? "microphone" : "system";
+          const draftText = (value.questionText ?? "").trim();
+          if (draftText && playing[draftTrack]) {
+            liveTranscriptDraft[draftTrack] = { text: draftText, updatedAt: Date.now() };
+          } else {
+            delete liveTranscriptDraft[draftTrack];
+          }
+          if (selectedTab === "focus" && surface.dataset.view === "focus") drawTranscriptDrafts();
         } else if (value.kind === "speechRecognition" && value.lane && value.recognitionMetric &&
           typeof value.recognitionMs === "number" && Number.isFinite(value.recognitionMs) && value.recognitionMs >= 0) {
           lastSpeechRecognition = { lane: value.lane, metric: value.recognitionMetric, ms: value.recognitionMs };
@@ -2391,13 +3468,22 @@ async function ensureWatch(meeting: Meeting): Promise<void> {
           currentAnswerTTFT = value.ttftMs;
           currentFallbackReason = value.fallbackReason;
           drawMeetingModelStatus();
-        } else if ((value.kind === "utterance" || value.kind === "questionState") && value.questionId && value.questionText) {
-          lastQuestion = { id: value.questionId, text: value.questionText };
-          if (questionPerfById.size >= 32) {
-            const oldest = questionPerfById.keys().next().value;
-            if (oldest !== undefined) questionPerfById.delete(oldest);
+        } else if (value.kind === "utterance" || value.kind === "questionState") {
+          if (value.kind === "utterance" && value.lane) {
+            const draftTrack: Track = value.lane === "me" ? "microphone" : "system";
+            if (liveTranscriptDraft[draftTrack]) {
+              delete liveTranscriptDraft[draftTrack];
+              if (selectedTab === "focus" && surface.dataset.view === "focus") drawTranscriptDrafts();
+            }
           }
-          questionPerfById.set(value.questionId, performance.now());
+          if (value.questionId && value.questionText) {
+            lastQuestion = { id: value.questionId, text: value.questionText };
+            if (questionPerfById.size >= 32) {
+              const oldest = questionPerfById.keys().next().value;
+              if (oldest !== undefined) questionPerfById.delete(oldest);
+            }
+            questionPerfById.set(value.questionId, performance.now());
+          }
         } else if (value.kind === "turnStarted" && value.turnId) {
           const seen = observedTurns.has(value.turnId);
           observedTurns.add(value.turnId);
@@ -2627,16 +3713,94 @@ function bindLiveActions(): void {
   });
 }
 
-function resetAudio(): void {
+function resetAudio(stopNative = false): void {
   audioEpoch++;
-  playing = { microphone: false, system: false };
+  audioStreamAttached = { microphone: false, system: false };
   transcript = [];
+  delete liveTranscriptDraft.microphone;
+  delete liveTranscriptDraft.system;
   pendingAudio.clear();
   audioLoss.clear();
+  recentUtteranceAutoScroll?.reset();
+  liveTranscriptAutoScroll?.reset();
+  if (stopNative) {
+    for (const track of tracks) {
+      if (playing[track]) void core.invoke("audio_set_enabled", { track, enabled: false }).catch(() => undefined);
+      playing[track] = false;
+      delete audioStatus[track];
+      delete audioLevel[track];
+      delete liveAudioPeak[track];
+    }
+  } else {
+    for (const track of tracks) {
+      if (playing[track]) {
+        audioStatus[track] = canCapture() ? "Подключение…" : "Локальный предпросмотр (звук не отправляется)";
+      } else {
+        delete audioStatus[track];
+        delete audioLevel[track];
+        delete liveAudioPeak[track];
+      }
+    }
+  }
+}
+
+async function attachMeetingAudioStream(track: Track): Promise<void> {
+  if (!canCapture() || !playing[track] || audioStreamAttached[track]) return;
+  const epoch = audioEpoch;
+  const isCurrent = () => epoch === audioEpoch && playing[track];
+  audioStreamAttached[track] = true;
+  audioLoss.delete(track);
+  audioStatus[track] = "Подключение…";
+  if (selectedTab === "focus" && surface.dataset.view === "focus") drawAudio();
+  try {
+    const scope = await commandScope();
+    if (!isCurrent()) {
+      audioStreamAttached[track] = false;
+      return;
+    }
+    let lost = false;
+    await call("audio-start", { ...scope, track, sourceId: choices[track] || "default" }, (value) => {
+      if (!isCurrent()) return;
+      if (value.kind === "audio-signal") {
+        liveAudioPeak[track] = Number.isFinite(value.peak) ? value.peak : 0;
+        if (selectedTab === "focus" && surface.dataset.view === "focus") drawSignalWave();
+        return;
+      }
+      if (value.kind === "audio-ready") {
+        audioLoss.delete(track);
+        audioStatus[track] = "Дорожка подключена";
+      } else if (value.kind === "utterance" && value.text) {
+        delete liveTranscriptDraft[track];
+        transcript = [...transcript.slice(-49), { track, text: value.text }];
+      } else if (value.kind === "audio-loss") {
+        lost = true;
+        audioLoss.add(track);
+        audioStatus[track] = value.message || "Часть звука потеряна";
+      } else if (value.kind === "audio-stopped") {
+        audioStreamAttached[track] = false;
+        delete liveTranscriptDraft[track];
+        audioStatus[track] = lost
+          ? "Передача прервана"
+          : playing[track] ? "Локальный предпросмотр (звук не отправляется)" : "Остановлено";
+      }
+      if (selectedTab === "focus" && surface.dataset.view === "focus") drawAudio();
+    });
+  } catch (error) {
+    audioStreamAttached[track] = false;
+    if (isCurrent()) {
+      audioLoss.add(track);
+      audioStatus[track] = failure(error).message || "Не удалось подключить дорожку к встрече";
+      if (selectedTab === "focus" && surface.dataset.view === "focus") drawAudio();
+    }
+  }
+}
+
+function syncMeetingAudioStreams(): void {
+  if (!canCapture()) return;
   for (const track of tracks) {
-    delete audioStatus[track];
-    delete audioLevel[track];
-    delete liveAudioPeak[track];
+    if (playing[track] && !audioStreamAttached[track]) {
+      void attachMeetingAudioStream(track);
+    }
   }
 }
 
@@ -2644,35 +3808,182 @@ function audioId(track: Track): string {
   return track === "microphone" ? "mic" : "system";
 }
 
+function activeDraftEntries(): { track: Track; text: string; updatedAt: number }[] {
+  return tracks
+    .map((track) => {
+      const entry = liveTranscriptDraft[track];
+      return entry && entry.text ? { track, text: entry.text, updatedAt: entry.updatedAt } : null;
+    })
+    .filter((entry): entry is { track: Track; text: string; updatedAt: number } => entry !== null)
+    .sort((a, b) => a.updatedAt - b.updatedAt);
+}
+
+function clearLiveTranscriptDrafts(): void {
+  const hadDraft = Boolean(liveTranscriptDraft.microphone || liveTranscriptDraft.system);
+  delete liveTranscriptDraft.microphone;
+  delete liveTranscriptDraft.system;
+  if (hadDraft && selectedTab === "focus" && surface.dataset.view === "focus") drawTranscriptDrafts();
+}
+
+function drawTranscriptDrafts(): void {
+  drawRecentUtterance();
+  const drafts = activeDraftEntries();
+  byId("transcript-empty").hidden = transcript.length > 0 || drafts.length > 0;
+  const list = byId("live-transcript");
+  for (const existing of [...list.querySelectorAll<HTMLLIElement>("li.transcript-draft")]) {
+    existing.remove();
+  }
+  for (const { track, text } of drafts) {
+    const item = document.createElement("li");
+    item.className = "transcript-draft";
+    const label = document.createElement("strong");
+    label.textContent = `${trackName[track]} · распознаётся…`;
+    item.append(label, text);
+    list.append(item);
+  }
+  if (transcript.length === 0 && drafts.length === 0) {
+    liveTranscriptAutoScroll?.reset();
+  } else {
+    liveTranscriptAutoScroll?.sync();
+  }
+}
+
 function drawRecentUtterance(): void {
-  const last = transcript.at(-1);
-  const recent = focusPreferences.recent && last?.text.trim() !== liveQuestion.trim() ? last : undefined;
-  byId("recent-utterance").hidden = !recent;
-  byId("recent-track").textContent = recent ? trackName[recent.track] : "";
+  const activeDraft = activeDraftEntries().at(-1);
+  const last = activeDraft ?? transcript.at(-1);
+  const recent = focusPreferences.recent && last && last.text.trim() !== liveQuestion.trim() ? last : undefined;
+  const section = byId("recent-utterance");
+  section.hidden = !recent;
+  section.dataset.draft = recent && activeDraft && recent === activeDraft ? "true" : "false";
+  byId("recent-track").textContent = recent
+    ? (activeDraft && recent === activeDraft ? `${trackName[recent.track]} · распознаётся…` : trackName[recent.track])
+    : "";
   byId("recent-text").textContent = recent?.text ?? "";
+  if (!recent) {
+    recentUtteranceAutoScroll?.reset();
+  } else {
+    recentUtteranceAutoScroll?.sync();
+  }
+}
+
+function stopWaveAnimation(): void {
+  if (waveRafId !== undefined) {
+    cancelAnimationFrame(waveRafId);
+    waveRafId = undefined;
+  }
+  waveElRef = null;
+  waveBarsCache = [];
+  waveLastScale.fill(-1);
+  for (const track of tracks) {
+    waveTarget[track].fill(0);
+    waveCurrent[track].fill(0);
+    waveLastUpdate[track] = 0;
+  }
+}
+
+function pushWaveSamples(track: Track, rms: number, peak: number, bands: number[], suspended: boolean): void {
+  const target = waveTarget[track];
+  const activeTrack = playing[track] && !audioLoss.has(track) && !suspended;
+  const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
+  const safePeak = Number.isFinite(peak) && peak > 0 ? peak : 0;
+  if (!activeTrack || (safeRms < 0.004 && safePeak < 0.008 && (!bands.length || bands.every(b => !Number.isFinite(b) || b < 0.004)))) {
+    target.fill(0);
+  } else if (bands.length >= 2) {
+    const maxIdx = bands.length - 1;
+    for (let i = 0; i < WAVE_BARS_PER_CHANNEL; i++) {
+      const pos = (i / (WAVE_BARS_PER_CHANNEL - 1)) * maxIdx;
+      const lo = Math.floor(pos);
+      const hi = Math.min(maxIdx, lo + 1);
+      const frac = pos - lo;
+      const loVal = Number.isFinite(bands[lo]) ? bands[lo]! : 0;
+      const hiVal = Number.isFinite(bands[hi]) ? bands[hi]! : 0;
+      const bandVal = loVal * (1 - frac) + hiVal * frac;
+      const energy = Math.min(1, Math.max(0, bandVal * 2.2 + safeRms * 1.4));
+      target[i] = energy < 0.03 ? 0 : energy;
+    }
+  } else {
+    const base = Math.min(1, Math.max(safeRms * 2.6, safePeak * 1.8));
+    for (let i = 0; i < WAVE_BARS_PER_CHANNEL; i++) {
+      const center = Math.sin(((i + 0.5) / WAVE_BARS_PER_CHANNEL) * Math.PI);
+      const energy = Math.min(1, base * (0.45 + 0.55 * center));
+      target[i] = energy < 0.03 ? 0 : energy;
+    }
+  }
+  waveLastUpdate[track] = performance.now();
+  ensureWaveAnimation();
+}
+
+function ensureWaveAnimation(): void {
+  if (waveRafId !== undefined || surface.dataset.view !== "focus") return;
+  waveRafId = requestAnimationFrame(waveTick);
+}
+
+function waveTick(now: number): void {
+  waveRafId = undefined;
+  if (surface.dataset.view !== "focus") return;
+  const wave = document.getElementById("signal-wave");
+  if (!wave) return;
+  if (wave !== waveElRef) {
+    waveElRef = wave;
+    waveBarsCache = [...wave.querySelectorAll<HTMLElement>("i")];
+    waveLastScale.fill(-1);
+  }
+  let keepRunning = false;
+  for (let t = 0; t < tracks.length; t++) {
+    const track = tracks[t]!;
+    const offset = t * WAVE_BARS_PER_CHANNEL;
+    const target = waveTarget[track];
+    const current = waveCurrent[track];
+    const stale = !playing[track] || audioLoss.has(track) || (now - waveLastUpdate[track] > 180);
+    for (let i = 0; i < WAVE_BARS_PER_CHANNEL; i++) {
+      const tgt = stale ? 0 : target[i]!;
+      let cur = current[i]!;
+      cur += (tgt - cur) * (tgt > cur ? 0.42 : 0.18);
+      if (cur < 0.004 && tgt === 0) cur = 0;
+      current[i] = cur;
+      if (cur > 0 || tgt > 0) keepRunning = true;
+      const barIndex = offset + i;
+      const bar = waveBarsCache[barIndex];
+      if (!bar) continue;
+      const scale = Math.round((0.18 + cur * 0.82) * 1000) / 1000;
+      if (waveLastScale[barIndex] !== scale) {
+        waveLastScale[barIndex] = scale;
+        const opacity = Math.round((0.35 + cur * 0.65) * 1000) / 1000;
+        bar.style.transform = `scaleY(${scale})`;
+        bar.style.opacity = String(opacity);
+      }
+    }
+  }
+  if (keepRunning) {
+    waveRafId = requestAnimationFrame(waveTick);
+  }
 }
 
 function drawSignalWave(): void {
-  const wave = byId("signal-wave");
-  const peak = Math.max(0, ...tracks.map(track => playing[track] && !audioLoss.has(track) ? liveAudioPeak[track] ?? 0 : 0));
-  const level = peak < 0.01 ? 0 : Math.min(1, peak * 3);
-  wave.hidden = !active?.meeting?.canContinue || !tracks.some(track => playing[track]);
-  wave.dataset.quiet = String(level === 0);
-  wave.style.setProperty("--signal-level", String(level));
+  const wave = document.getElementById("signal-wave");
+  if (!wave) return;
+  wave.hidden = false;
+  for (const track of tracks) {
+    if (!playing[track] || audioLoss.has(track)) {
+      waveTarget[track].fill(0);
+    }
+  }
+  ensureWaveAnimation();
 }
 
 function drawAudio(): void {
+  if (surface.dataset.view !== "focus") return;
   drawSignalWave();
   for (const track of tracks) {
     const prefix = audioId(track);
     const select = byId<HTMLSelectElement>(`${prefix}-source`);
     const button = byId<HTMLButtonElement>(`${prefix}-toggle`);
     const pending = pendingAudio.has(track);
-    select.disabled = pending || playing[track] || !sources[track].length;
-    button.disabled = pending || (!playing[track] && (!choices[track] || !canCapture()));
+    select.disabled = pending || !sources[track].length;
+    button.disabled = pending || (!playing[track] && !choices[track]);
     button.setAttribute("aria-pressed", String(playing[track]));
     button.textContent = playing[track] ? "Выключить" : "Включить";
-    byId<HTMLButtonElement>(`${prefix}-check`).disabled = pending || playing[track] || !choices[track];
+    byId<HTMLButtonElement>(`${prefix}-check`).disabled = pending || !choices[track];
     const level = byId<HTMLMeterElement>(`${prefix}-level`);
     level.hidden = audioLevel[track] === undefined;
     level.value = audioLevel[track] ?? 0;
@@ -2685,15 +3996,31 @@ function drawAudio(): void {
     byId(`${prefix}-tooltip`).textContent = `${action} и проверить уровень. ${trackName[track]} · ${audioStatus[track] || (playing[track] ? "Подключено" : "Выключено")}.`;
   }
   drawRecentUtterance();
-  byId("transcript-empty").hidden = transcript.length > 0;
+  const drafts = activeDraftEntries();
+  byId("transcript-empty").hidden = transcript.length > 0 || drafts.length > 0;
   const list = byId("live-transcript");
-  list.replaceChildren(...transcript.map(({ track, text }) => {
-    const item = document.createElement("li");
-    const label = document.createElement("strong");
-    label.textContent = trackName[track];
-    item.append(label, text);
-    return item;
-  }));
+  list.replaceChildren(
+    ...transcript.map(({ track, text }) => {
+      const item = document.createElement("li");
+      const label = document.createElement("strong");
+      label.textContent = trackName[track];
+      item.append(label, text);
+      return item;
+    }),
+    ...drafts.map(({ track, text }) => {
+      const item = document.createElement("li");
+      item.className = "transcript-draft";
+      const label = document.createElement("strong");
+      label.textContent = `${trackName[track]} · распознаётся…`;
+      item.append(label, text);
+      return item;
+    }),
+  );
+  if (transcript.length === 0 && drafts.length === 0) {
+    liveTranscriptAutoScroll?.reset();
+  } else {
+    liveTranscriptAutoScroll?.sync();
+  }
 }
 
 async function runAudio(track: Track, action: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
@@ -2765,13 +4092,16 @@ function bindAudio(): void {
     discoveryError = "";
     drawDiscovery();
     try {
-      const found = await call<Record<Track, Source[]>>("audio-sources");
+      const found = await core.invoke<Record<Track, Source[]>>("audio_list_devices")
+        .catch(() => call<Record<Track, Source[]>>("audio-sources"));
       if (currentView !== view) return;
       sources = found;
       loaded = true;
       for (const track of tracks) {
-        if (!playing[track] && !sources[track].some(source => source.id === choices[track])) {
-          choices[track] = sources[track].length === 1 ? sources[track][0]!.id : "";
+        if (!sources[track].some(source => source.id === choices[track])) {
+          choices[track] = sources[track].some(source => source.id === "default")
+            ? "default"
+            : sources[track][0]?.id ?? "";
           delete audioLevel[track];
         }
       }
@@ -2800,19 +4130,20 @@ function bindAudio(): void {
       if (!loaded || !sources[track].length) void loadAudio();
     };
     byId<HTMLSelectElement>(`${prefix}-source`).onchange = (event) => {
-      choices[track] = (event.currentTarget as HTMLSelectElement).value;
+      choices[track] = (event.currentTarget as HTMLSelectElement).value || "default";
       delete audioLevel[track];
-      delete audioStatus[track];
       audioLoss.delete(track);
+      void core.invoke("audio_select_device", { track, deviceId: choices[track] }).catch(() => undefined);
       drawAudio();
     };
     byId(`${prefix}-check`).onclick = () => void runAudio(track, async (isCurrent) => {
-      const sourceId = choices[track];
+      const sourceId = choices[track] || "default";
       delete audioLevel[track];
       audioStatus[track] = "Проверяем сигнал…";
       drawAudio();
       try {
-        const { rms, peak } = await call<{ rms: number; peak: number }>("audio-level", { track, sourceId });
+        const { rms, peak } = await core.invoke<{ rms: number; peak: number }>("audio_check_level", { track, deviceId: sourceId })
+          .catch(() => call<{ rms: number; peak: number }>("audio-level", { track, sourceId }));
         if (!isCurrent() || choices[track] !== sourceId) return;
         audioLevel[track] = rms;
         audioStatus[track] = peak === 0 ? "Тишина" : "Сигнал есть";
@@ -2823,48 +4154,34 @@ function bindAudio(): void {
     });
     byId(`${prefix}-toggle`).onclick = () => void runAudio(track, async (isCurrent) => {
       if (playing[track]) {
-        await call("audio-stop", { track });
+        await core.invoke("audio_set_enabled", { track, enabled: false }).catch(() => undefined);
+        if (audioStreamAttached[track]) {
+          await call("audio-stop", { track }).catch(() => undefined);
+        }
         if (!isCurrent()) return;
         playing[track] = false;
+        audioStreamAttached[track] = false;
         delete liveAudioPeak[track];
         audioLoss.delete(track);
         audioStatus[track] = "Остановлено";
       } else {
-        if (!canCapture() || !choices[track]) return;
-        const scope = await commandScope();
-        if (!isCurrent()) return;
+        const deviceId = choices[track] || "default";
+        choices[track] = deviceId;
         delete audioLevel[track];
         delete liveAudioPeak[track];
-        audioStatus[track] = "Подключение…";
-        let stopped = false;
-        let lost = false;
-        await call("audio-start", { ...scope, track, sourceId: choices[track] }, (value) => {
-          if (!isCurrent()) return;
-          if (value.kind === "audio-signal") {
-            liveAudioPeak[track] = Number.isFinite(value.peak) ? value.peak : 0;
-            if (selectedTab === "focus") drawSignalWave();
-            return;
-          }
-          if (value.kind === "audio-ready") {
-            audioLoss.delete(track);
-            audioStatus[track] = "Дорожка подключена";
-          } else if (value.kind === "utterance" && value.text) {
-            transcript = [...transcript.slice(-49), { track, text: value.text }];
-          } else if (value.kind === "audio-loss") {
-            lost = true;
-            delete liveAudioPeak[track];
-            audioLoss.add(track);
-            audioStatus[track] = value.message || "Часть звука потеряна";
-          } else if (value.kind === "audio-stopped") {
-            stopped = true;
-            delete liveAudioPeak[track];
-            playing[track] = false;
-            audioStatus[track] = lost ? "Запись прервана" : "Остановлено";
-          }
-          if (selectedTab === "focus") drawAudio();
-        });
+        audioStatus[track] = canCapture() ? "Подключение…" : "Включаем предпросмотр…";
+        drawAudio();
+        await core.invoke("audio_select_device", { track, deviceId }).catch(() => undefined);
+        const state = await core.invoke<AudioTrackStateEvent>("audio_set_enabled", { track, enabled: true });
         if (!isCurrent()) return;
-        playing[track] = !stopped;
+        playing[track] = state.mode !== "off";
+        audioLoss.delete(track);
+        audioStatus[track] = state.mode === "streaming"
+          ? "Дорожка подключена"
+          : "Локальный предпросмотр (звук не отправляется)";
+        if (canCapture() && playing[track]) {
+          await attachMeetingAudioStream(track);
+        }
       }
       if (selectedTab === "focus") drawAudio();
     });
@@ -3288,8 +4605,14 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
       failed: "Не удалось составить сводку. Можно повторить.",
       outdated: "В истории появились новые записи. Составьте сводку заново.",
     };
-    summary.textContent = result.state === "ready" ? result.text ?? "" : messages[result.state] ?? "";
-    summary.hidden = !summary.textContent;
+    const rawText = result.state === "ready" ? result.text ?? "" : messages[result.state] ?? "";
+    if (result.state === "ready" && rawText) {
+      renderFormattedSummary(summary, rawText);
+    } else {
+      summary.replaceChildren();
+      summary.textContent = rawText;
+    }
+    summary.hidden = !rawText;
     getSummary.hidden = result.state === "not_applicable" || result.state === "ready";
     getSummary.disabled = false;
     getSummary.textContent = result.state === "pending" ? "Проверить готовность" : "Сделать сводку";
@@ -3305,13 +4628,35 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
     try { drawSummary(await call<HistorySummary>("summarize", { meetingId })); }
     catch (error) { drawSummary({ state: "failed" }); throw error; }
   }));
+  let currentMeetingState: Summary["state"] | undefined;
+  const confirmDeleteText = confirmation.querySelector("p");
   deletion.onclick = () => {
+    if (confirmDeleteText) {
+      confirmDeleteText.textContent = currentMeetingState && currentMeetingState !== "closed"
+        ? "Встреча ещё не завершена. Завершить и удалить встречу, её реплики, ответы, сводку и разбор? Это действие нельзя отменить."
+        : "Удалить встречу, её реплики, ответы, сводку и разбор? Это действие нельзя отменить.";
+    }
     confirmation.hidden = false;
     cancelDelete.focus();
   };
   cancelDelete.onclick = () => { confirmation.hidden = true; deletion.focus(); };
   byId("confirm-delete-history").onclick = () => void run(async () => {
     if (!meetingId || confirmation.hidden) return;
+    if (currentMeetingState && currentMeetingState !== "closed") {
+      try {
+        const current = (await readActive()).meeting;
+        if (current && current.meetingId === meetingId) {
+          await call("end", { meetingId, expectedEpoch: current.epoch, commandLease: current.commandLease, opId: crypto.randomUUID() });
+          if (active?.meeting?.meetingId === meetingId) {
+            active = undefined;
+            syncNonActivatingState();
+          }
+        }
+      } catch (error) {
+        if (token === view && failure(error).code !== "not_found") throw error;
+      }
+      if (token !== view) return;
+    }
     try { await call("history-delete", { meetingId }); }
     catch (error) { if (token === view && failure(error).code !== "not_found") throw error; }
     if (token !== view) return;
@@ -3327,7 +4672,8 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
   }
   function drawMeeting(meeting: Summary): void {
     title.textContent = meeting.title || "Хронология";
-    deletion.hidden = meeting.state !== "closed";
+    currentMeetingState = meeting.state;
+    deletion.hidden = false;
   }
   async function load(): Promise<void> {
     const args = cursor ? { cursor } : {};
@@ -3354,6 +4700,7 @@ async function showHistory(meetingId?: string, returnToList?: () => void, notice
             disposeActiveReview();
             token = ++view;
             surface.dataset.view = "history";
+            shell.dataset.view = "history";
             surface.replaceChildren(...children);
             select("history");
             surface.scrollTop = scrollTop;
@@ -3435,7 +4782,6 @@ document.addEventListener("keydown", key => {
 byId("history-tab").onclick = () => {
   if (authenticated && allowsAccount()) void run(() => showHistory());
 };
-byId("size").onclick = () => void changeWindowMode();
 function drawInputState(status: InputState): void {
   inputState = status;
   const button = document.getElementById("click-through") as HTMLButtonElement | null;
@@ -3444,12 +4790,27 @@ function drawInputState(status: InputState): void {
     button.setAttribute("aria-pressed", String(status.clickThrough));
     button.title = status.clickThroughReason ?? `${status.clickThroughShortcut} — переключить сквозные клики`;
   }
+  const menuButton = document.getElementById("menu-click-through") as HTMLButtonElement | null;
+  if (menuButton) {
+    menuButton.hidden = !status.clickThroughAvailable && !status.clickThrough;
+    menuButton.disabled = changingInput;
+    menuButton.textContent = status.clickThrough ? "Отключить сквозные клики" : "Сквозные клики";
+    menuButton.title = status.clickThroughReason ?? `${status.clickThroughShortcut} — переключить сквозные клики`;
+  }
   const hint = document.getElementById("click-through-hint");
   if (hint) {
     hint.textContent = status.clickThroughReason
       ?? `Сочетание клавиш: ${status.clickThroughShortcut} — включить или отключить сквозные клики.`;
   }
-  byId("size").title = status.modeShortcutRegistered ? `${status.modeShortcut}. ${status.reason}` : "Сочетание смены размера недоступно";
+  const bossKeyHint = document.getElementById("boss-key-hint");
+  if (bossKeyHint) {
+    const shortcut = status.bossKeyShortcut ?? "Ctrl+Shift+H";
+    bossKeyHint.textContent = status.bossKeyRegistered === false
+      ? `Скрыть / показать окно: сочетание ${shortcut} занято или недоступно.`
+      : `Скрыть / показать окно: ${shortcut}`;
+  }
+  const sizeBtn = document.getElementById("size");
+  if (sizeBtn) sizeBtn.title = status.modeShortcutRegistered ? `${status.modeShortcut}. ${status.reason}` : "Сочетание смены размера недоступно";
   const note = byId("input-status");
   note.textContent = status.clickThrough ? `Клики проходят сквозь окно · ${status.clickThroughShortcut} — вернуть управление` : "";
   note.hidden = !note.textContent;
@@ -3475,26 +4836,50 @@ async function toggleClickThrough(): Promise<void> {
     }
   }
 }
-// Linux X11 + WebKitGTK: force a full compositor repaint on focus/dialog close so transparent backbuffer clears cleanly.
-const refreshCompositor = (): void => {
-  requestAnimationFrame(() => {
-    const root = document.documentElement;
-    const shell = document.querySelector<HTMLElement>(".shell");
-    root.style.opacity = "0.998";
-    if (shell) shell.style.transform = "translateZ(0.01px)";
-    requestAnimationFrame(() => {
-      root.style.opacity = "";
-      if (shell) shell.style.transform = "";
-    });
-  });
-};
-window.addEventListener("focus", refreshCompositor);
-window.addEventListener("blur", refreshCompositor);
-document.addEventListener("visibilitychange", refreshCompositor);
-byId("quit").onclick = () => void core.invoke("quit");
+window.addEventListener("focus", () => {
+  if (temporarilyLoweredAlwaysOnTop) setAlwaysOnTop(true);
+});
+document.addEventListener("selectstart", event => {
+  if (!isTextSelectionAllowed(event.target)) {
+    event.preventDefault();
+  }
+});
+document.addEventListener("dragstart", event => {
+  if (!isTextSelectionAllowed(event.target)) {
+    event.preventDefault();
+  }
+});
+document.addEventListener("pointerdown", event => {
+  if (lastNonActivating !== true) return;
+  const target = event.target;
+  if (target instanceof Element && target.closest("input, textarea, select")) {
+    syncNonActivatingState(true);
+  }
+});
+document.addEventListener("focusin", () => syncNonActivatingState());
+document.addEventListener("focusout", () => {
+  setTimeout(() => syncNonActivatingState(), 0);
+});
 drawFocusPreferences();
+syncNonActivatingState();
+const topbarEl = document.querySelector<HTMLElement>(".topbar");
+if (topbarEl) bindWindowDrag(topbarEl);
 showNeutral();
-byId<HTMLButtonElement>("visible-window-retry").onclick = event => void retryProtection(event.currentTarget as HTMLButtonElement);
+const initialWarningRetry = document.getElementById("visible-window-retry") as HTMLButtonElement | null;
+if (initialWarningRetry) {
+  initialWarningRetry.onclick = event => {
+    const button = event.currentTarget as HTMLButtonElement;
+    if (!hideFromCapture) {
+      button.disabled = true;
+      void core.invoke("set_window_privacy_mode", { hideFromCapture: true }).catch(error => {
+        button.disabled = false;
+        feedback(failure(error).message);
+      });
+      return;
+    }
+    void retryProtection(button);
+  };
+}
 const initialPrivacy: { ready: boolean; pending?: Privacy } = { ready: false };
 await event.listen<Privacy>("privacy-state", ({ payload }) => {
   if (initialPrivacy.ready) updatePrivacy(payload);
@@ -3502,6 +4887,70 @@ await event.listen<Privacy>("privacy-state", ({ payload }) => {
 });
 await event.listen<InputState>("input-state", ({ payload }) => drawInputState(payload));
 await event.listen<WindowMode>("window-mode", ({ payload }) => setWindowPreference(payload));
+await event.listen<Record<Track, Source[]>>("audio-devices-changed", ({ payload }) => {
+  if (!payload) return;
+  sources = {
+    microphone: Array.isArray(payload.microphone) ? payload.microphone : [defaultAudioSource],
+    system: Array.isArray(payload.system) ? payload.system : [defaultAudioSource],
+  };
+  for (const track of tracks) {
+    if (!sources[track].some(source => source.id === choices[track])) {
+      choices[track] = sources[track].some(source => source.id === "default")
+        ? "default"
+        : sources[track][0]?.id ?? "";
+    }
+  }
+  if (authenticated && surface.dataset.view === "focus") {
+    for (const track of tracks) {
+      const select = document.getElementById(`${audioId(track)}-source`) as HTMLSelectElement | null;
+      if (select) {
+        select.replaceChildren(new Option("Выберите источник", ""),
+          ...sources[track].map(source => new Option(source.label, source.id)));
+        select.value = choices[track];
+      }
+    }
+    drawAudio();
+  }
+});
+await event.listen<AudioTrackStateEvent>("audio-state-changed", ({ payload }) => {
+  if (!payload || !tracks.includes(payload.track)) return;
+  const track = payload.track;
+  playing[track] = payload.mode !== "off";
+  if (payload.selectedDeviceId) choices[track] = payload.selectedDeviceId;
+  if (payload.mode === "off") {
+    audioStreamAttached[track] = false;
+    delete liveAudioPeak[track];
+    pushWaveSamples(track, 0, 0, [], true);
+    audioStatus[track] = payload.lastError || "Остановлено";
+  } else if (payload.lastError) {
+    audioStatus[track] = payload.lastError;
+  } else if (payload.fallbackActive) {
+    audioStatus[track] = "Переключено на системное устройство по умолчанию";
+  } else if (payload.suspended) {
+    pushWaveSamples(track, 0, 0, [], true);
+    audioStatus[track] = payload.mode === "streaming" ? "Ожидание звука…" : "Локальный предпросмотр · тишина";
+  } else if (payload.mode === "streaming") {
+    audioStatus[track] = "Дорожка подключена";
+  } else {
+    audioStatus[track] = "Локальный предпросмотр (звук не отправляется)";
+  }
+  if (authenticated && surface.dataset.view === "focus") drawAudio();
+});
+await event.listen<AudioLevelEvent>("audio-level", ({ payload }) => {
+  if (!payload || !tracks.includes(payload.track)) return;
+  const track = payload.track;
+  if (!playing[track]) return;
+  liveAudioPeak[track] = Number.isFinite(payload.peak) ? payload.peak : 0;
+  audioLevel[track] = Number.isFinite(payload.rms) ? payload.rms : 0;
+  if (authenticated && surface.dataset.view === "focus") {
+    pushWaveSamples(track, audioLevel[track] ?? 0, liveAudioPeak[track] ?? 0, Array.isArray(payload.bands) ? payload.bands : [], Boolean(payload.suspended));
+    const meter = document.getElementById(`${audioId(track)}-level`) as HTMLMeterElement | null;
+    if (meter) {
+      meter.hidden = false;
+      meter.value = audioLevel[track] ?? 0;
+    }
+  }
+});
 await event.listen<{ state: string; generation: number; message: string }>("sidecar-status", ({ payload }) => {
   if (payload.generation !== privacy.generation) return;
   const statusEl = document.getElementById("input-status");
@@ -3533,7 +4982,8 @@ await event.listen<{ state: string; generation: number; message: string }>("side
 });
 if (focusPreferences.expanded) await changeWindowMode(true);
 drawInputState(await core.invoke<InputState>("input_state"));
-const initial = await core.invoke<Privacy & { modeRevision?: number; fitTicket?: number; appVersion?: string }>("privacy_state");
+const initial = await core.invoke<Privacy & { hideFromCapture?: boolean; modeRevision?: number; fitTicket?: number; appVersion?: string }>("privacy_state");
+if (typeof initial.hideFromCapture === "boolean") hideFromCapture = initial.hideFromCapture;
 appVersion = typeof initial.appVersion === "string" ? initial.appVersion : "";
 modeRevision = Math.max(modeRevision, initial.modeRevision ?? 0);
 fitTicket = Math.max(fitTicket, initial.fitTicket ?? 0);

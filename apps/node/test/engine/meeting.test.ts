@@ -374,3 +374,213 @@ describe('дорожки', () => {
     expect(deltas.map((d) => d.textDelta).join('')).toBe(fullText);
   });
 });
+
+describe('эхоподавление, черновики и обратный cross-bleed', () => {
+  it('подавляет эхо на me даже пока реплика them задерживается в Prep на проверке классификатора', async () => {
+    // Slow down fast-model classifier so `them` stays queued inside Prep while `me` echo finalizes first.
+    fake.behaviors['fast-model'] = { firstTokenMs: 900, tokenMs: 10, text: 'YES' };
+    const phrase = 'Давайте подробно разберём архитектуру вашего сервиса оплаты';
+
+    say('them', phrase);
+    // At this moment `them` has closed its STT utterance (openText === '') and is waiting inside Prep!
+    expect(out).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(150);
+    // Acoustic echo arrives on `me` BEFORE Prep finishes classifying `them`.
+    say('me', 'подробно разберём архитектуру вашего сервиса оплаты');
+    expect(out.filter((u) => u.lane === 'me')).toHaveLength(0);
+    expect(events('utterance').filter((e) => e.lane === 'me')).toHaveLength(0);
+
+    // Classifier finishes -> `them` utterance is delivered cleanly once.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ lane: 'them', text: phrase, verdict: 'question' });
+  });
+
+  it('фильтрует эхо-transcriptDraft на дорожке me и гасит мелькнувший частичный черновик', async () => {
+    const desktopEvents: Array<{ kind: string; lane?: string; questionText?: string }> = [];
+    meeting.close();
+    speech = new FakeSpeech();
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log: pino({ level: 'silent' }),
+    };
+    meeting = new Meeting({
+      snapshot, autoAnswer: true, deps,
+      desktop: { onEvent: (e) => desktopEvents.push(e as never), canServe: () => true },
+    });
+    attach(meeting);
+
+    // Live speech on `them`
+    draft('them', 'Расскажите про устройство индексов в PostgreSQL');
+    // Immediate echo draft on `me` must never be emitted to desktop UI
+    draft('me', 'про устройство индексов в PostgreSQL');
+    await vi.advanceTimersByTimeAsync(150);
+
+    const meDrafts = desktopEvents.filter((e) => e.kind === 'transcriptDraft' && e.lane === 'me');
+    expect(meDrafts).toHaveLength(0);
+
+    // Genuine user draft on `me` passes through, and if a subsequent draft becomes echo of `them`, it clears to ''
+    draft('me', 'Мой ответ начинается сейчас');
+    expect(desktopEvents.filter((e) => e.kind === 'transcriptDraft' && e.lane === 'me').at(-1))
+      .toMatchObject({ questionText: 'Мой ответ начинается сейчас' });
+
+    await vi.advanceTimersByTimeAsync(120);
+    say('them', 'Объясните разницу между потоками и процессами');
+    draft('me', 'Объясните разницу между потоками и процессами');
+    expect(desktopEvents.filter((e) => e.kind === 'transcriptDraft' && e.lane === 'me').at(-1))
+      .toMatchObject({ questionText: '' });
+  });
+
+  it('отбрасывает обратный cross-bleed дубликат me -> them при двух активных каналах, не глуша реальные вопросы', async () => {
+    say('me', 'Я проектировал отказоустойчивый кластер Kafka с тремя брокерами');
+    expect(out.at(-1)).toMatchObject({ lane: 'me' });
+
+    await vi.advanceTimersByTimeAsync(600);
+    // Candidate's own voice bled into `them` channel
+    say('them', 'проектировал отказоустойчивый кластер Kafka с тремя брокерами');
+    expect(out.filter((u) => u.lane === 'them')).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(400);
+    // Real follow-up question from interviewer on the same topic passes through and triggers autoAnswer
+    say('them', 'Какой фактор репликации вы ставили в кластере Kafka?');
+    expect(out.filter((u) => u.lane === 'them')).toHaveLength(1);
+    expect(out.at(-1)).toMatchObject({ lane: 'them', verdict: 'question', autoTriggered: true });
+  });
+
+  it('сбрасывает раннюю подготовку Prep, если на them сработал pause на префиксе, а финал подавлен как обратный cross-bleed', async () => {
+    fake.behaviors['smart-model'] = { hang: true };
+    say('me', 'Что мы делали для ускорения сборки монорепозитория в проекте');
+
+    await vi.advanceTimersByTimeAsync(300);
+    // Prefix arrives on `them` and triggers `onPause` early preparation, then final `piece` arrives before `utterance_end`
+    handles.them.audio(Buffer.alloc(16000));
+    last('them').emit({ kind: 'piece', text: 'Что мы делали для ускорения', confidence: 0.9, startSec: 0, endSec: 0.3 });
+    last('them').emit({ kind: 'pause' });
+    expect(fake.calls).toHaveLength(1);
+    last('them').emit({ kind: 'piece', text: 'сборки монорепозитория в проекте', confidence: 0.9, startSec: 0.3, endSec: 0.6 });
+    last('them').emit({ kind: 'utterance_end' });
+
+    await vi.advanceTimersByTimeAsync(50);
+    // Reverse echo suppression must cancel the stale early preparation via prep.newWords()
+    expect(fake.calls[0]!.aborted).toBe(true);
+    expect(out.filter((u) => u.lane === 'them')).toHaveLength(0);
+  });
+});
+
+describe('одноканальный режим (single-channel)', () => {
+  it('режим только me без speaker (desktop): перемаршрутизирует вопрос интервьюера в them и запускает autoAnswer, ответы оставляет в me', async () => {
+    meeting.close();
+    speech = new FakeSpeech();
+    sink = [];
+    out = [];
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({}), log: pino({ level: 'silent' }),
+    };
+    meeting = new Meeting({
+      snapshot, autoAnswer: true, deps,
+      desktop: { onEvent: () => {}, canServe: () => true },
+    });
+    // Attach ONLY `me` (e.g. one room / single microphone, `them` not connected)
+    const meHandle = meeting.attachLane('me', (u) => out.push(u), () => {});
+
+    const sayMeOnly = (text: string): void => {
+      meHandle.audio(Buffer.alloc(16000));
+      speech.streams('me').at(-1)!.emit({ kind: 'piece', text, confidence: 0.92, startSec: 0, endSec: 0.6 });
+      speech.streams('me').at(-1)!.emit({ kind: 'utterance_end' });
+    };
+
+    // Interviewer asks a question into the single active microphone
+    sayMeOnly('Как устроен сборщик мусора в движке V8?');
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ lane: 'them', verdict: 'question', autoTriggered: true });
+    expect(events('utterance')[0]).toMatchObject({ lane: 'them', verdict: 'question' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fake.calls).toHaveLength(1);
+
+    // Candidate answers declaratively into the same microphone -> stays on `me`, no new generation!
+    sayMeOnly('Сборщик мусора делит кучу на молодое и старое поколения объектов.');
+    expect(out).toHaveLength(2);
+    expect(out[1]).toMatchObject({ lane: 'me', verdict: null, autoTriggered: false });
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it('не включает single-channel при двух подключённых каналах даже после >20 с тишины на them и не смешивает speaker ID между каналами', async () => {
+    meeting.close();
+    speech = new FakeSpeech();
+    sink = [];
+    out = [];
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({ SINGLE_CHANNEL_DIARIZE: 'true' }),
+      log: pino({ level: 'silent' }),
+    };
+    meeting = new Meeting({
+      snapshot, autoAnswer: true, deps,
+      desktop: { onEvent: () => {}, canServe: () => true },
+    });
+    attach(meeting);
+
+    // `me` sends audio for 25 seconds while `them` is Suspended (0 PCM frames sent, but `them` stream IS attached!)
+    handles.me.audio(Buffer.alloc(16000));
+    await vi.advanceTimersByTimeAsync(25_000);
+    handles.me.audio(Buffer.alloc(16000));
+    last('me').emit({ kind: 'piece', text: 'Алло, меня сейчас хорошо слышно?', confidence: 0.95, startSec: 0, endSec: 0.5, speaker: '0' });
+    last('me').emit({ kind: 'utterance_end' });
+
+    // Must remain on `me` without triggering false autoAnswer!
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ lane: 'me', verdict: null, autoTriggered: false });
+    expect(fake.calls).toHaveLength(0);
+
+    // Later `them` speaks with its own local speaker '0', and `me` answers after >20s silence on `them` with local speaker '0'
+    handles.them.audio(Buffer.alloc(16000));
+    last('them').emit({ kind: 'piece', text: 'Расскажите про индексы в базе данных?', confidence: 0.95, startSec: 0, endSec: 0.6, speaker: '0' });
+    last('them').emit({ kind: 'utterance_end' });
+    await vi.advanceTimersByTimeAsync(25_000);
+
+    handles.me.audio(Buffer.alloc(16000));
+    last('me').emit({ kind: 'piece', text: 'Индексы ускоряют выборку строк по ключу.', confidence: 0.95, startSec: 1, endSec: 1.8, speaker: '0' });
+    last('me').emit({ kind: 'utterance_end' });
+    expect(out.at(-1)).toMatchObject({ lane: 'me', verdict: null, autoTriggered: false });
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it('разделяет роли me и them по меткам speaker (в режимах только me и только them)', async () => {
+    meeting.close();
+    speech = new FakeSpeech();
+    sink = [];
+    out = [];
+    const deps: EngineDeps = {
+      core: {} as CoreApi, speech, text: () => fake, sink: { push: (e) => { sink.push(e); } },
+      prompts: EMPTY_PROMPTS, config: loadEngineConfig({ SINGLE_CHANNEL_DIARIZE: 'true' }),
+      log: pino({ level: 'silent' }),
+    };
+    meeting = new Meeting({ snapshot, autoAnswer: true, deps });
+    // Attach ONLY `them` (e.g. mixed mono call recording / loopback with both voices)
+    const themHandle = meeting.attachLane('them', (u) => out.push(u), () => {});
+
+    const sayDiarized = (speaker: string, text: string): void => {
+      themHandle.audio(Buffer.alloc(16000));
+      speech.streams('them').at(-1)!.emit({ kind: 'piece', text, confidence: 0.95, startSec: 0, endSec: 0.5, speaker });
+      speech.streams('them').at(-1)!.emit({ kind: 'utterance_end' });
+    };
+
+    // Speaker A greets first -> not yet locked, then asks a question -> bound to `them`
+    sayDiarized('spk_0', 'Здравствуйте, добрый день.');
+    sayDiarized('spk_0', 'Расскажите про транзакции и уровни изоляции?');
+    expect(out[1]).toMatchObject({ lane: 'them', verdict: 'question', autoTriggered: true });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fake.calls).toHaveLength(1);
+
+    // Speaker B answers -> bound to `me` even on `them`-only physical stream (no Prep / no autoAnswer)
+    sayDiarized('spk_1', 'В PostgreSQL по умолчанию используется уровень Read Committed.');
+    expect(out[2]).toMatchObject({ lane: 'me', verdict: null, autoTriggered: false });
+    expect(fake.calls).toHaveLength(1);
+
+    // Speaker A makes a non-question remark -> stays bound to `them`
+    sayDiarized('spk_0', 'Хорошо, понятно, спасибо.');
+    expect(out[3]).toMatchObject({ lane: 'them', verdict: 'not_question', autoTriggered: false });
+  });
+});

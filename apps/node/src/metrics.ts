@@ -1,4 +1,5 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import type { NexaraKeyPoolSummary } from './providers/nexara-key-pool.js';
 
 export interface SpeechConnectionMetricsSnapshot {
   provider: string;
@@ -20,6 +21,7 @@ export interface Metrics {
   laneReconnects?: number;
   circuitBreakerTrips?: number;
   speechConnections?: SpeechConnectionMetricsSnapshot;
+  nexaraKeys?: NexaraKeyPoolSummary;
 }
 
 export interface MetricsRecorder {
@@ -156,6 +158,23 @@ export function formatNodeMetricsPrometheus(m: Metrics): string {
       '# HELP ghosttalk_node_speech_audio_bytes_sent_total Total audio bytes sent to speech provider.',
       '# TYPE ghosttalk_node_speech_audio_bytes_sent_total counter',
       `ghosttalk_node_speech_audio_bytes_sent_total{provider="${p}"} ${finite(m.speechConnections.audioBytesSent)}`,
+    );
+  }
+
+  if (m.nexaraKeys) {
+    lines.push(
+      '# HELP ghosttalk_node_nexara_keys_healthy Healthy Nexara API keys in pool.',
+      '# TYPE ghosttalk_node_nexara_keys_healthy gauge',
+      `ghosttalk_node_nexara_keys_healthy ${finite(m.nexaraKeys.healthyKeys)}`,
+      '# HELP ghosttalk_node_nexara_keys_dead Dead or exhausted Nexara API keys in pool.',
+      '# TYPE ghosttalk_node_nexara_keys_dead gauge',
+      `ghosttalk_node_nexara_keys_dead ${finite(m.nexaraKeys.deadKeys)}`,
+      '# HELP ghosttalk_node_nexara_remaining_minutes_total Estimated total remaining Nexara minutes across pool.',
+      '# TYPE ghosttalk_node_nexara_remaining_minutes_total gauge',
+      `ghosttalk_node_nexara_remaining_minutes_total ${finite(m.nexaraKeys.totalRemainingMinutes).toFixed(1)}`,
+      '# HELP ghosttalk_node_nexara_activated_remaining_minutes Estimated remaining Nexara minutes on activated keys.',
+      '# TYPE ghosttalk_node_nexara_activated_remaining_minutes gauge',
+      `ghosttalk_node_nexara_activated_remaining_minutes ${finite(m.nexaraKeys.activatedRemainingMinutes).toFixed(1)}`,
     );
   }
 

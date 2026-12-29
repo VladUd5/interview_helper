@@ -94,6 +94,9 @@ compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-f
   assert.ok(services.proxy.volumes.some(volume => volume.source.endsWith("/beta/Caddyfile") && volume.read_only));
   assert.ok(!services.proxy.volumes.some(volume => volume.target === "/var/www/downloads"));
 '
+mkdir -p "$work/nexara-keys" "$work/nexara-state"
+export NEXARA_KEYS_HOST_DIR="$work/nexara-keys"
+export NEXARA_STATE_HOST_DIR="$work/nexara-state"
 target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml -f deploy/beta/compose.models02.yml --env-file "$work/env")
 "${target_compose[@]}" config --format json | node --input-type=module -e '
   import assert from "node:assert/strict";
@@ -106,25 +109,54 @@ target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml 
   assert.equal(env.REPLIKA_CODEX_BIN, "");
   assert.equal(env.NEXARA_API_KEY, "fixture-nexara");
   assert.equal(env.NEXARA_DELAY_MS, "80");
+  assert.equal(env.NEXARA_KEY_STATE_FILE, "/var/lib/replika/nexara-state/usage.json");
+  assert.equal(env.NEXARA_KEY_DEFAULT_MINUTES, "120");
+  assert.equal(env.NEXARA_BILLING_SYNC_ENABLED, "1");
+  assert.equal(env.NEXARA_BILLING_SYNC_INTERVAL_MS, "86400000");
+  assert.equal(env.OPENROUTER_STT_FALLBACK, "1");
+  assert.equal(env.OPENROUTER_STT_MODEL, "google/gemini-2.5-flash");
   assert.equal(env.LLM_FIRST_TOKEN_HARD_MS, "12000");
   assert.equal(env.LLM_FIRST_TOKEN_SOFT_MS, "6000");
   assert.equal(env.RACE_ON_DEADLINE, "0");
+  assert.ok((services.node.volumes ?? []).some(volume => volume.target === "/var/lib/replika/nexara-state" && !volume.read_only));
   assert.equal(services.core.environment.EXPECTED_SPEECH_PROVIDER, "nexara");
   assert.equal(services.core.environment.TARGET_CATALOG_FILE, "config/catalog.nexara.yaml");
   assert.equal(services.core.environment.RAG_EMBEDDING_ENABLED, "false");
   assert.equal(services.core.environment.RAG_EMBEDDING_API_KEY, "fixture-rag-embed");
   for (const service of [services.core, services.db, services.proxy, services["review-worker"]]) {
     assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEY"));
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEYS"));
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEYS_FILE"));
+    assert.ok(!(service.volumes ?? []).some(volume => volume.target === "/run/secrets/nexara"));
+    assert.ok(!(service.volumes ?? []).some(volume => volume.target === "/var/lib/replika/nexara-state"));
   }
   for (const service of [services.node, services["review-worker"], services.db, services.proxy]) {
     assert.ok(!Object.hasOwn(service.environment ?? {}, "RAG_EMBEDDING_API_KEY"));
   }
 '
-if NEXARA_API_KEY='' "${target_compose[@]}" config --quiet 2> "$work/nexara-error"; then
-  printf '%s\n' 'Target overlay accepted a missing Nexara key.' >&2
-  exit 1
-fi
-rg -q 'NEXARA_API_KEY' "$work/nexara-error"
+NEXARA_API_KEY='' NEXARA_API_KEYS='' NEXARA_API_KEYS_FILE='/run/secrets/nexara/api_keys_nexara' \
+  "${target_compose[@]}" config --format json | node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFileSync } from "node:fs";
+  const { services } = JSON.parse(readFileSync(0, "utf8"));
+  assert.equal(services.node.environment.NEXARA_API_KEY, "");
+  assert.equal(services.node.environment.NEXARA_API_KEYS_FILE, "/run/secrets/nexara/api_keys_nexara");
+  assert.ok((services.node.volumes ?? []).some(volume => volume.target === "/run/secrets/nexara" && volume.read_only));
+  for (const service of [services.core, services.db, services.proxy, services["review-worker"]]) {
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEYS_FILE"));
+    assert.ok(!Object.hasOwn(service.environment ?? {}, "NEXARA_API_KEYS"));
+    assert.ok(!(service.volumes ?? []).some(volume => volume.target === "/run/secrets/nexara"));
+  }
+'
+NEXARA_API_KEY='' NEXARA_API_KEYS='nx-pool-a,nx-pool-b' NEXARA_API_KEYS_FILE='' \
+  "${target_compose[@]}" config --format json | node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { readFileSync } from "node:fs";
+  const { services } = JSON.parse(readFileSync(0, "utf8"));
+  assert.equal(services.node.environment.NEXARA_API_KEY, "");
+  assert.equal(services.node.environment.NEXARA_API_KEYS, "nx-pool-a,nx-pool-b");
+  assert.equal(services.node.environment.NEXARA_API_KEYS_FILE, "");
+'
 # Verify review-worker does not inherit PROVIDER_GETAPI_KEY when REVIEW_MODEL_API_KEY is unset.
 grep -v '^REVIEW_MODEL_API_KEY=' "$work/env" > "$work/env-no-review-key"
 docker compose -f deploy/compose.yml -f deploy/beta/compose.yml --env-file "$work/env-no-review-key" config --format json | node --input-type=module -e '

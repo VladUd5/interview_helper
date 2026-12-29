@@ -695,7 +695,7 @@ export class MeetingEngine {
       }
     });
     const safeDeps = { ...withoutSearch, ...(meter ? { meter, speech: meter.speech } : {}), sink: { push: (event: Parameters<EngineDeps['sink']['push']>[0]) =>
-      this.deps.sink.push({ ...event, epoch: sessionEpoch }) }, config: { ...withoutSearch.config, earlyStart: false, classifierEnabled: false } };
+      this.deps.sink.push({ ...event, epoch: sessionEpoch }) }, config: { ...withoutSearch.config, earlyStart: false } };
     const meeting = new Meeting({ snapshot, autoAnswer, deps: sessionEpoch === undefined ? this.deps : safeDeps, history,
       ...(account ? { canServe: accountActive } : {}),
       ...(session ? { desktop: { canServe, onEvent: (event) => { if (canServe()) session.publish(event); } } } : {}) });

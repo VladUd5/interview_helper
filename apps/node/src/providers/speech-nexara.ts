@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import type { Logger } from 'pino';
 import type { SpeechOpen, SpeechProvider, SpeechSignal, SpeechStream } from './speech.js';
 import type { SpeechConnectionRecorder, SpeechConnectionsRecorder } from './speech-connections.js';
+import { NexaraKeyPool, type NexaraKeyLease, type NexaraKeyPoolSummary } from './nexara-key-pool.js';
 
 const DEFAULT_URL = 'wss://streaming.nexara.ru/v1/transcribe';
 const SAMPLE_RATE = 16_000;
@@ -12,28 +13,88 @@ const KEEPALIVE_MS = 10_000;
 const DRAIN_TIMEOUT_MS = 2_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000] as const;
+const KEY_FAILOVER_DELAY_MS = 50;
 const MAX_SOCKET_BUFFERED_BYTES = 1024 * 1024;
 const RETRY_RESET_AFTER_MS = 30_000;
 const DISPATCH_WINDOW = 100;
 const validOffset = (value: number | undefined): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const PING_TIMEOUT_MS = 3_000;
+const KEY_FATAL_EVENT_CODES = new Set([
+  'insufficient_balance',
+  'payment_required',
+  'unauthorized',
+  'invalid_api_key',
+  'forbidden',
+  'account_disabled',
+  'billing_exhausted',
+]);
+const KEY_RATE_LIMIT_EVENT_CODES = new Set([
+  'concurrent_session_limit',
+  'rate_limit_exceeded',
+  'too_many_requests',
+]);
 
-interface NexaraWord { start?: number; end?: number }
+interface NexaraWord {
+  start?: number; end?: number;
+  speaker?: string | number | null; speaker_id?: string | number | null;
+}
 interface NexaraEvent {
   type?: string; code?: string; model?: string; delay_ms?: number; text?: string;
   words?: NexaraWord[]; turn?: number; start?: number; end?: number; confidence?: number | null;
+  speaker?: string | number | null; speaker_id?: string | number | null;
+}
+
+function normalizeSpeakerId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function extractNexaraSpeaker(event: NexaraEvent, words: NexaraWord[]): string | undefined {
+  const top = normalizeSpeakerId(event.speaker) ?? normalizeSpeakerId(event.speaker_id);
+  if (top !== undefined) return top;
+  if (words.length === 0) return undefined;
+  const counts = new Map<string, number>();
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const w of words) {
+    const spk = normalizeSpeakerId(w?.speaker) ?? normalizeSpeakerId(w?.speaker_id);
+    if (spk === undefined) continue;
+    const next = (counts.get(spk) ?? 0) + 1;
+    counts.set(spk, next);
+    if (next > bestCount) {
+      best = spk;
+      bestCount = next;
+    }
+  }
+  return best;
 }
 
 /** Realtime Nexara adapter. Delay and audio format are protocol invariants, never configurable. */
 export class NexaraSpeech implements SpeechProvider {
   readonly authoritativeTurns = true as const;
-  private activeStreams = 0;
-  private readonly maxStreams: number;
+  private readonly pool: NexaraKeyPool;
   private readonly streams = new Set<NexaraStream>();
+  private readonly lifecycle = new AbortController();
 
   constructor(private readonly a: {
-    apiKey: string;
+    apiKey?: string;
+    apiKeys?: readonly string[];
+    keysFile?: string;
+    keyCooldownMs?: number;
+    stateFile?: string;
+    defaultBudgetMinutes?: number;
+    realtimeRatePerSec?: number;
+    billingSyncEnabled?: boolean;
+    billingSyncIntervalMs?: number;
+    billingBaseUrl?: string;
+    fetchImpl?: typeof fetch;
     log: Logger;
     /** Constructor-only transport override for local WebSocket contract tests. */
     url?: string;
@@ -45,26 +106,38 @@ export class NexaraSpeech implements SpeechProvider {
     if (a.maxStreams !== undefined && (!Number.isSafeInteger(a.maxStreams) || a.maxStreams < 1 || a.maxStreams > 8)) {
       throw new RangeError('maxStreams must be an integer from 1 to 8');
     }
-    this.maxStreams = a.maxStreams ?? 8;
+    this.pool = new NexaraKeyPool({
+      apiKey: a.apiKey,
+      apiKeys: a.apiKeys,
+      keysFile: a.keysFile,
+      maxStreamsPerKey: a.maxStreams ?? 8,
+      cooldownMs: a.keyCooldownMs,
+      stateFile: a.stateFile,
+      defaultBudgetMinutes: a.defaultBudgetMinutes,
+      realtimeRatePerSec: a.realtimeRatePerSec,
+      billingSyncEnabled: a.billingSyncEnabled,
+      billingSyncIntervalMs: a.billingSyncIntervalMs,
+      billingBaseUrl: a.billingBaseUrl,
+      fetchImpl: a.fetchImpl,
+      log: a.log,
+    });
   }
 
   get capacity(): { active: number; max: number; available: number } {
-    return {
-      active: this.activeStreams,
-      max: this.maxStreams,
-      available: Math.max(0, this.maxStreams - this.activeStreams),
-    };
+    return this.pool.capacity;
+  }
+
+  keyPoolSummary(): NexaraKeyPoolSummary {
+    return this.pool.summary();
   }
 
   canOpenLanes(count: number): boolean {
-    if (!Number.isSafeInteger(count) || count < 0) return false;
-    if (!this.a.apiKey) return true;
-    return this.activeStreams + count <= this.maxStreams;
+    return this.pool.canOpenLanes(count);
   }
 
   /** Atomically reserves both independent lanes (`me` and `them`) or fails without leaking a single stream. */
   openPair(first: SpeechOpen, second: SpeechOpen): [SpeechStream, SpeechStream] {
-    if (this.a.apiKey && this.activeStreams + 2 > this.maxStreams) {
+    if (this.pool.hasKeys() && !this.pool.canOpenLanes(2)) {
       throw new Error('Nexara stream capacity is exhausted: 2 independent lanes are required');
     }
     const streamA = this.open(first);
@@ -78,25 +151,46 @@ export class NexaraSpeech implements SpeechProvider {
   }
 
   open(o: SpeechOpen): SpeechStream {
-    if (!this.a.apiKey) {
+    if (!this.pool.hasKeys()) {
       o.onSignal({ kind: 'status', state: 'unavailable' });
       return { write() {}, close() {} };
     }
-    if (this.activeStreams >= this.maxStreams) throw new Error('Nexara stream capacity is exhausted');
-    this.activeStreams++;
+    const lease = this.pool.acquire();
+    if (!lease) throw new Error('Nexara stream capacity is exhausted');
     let stream: NexaraStream | undefined;
     try {
-      stream = new NexaraStream(this.a, o, () => {
-        this.activeStreams--;
+      stream = new NexaraStream(this.a, o, this.pool, lease, () => {
         if (stream) this.streams.delete(stream);
       });
       this.streams.add(stream);
       return stream;
     }
-    catch (error) { this.activeStreams--; throw error; }
+    catch (error) { lease.release(); throw error; }
+  }
+
+  async transportProbe(): Promise<{ rttMs: number | null; at: number }> {
+    if (this.lifecycle.signal.aborted) return { rttMs: null, at: Date.now() };
+    const start = performance.now();
+    try {
+      const probeUrl = new URL(this.a.url ?? DEFAULT_URL);
+      if (probeUrl.protocol === 'wss:') probeUrl.protocol = 'https:';
+      else if (probeUrl.protocol === 'ws:') probeUrl.protocol = 'http:';
+      const res = await fetch(probeUrl, {
+        method: 'HEAD',
+        signal: AbortSignal.any([this.lifecycle.signal, AbortSignal.timeout(5_000)]),
+      });
+      if (res.status < 500) {
+        return { rttMs: Math.round(performance.now() - start), at: Date.now() };
+      }
+      return { rttMs: null, at: Date.now() };
+    } catch {
+      return { rttMs: null, at: Date.now() };
+    }
   }
 
   async shutdown(): Promise<void> {
+    this.lifecycle.abort();
+    this.pool.shutdown();
     await Promise.all([...this.streams].map((stream) => stream.shutdown()));
   }
 }
@@ -116,6 +210,7 @@ class NexaraStream implements SpeechStream {
   private lastAudioAt = Date.now();
   private sessionStartedAt = 0;
   private sentAudioBytes = 0;
+  private leaseSentBytes = 0;
   private confirmedAudioBytes = 0;
   private lastCompletedTurn = -1;
   private lastTurnSignature: string | undefined;
@@ -130,21 +225,30 @@ class NexaraStream implements SpeechStream {
   private billedMs: number | undefined;
   private readonly donePromise: Promise<void>;
   private resolveDone!: () => void;
-  private readonly currentTurn = new Map<number, { start: number; end: number }>();
+  private readonly currentTurn = new Map<number, { start: number; end: number; speaker?: string }>();
   private readonly provisionallyEndedTurns = new Set<number>();
   private readonly dispatch: { endBytes: number; at: number }[] = [];
   private readonly speechOnsets = new Map<number, number>();
+  private lease: NexaraKeyLease | undefined;
+  private readonly failedKeys = new Set<string>();
 
-  constructor(private readonly a: ConstructorParameters<typeof NexaraSpeech>[0], private readonly o: SpeechOpen, private readonly onFinished: () => void) {
+  constructor(
+    private readonly a: ConstructorParameters<typeof NexaraSpeech>[0],
+    private readonly o: SpeechOpen,
+    private readonly pool: NexaraKeyPool,
+    initialLease: NexaraKeyLease,
+    private readonly onFinished: () => void,
+  ) {
+    this.lease = initialLease;
     this.donePromise = new Promise<void>((resolve) => { this.resolveDone = resolve; });
     if (a.maxReconnects !== undefined && (!Number.isSafeInteger(a.maxReconnects) || a.maxReconnects < 0 || a.maxReconnects > RECONNECT_DELAYS_MS.length)) {
       throw new RangeError('maxReconnects must be between zero and three');
     }
     this.maxReconnects = a.maxReconnects ?? RECONNECT_DELAYS_MS.length;
-    this.keepalive = setInterval(() => this.sendKeepalive(), KEEPALIVE_MS);
-    this.keepalive.unref();
     this.emitStatus('connecting');
     this.connect();
+    this.keepalive = setInterval(() => this.sendKeepalive(), KEEPALIVE_MS);
+    this.keepalive.unref();
   }
 
   write(pcm: Buffer): void {
@@ -183,16 +287,16 @@ class NexaraStream implements SpeechStream {
   shutdown(): Promise<void> { this.close(); return this.donePromise; }
 
   private connect(): void {
-    if (this.done || this.closing) return;
+    if (this.done || this.closing || !this.lease) return;
     const generation = ++this.generation;
     this.connection = this.a.connections?.connection();
     const url = new URL(this.a.url ?? DEFAULT_URL);
     url.search = new URLSearchParams({
       encoding: 'pcm_s16le', sample_rate: String(SAMPLE_RATE), channels: '1',
-      diarize: 'false', turn_detection: 'smart', delay_ms: '80',
+      diarize: this.o.diarize ? 'true' : 'false', turn_detection: 'smart', delay_ms: '80',
     }).toString();
     const ws = new WebSocket(url, {
-      headers: { Authorization: `Bearer ${this.a.apiKey}` },
+      headers: { Authorization: `Bearer ${this.lease.key}` },
       handshakeTimeout: this.a.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
       maxPayload: 1024 * 1024,
     });
@@ -233,7 +337,7 @@ class NexaraStream implements SpeechStream {
       else { this.queue[0] = head.subarray(excess); this.queuedBytes -= excess; dropped += excess; }
     }
     if (dropped > 0) {
-      this.emitStatus(this.retryAttempts > 0 ? 'reconnecting' : 'connecting', undefined, dropped);
+      this.emitStatus(this.retryAttempts > 0 || this.failedKeys.size > 0 ? 'reconnecting' : 'connecting', undefined, dropped);
     }
   }
 
@@ -261,6 +365,7 @@ class NexaraStream implements SpeechStream {
       return;
     }
     this.sentAudioBytes += pcm.length;
+    this.leaseSentBytes += pcm.length;
     this.dispatch.push({ endBytes: this.sentAudioBytes, at: performance.now() });
     if (this.dispatch.length > DISPATCH_WINDOW) this.dispatch.shift();
     ws.send(pcm, { binary: true }, (error) => {
@@ -287,6 +392,7 @@ class NexaraStream implements SpeechStream {
       }
       clearTimeout(this.readinessTimer);
       this.ready = true;
+      this.failedKeys.clear();
       this.sessionStartedAt = performance.now();
       this.sentAudioBytes = 0;
       this.confirmedAudioBytes = 0;
@@ -312,15 +418,22 @@ class NexaraStream implements SpeechStream {
         const end = validOffset(words.at(-1)?.end) ? words.at(-1)!.end! : start;
         const turn = event.turn;
         if (typeof turn === 'number' && turn <= this.lastCompletedTurn) return;
+        const speaker = extractNexaraSpeaker(event, words);
         const onset = typeof turn === 'number' ? this.speechOnsets.get(turn) : undefined;
         if (typeof turn === 'number') {
           const prior = this.currentTurn.get(turn);
-          this.currentTurn.set(turn, { start: prior?.start ?? start, end });
+          const mergedSpeaker = speaker ?? prior?.speaker;
+          this.currentTurn.set(turn, {
+            start: prior?.start ?? start,
+            end,
+            ...(mergedSpeaker !== undefined ? { speaker: mergedSpeaker } : {}),
+          });
           if (this.currentTurn.size > 32) this.currentTurn.delete(this.currentTurn.keys().next().value!);
           this.speechOnsets.delete(turn);
         }
         this.confirmedAudioBytes = Math.max(this.confirmedAudioBytes, Math.floor(end * BYTES_PER_SEC / 1000));
         this.o.onSignal({ kind: 'transcript', text, startSec: start / 1000, endSec: end / 1000,
+          ...(speaker !== undefined ? { speaker } : {}),
           ...(onset !== undefined && text.trim() ? { firstWordMs: performance.now() - onset } : {}) });
       }
       return;
@@ -356,12 +469,14 @@ class NexaraStream implements SpeechStream {
       const start = [words[0]?.start, event.start, tracked?.start].find(validOffset) ?? 0;
       const end = [words.at(-1)?.end, event.end, tracked?.end].find(validOffset) ?? start;
       const text = typeof event.text === 'string' ? event.text : '';
+      const speaker = extractNexaraSpeaker(event, words) ?? tracked?.speaker;
       const signature = `${start}:${end}:${text.trim()}`;
       if (event.turn === undefined && signature === this.lastTurnSignature) return;
       this.lastTurnSignature = signature;
       this.confirmedAudioBytes = Math.max(this.confirmedAudioBytes, Math.floor(end * BYTES_PER_SEC / 1000));
       this.o.onSignal({ kind: 'turn_end', text, startSec: start / 1000, endSec: end / 1000,
         ...(event.turn !== undefined ? { turn: event.turn } : {}),
+        ...(speaker !== undefined ? { speaker } : {}),
         ...(typeof event.confidence === 'number' && Number.isFinite(event.confidence) ? { confidence: event.confidence } : {}) });
       if (event.turn !== undefined) {
         this.lastCompletedTurn = event.turn;
@@ -379,14 +494,95 @@ class NexaraStream implements SpeechStream {
     }
     if (event.type === 'error') {
       const error = new Error('Nexara provider returned an error');
+      if (event.code && KEY_FATAL_EVENT_CODES.has(event.code)) {
+        this.handleKeyFailure(generation, 'key_fatal', `event:${event.code}`, error);
+        return;
+      }
+      if (event.code && KEY_RATE_LIMIT_EVENT_CODES.has(event.code)) {
+        this.handleKeyFailure(generation, 'key_rate_limit', `event:${event.code}`, error);
+        return;
+      }
       if (event.code === 'billing_unavailable' || event.code === 'session_expired' || event.code === 'internal' || event.code === 'service_restart') {
         this.socketFailure(generation, error, event.code === 'service_restart' ? 1012 : undefined);
       } else this.terminalFailure(error);
     }
   }
 
+  private classifyKeyFailure(closeCode: number | undefined, httpStatus?: number): { kind: 'key_fatal' | 'key_rate_limit'; reason: string } | undefined {
+    if (httpStatus === 401 || httpStatus === 402 || httpStatus === 403) {
+      return { kind: 'key_fatal', reason: `http:${httpStatus}` };
+    }
+    if (closeCode === 4402) {
+      return { kind: 'key_fatal', reason: 'ws_close:4402' };
+    }
+    if (httpStatus === 429) {
+      return { kind: 'key_rate_limit', reason: 'http:429' };
+    }
+    if (closeCode === 4010) {
+      return { kind: 'key_rate_limit', reason: 'ws_close:4010' };
+    }
+    return undefined;
+  }
+
+  private handleKeyFailure(
+    generation: number,
+    kind: 'key_fatal' | 'key_rate_limit',
+    reason: string,
+    error: Error,
+    additionalLostBytes = 0,
+  ): void {
+    if (this.done || this.closing || generation !== this.generation) return;
+    this.generation++;
+    clearTimeout(this.readinessTimer);
+    this.clearPing();
+    this.connection?.finish(true);
+    this.connection = undefined;
+    const unconfirmed = Math.max(0, this.sentAudioBytes - this.confirmedAudioBytes);
+    const lostAudioBytes = unconfirmed + this.queuedBytes + this.partial.length + additionalLostBytes;
+    const reconnectLostBytes = unconfirmed + this.partial.length + additionalLostBytes;
+    this.sentAudioBytes = 0;
+    this.confirmedAudioBytes = 0;
+    this.partial = Buffer.alloc(0);
+    this.ready = false;
+    this.currentTurn.clear();
+    this.provisionallyEndedTurns.clear();
+    this.speechOnsets.clear();
+    this.dispatch.length = 0;
+    this.sessionStartedAt = 0;
+
+    const prevLease = this.lease;
+    if (prevLease) {
+      this.flushLeaseUsage(prevLease);
+      this.failedKeys.add(prevLease.key);
+      if (kind === 'key_fatal') prevLease.reportAuthOrBillingFailure(reason);
+      else prevLease.reportRateLimitFailure(reason);
+      prevLease.release();
+      this.lease = undefined;
+    }
+
+    const nextLease = this.pool.acquire(this.failedKeys);
+    if (nextLease) {
+      this.lease = nextLease;
+      this.a.log.warn({ prevKeyId: prevLease?.keyId, nextKeyId: nextLease.keyId, reason }, 'nexara key failover');
+      this.emitStatus('reconnecting', undefined, reconnectLostBytes);
+      this.ws.terminate();
+      this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connect(); }, KEY_FAILOVER_DELAY_MS);
+      this.reconnectTimer.unref();
+      return;
+    }
+
+    this.emitStatus('unavailable', undefined, lostAudioBytes);
+    this.finish(error);
+    this.ws.terminate();
+  }
+
   private socketFailure(generation: number, error: Error, closeCode: number | undefined, httpStatus?: number, additionalLostBytes = 0): void {
     if (this.done || this.closing || generation !== this.generation) return;
+    const keyFailure = this.classifyKeyFailure(closeCode, httpStatus);
+    if (keyFailure) {
+      this.handleKeyFailure(generation, keyFailure.kind, keyFailure.reason, error, additionalLostBytes);
+      return;
+    }
     this.generation++;
     clearTimeout(this.readinessTimer);
     this.clearPing();
@@ -410,6 +606,7 @@ class NexaraStream implements SpeechStream {
       && ![401, 402, 429].includes(httpStatus ?? -1)
       && !error.message.includes('protocol error');
     if (retryable && this.retryAttempts < this.maxReconnects) {
+      this.flushLeaseUsage(this.lease);
       this.emitStatus('reconnecting', undefined, reconnectLostBytes);
       const wait = RECONNECT_DELAYS_MS[this.retryAttempts++]!;
       this.ws.terminate();
@@ -488,9 +685,18 @@ class NexaraStream implements SpeechStream {
       ...(lostAudioBytes !== undefined ? { lostAudioBytes } : {}) });
   }
 
+  private flushLeaseUsage(lease: NexaraKeyLease | undefined): void {
+    if (!lease) return;
+    const usageMs = this.billedMs ?? Math.round((this.leaseSentBytes / BYTES_PER_SEC) * 1000);
+    this.leaseSentBytes = 0;
+    this.billedMs = undefined;
+    if (usageMs > 0) lease.recordUsage(usageMs);
+  }
+
   private finish(error?: Error): void {
     if (this.done) return;
     this.done = true;
+    const closedBilledMs = this.billedMs;
     this.connection?.finish(error !== undefined);
     this.connection = undefined;
     this.queue = [];
@@ -504,10 +710,13 @@ class NexaraStream implements SpeechStream {
     this.ws.removeAllListeners();
     this.ws.on('error', () => {});
     if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) this.ws.terminate();
+    this.flushLeaseUsage(this.lease);
+    this.lease?.release();
+    this.lease = undefined;
     this.onFinished();
     this.resolveDone();
     if (error) this.a.log.warn({ err: error.message }, 'nexara connection ended');
-    this.o.onSignal(error ? { kind: 'closed', error, ...(this.billedMs !== undefined ? { billedMs: this.billedMs } : {}) }
-      : { kind: 'closed', ...(this.billedMs !== undefined ? { billedMs: this.billedMs } : {}) });
+    this.o.onSignal(error ? { kind: 'closed', error, ...(closedBilledMs !== undefined ? { billedMs: closedBilledMs } : {}) }
+      : { kind: 'closed', ...(closedBilledMs !== undefined ? { billedMs: closedBilledMs } : {}) });
   }
 }

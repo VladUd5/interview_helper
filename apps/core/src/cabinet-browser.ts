@@ -93,6 +93,9 @@ function signedOut(message) {
   byId('no-events').hidden = true;
   byId('code').value = '';
   byId('email').value = '';
+  byId('account-password-input').value = '';
+  byId('account-password-status').textContent = '';
+  byId('account-password-delete').hidden = true;
   email = '';
   byId('context-form').reset();
   byId('context-form').hidden = true;
@@ -134,7 +137,11 @@ async function api(path, method = 'GET', body, extraHeaders = {}) {
   if (requestSession !== sessionVersion) { const stale = new Error('Устаревший запрос'); stale.stale = true; throw stale; }
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    const error = new Error(result.message || 'Не удалось выполнить запрос');
+    const errorCode = result.error || result.message;
+    const friendly = errorCode === 'not_allowed'
+      ? 'Регистрация для этой почты сейчас закрыта. Используйте приглашённый адрес или свяжитесь с поддержкой.'
+      : null;
+    const error = new Error(friendly || result.message || 'Не удалось выполнить запрос');
     error.status = response.status;
     error.code = result.error;
     throw error;
@@ -672,12 +679,28 @@ async function refreshModelLatency() {
     }
   } finally { if (request === latencyRequestGeneration) latencyRequest = false; scheduleLatencyPoll(); }
 }
+function renderPasswordStatus(configured) {
+  byId('account-password-status').textContent = configured
+    ? 'Пароль задан. Вы можете входить в десктопное приложение по почте и паролю.'
+    : 'Пароль не задан. Задайте пароль ниже, чтобы входить в десктопное приложение без кода из письма.';
+  byId('account-password-delete').hidden = !configured;
+}
 async function loadSettings() {
   view('settings');
   const renderVersion = viewVersion;
-  const [settingsSnapshot, { contexts }] = await Promise.all([api('/settings'), api('/settings/contexts')]);
+  const [settingsSnapshot, { contexts }, accessSnapshot] = await Promise.all([
+    api('/settings'),
+    api('/settings/contexts'),
+    api('/account/access').catch(() => null),
+  ]);
   const { choices, defaults = {}, models, reconciliationNotices = [] } = settingsSnapshot;
   if (renderVersion !== viewVersion || byId('settings').hidden) return;
+  if (accessSnapshot) renderPasswordStatus(Boolean(accessSnapshot.passwordConfigured));
+  else {
+    byId('account-password-status').textContent = 'Не удалось проверить статус пароля.';
+    byId('account-password-delete').hidden = true;
+  }
+  byId('account-password-input').value = '';
   contextRows = contexts;
   // The same authenticated settings response carries only sanitized aggregate metrics.
   renderModelLatency(settingsSnapshot);
@@ -785,6 +808,34 @@ async function loadSettings() {
 
 byId('open-settings').onclick = () => run(loadSettings, byId('open-settings'));
 byId('refresh-model-latency').onclick = () => void refreshModelLatency();
+byId('account-password-form').onsubmit = (event) => {
+  event.preventDefault();
+  const input = byId('account-password-input');
+  const password = input.value;
+  if (password.length < 12 || password.length > 128) {
+    notice('Пароль должен содержать от 12 до 128 символов.');
+    input.focus();
+    return;
+  }
+  const renderVersion = viewVersion;
+  input.value = '';
+  run(async () => {
+    const result = await api('/account/password', 'PUT', { password });
+    if (renderVersion !== viewVersion || byId('settings').hidden) return;
+    renderPasswordStatus(Boolean(result.passwordConfigured));
+    notice('Пароль сохранён. Сессии на других устройствах отозваны.');
+  }, byId('account-password-save'));
+};
+byId('account-password-delete').onclick = () => {
+  const renderVersion = viewVersion;
+  byId('account-password-input').value = '';
+  run(async () => {
+    const result = await api('/account/password', 'DELETE');
+    if (renderVersion !== viewVersion || byId('settings').hidden) return;
+    renderPasswordStatus(Boolean(result.passwordConfigured));
+    notice('Пароль удалён. Сессии на других устройствах отозваны.');
+  }, byId('account-password-delete'));
+};
 byId('context-form').onsubmit = (event) => {
   event.preventDefault();
   const title = byId('context-name').value.trim();

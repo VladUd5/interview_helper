@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod camera;
 mod input;
 mod privacy;
 mod sidecar;
 mod snapshot;
+mod stealth;
+mod window_surface;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use privacy::{State, Status};
@@ -80,6 +83,7 @@ impl FocusFitTickets {
 struct InitialState {
     #[serde(flatten)]
     privacy: State,
+    hide_from_capture: bool,
     mode_revision: u64,
     fit_ticket: u64,
     app_version: &'static str,
@@ -89,6 +93,7 @@ struct InitialState {
 struct Host {
     inner: Arc<Mutex<Inner>>,
     checking: Arc<tokio::sync::Mutex<()>>,
+    hide_from_capture: bool,
 }
 
 struct Inner {
@@ -162,12 +167,26 @@ impl Inner {
 
 impl Host {
     fn new() -> Self {
+        Self::with_hide_from_capture(true)
+    }
+
+    fn with_hide_from_capture(hide_from_capture: bool) -> Self {
+        let privacy = if hide_from_capture {
+            State {
+                status: Status::Checking,
+                generation: 0,
+                reason: None,
+            }
+        } else {
+            State {
+                status: Status::Visible,
+                generation: 1,
+                reason: None,
+            }
+        };
         Self {
             inner: Arc::new(Mutex::new(Inner {
-                privacy: State {
-                    status: Status::Checking,
-                    generation: 0,
-                },
+                privacy,
                 runtime: None,
                 backoff: sidecar::RestartBackoff::new(),
                 restarting: false,
@@ -178,7 +197,12 @@ impl Host {
                 next_attachment: 1,
             })),
             checking: Arc::new(tokio::sync::Mutex::new(())),
+            hide_from_capture,
         }
+    }
+
+    fn hide_from_capture(&self) -> bool {
+        self.hide_from_capture
     }
 
     fn state(&self) -> State {
@@ -195,7 +219,12 @@ impl Host {
             if inner.privacy.generation != previous.generation || previous.status == status {
                 return inner.privacy;
             }
-            inner.privacy = State { status, generation: previous.generation + 1 };
+            let reason = if status == Status::Unsupported && privacy::is_linux_wayland() {
+                Some("linux-wayland")
+            } else {
+                None
+            };
+            inner.privacy = State { status, generation: previous.generation + 1, reason };
             inner.backoff.reset();
             inner.restarting = false;
             let runtime = inner.runtime.take();
@@ -211,9 +240,13 @@ impl Host {
         }
         if !state.allows_account(state.generation) {
             let camera = window.state::<camera::Host>().inner().clone();
+            let audio = window.state::<audio::Host>().inner().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = camera.stop();
+                audio.stop_all();
             });
+        } else {
+            window.state::<audio::Host>().set_streaming_allowed(false);
         }
         state
     }
@@ -282,10 +315,28 @@ fn privacy_state(
     let mode_revision = mode.0.lock().expect("window mode lock").revision;
     InitialState {
         privacy: host.state(),
+        hide_from_capture: host.hide_from_capture(),
         mode_revision,
         fit_ticket: tickets.seed(),
         app_version: env!("CARGO_PKG_VERSION"),
     }
+}
+
+#[tauri::command]
+fn set_window_privacy_mode(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+    hide_from_capture: bool,
+) -> Result<(), Failure> {
+    if host.hide_from_capture() == hide_from_capture {
+        return Ok(());
+    }
+    privacy::save_hide_from_capture(hide_from_capture)
+        .map_err(|message| Failure::new("settings-unavailable", message))?;
+    app.state::<audio::Host>().close();
+    app.state::<camera::Host>().close();
+    app.state::<Host>().close();
+    app.restart();
 }
 
 #[tauri::command]
@@ -315,6 +366,15 @@ fn input_state(input: tauri::State<'_, input::Host>) -> input::State {
     input.state()
 }
 
+#[tauri::command]
+fn set_non_activating(
+    window: WebviewWindow,
+    enabled: bool,
+    focus_window: Option<bool>,
+) -> Result<(), String> {
+    stealth::set_non_activating(&window, enabled, focus_window.unwrap_or(false))
+}
+
 fn resolve_core_origin(app: &tauri::AppHandle) -> Result<(String, String), String> {
     let packaged_origin = app.path().resolve("runtime/core-origin", BaseDirectory::Resource).ok()
         .and_then(|path| fs::read_to_string(path).ok());
@@ -336,11 +396,26 @@ fn resolve_core_origin(app: &tauri::AppHandle) -> Result<(String, String), Strin
 
 fn spawn_browser_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let result = Command::new("xdg-open").arg(url).spawn();
+    let result = Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(url).spawn();
+    let result = Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     #[cfg(target_os = "windows")]
-    let result = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let result = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     let mut child = result.map_err(|_| "Не удалось открыть браузер".to_string())?;
     // The browser launcher is not part of our lifecycle, but its child still needs reaping.
     std::thread::spawn(move || { let _ = child.wait(); });
@@ -392,6 +467,13 @@ fn open_download_page(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+    window
+        .set_always_on_top(enabled)
+        .map_err(|_| "Не удалось изменить режим окна поверх остальных".into())
+}
+
+#[tauri::command]
 async fn set_click_through(
     window: WebviewWindow,
     input: tauri::State<'_, input::Host>,
@@ -411,6 +493,35 @@ async fn operate(
 ) -> Result<Value, Failure> {
     let host = host.inner().clone();
     let no_privacy = || Failure::new("privacy-unavailable", "Защита окна недоступна.");
+    if !host.authorized(generation) {
+        return Err(no_privacy());
+    }
+    if matches!(op, Operation::AudioSources) {
+        let audio = window.state::<audio::Host>().inner().clone();
+        let devices = tauri::async_runtime::spawn_blocking(move || audio.list_devices())
+            .await
+            .map_err(|_| Failure::new("audio-unavailable", "Не удалось получить список аудиоустройств."))??;
+        return serde_json::to_value(devices)
+            .map_err(|_| Failure::new("audio-unavailable", "Не удалось сериализовать список аудиоустройств."));
+    }
+    if matches!(op, Operation::AudioLevel) {
+        let track = match args.get("track").and_then(Value::as_str) {
+            Some("microphone") => audio::AudioTrack::Microphone,
+            Some("system") => audio::AudioTrack::System,
+            _ => return Err(Failure::new("invalid", "Выберите аудиоканал.")),
+        };
+        let source_id = args
+            .get("sourceId")
+            .and_then(Value::as_str)
+            .unwrap_or(audio::DEFAULT_DEVICE_ID)
+            .to_owned();
+        let audio = window.state::<audio::Host>().inner().clone();
+        let level = tauri::async_runtime::spawn_blocking(move || audio.check_level(track, &source_id))
+            .await
+            .map_err(|_| Failure::new("audio-unavailable", "Не удалось измерить уровень звука."))??;
+        return serde_json::to_value(level)
+            .map_err(|_| Failure::new("audio-unavailable", "Не удалось сериализовать уровень звука."));
+    }
     let runtime = {
         let mut inner = host.inner.lock().expect("host lock");
         if !inner.privacy.allows_account(generation) {
@@ -471,12 +582,12 @@ async fn operate(
     })
     .await
     .map_err(|_| Failure::new("runtime-unavailable", "Локальный клиент отключился."))?;
-    let (selection, failed_runtime) = {
+    let (selection, failed_runtime, streaming_allowed) = {
         let mut inner = host.inner.lock().expect("host lock");
         if !inner.privacy.allows_account(generation) {
             return Err(no_privacy());
         }
-        match &result {
+        let (selection, failed_runtime) = match &result {
             Ok(value) if matches!(op, Operation::Active) => (
                 inner.set_active(value.get("meeting").unwrap_or(&Value::Null)),
                 None,
@@ -509,8 +620,15 @@ async fn operate(
                 (inner.clear_media(), inner.runtime.take())
             }
             _ => (None, None),
-        }
+        };
+        let streaming_allowed = inner.capture_allowed && inner.active_meeting.is_some();
+        (selection, failed_runtime, streaming_allowed)
     };
+    window.state::<audio::Host>().set_streaming_allowed(streaming_allowed);
+    if matches!(op, Operation::SignOut) && result.is_ok() {
+        let audio = window.state::<audio::Host>().inner().clone();
+        tauri::async_runtime::spawn_blocking(move || audio.stop_all());
+    }
     if let Some(selection) = selection {
         tauri::async_runtime::spawn_blocking(move || snapshot::cancel(&selection));
     }
@@ -526,13 +644,18 @@ fn spawn_managed_sidecar(
     generation: u64,
     directory: &std::path::Path,
 ) -> Result<Arc<Sidecar>, Failure> {
+    let audio_ipc_path = window.state::<audio::Host>().ipc_path().map(str::to_owned);
     let host_cb = host.clone();
     let window_cb = window.clone();
     let dir_cb = directory.to_path_buf();
     let on_exit: sidecar::ExitHook = Arc::new(move || {
         schedule_sidecar_restart(host_cb.clone(), window_cb.clone(), generation, dir_cb.clone());
     });
-    Ok(Arc::new(Sidecar::start_with_exit_hook(directory, Some(on_exit))?))
+    Ok(Arc::new(Sidecar::start_with_exit_hook(
+        directory,
+        audio_ipc_path.as_deref(),
+        Some(on_exit),
+    )?))
 }
 
 fn schedule_sidecar_restart(
@@ -560,6 +683,7 @@ fn schedule_sidecar_restart(
         }
         (next, selection)
     };
+    window.state::<audio::Host>().set_streaming_allowed(false);
     if let Some(selection) = selection {
         tauri::async_runtime::spawn_blocking(move || snapshot::cancel(&selection));
     }
@@ -754,6 +878,121 @@ async fn on_window_thread<T: Send + 'static>(
     receiver.recv().await.ok_or(tauri::Error::FailedToReceiveMessage)?
 }
 
+#[derive(Default)]
+struct WindowDragState(Mutex<Option<WindowDragOrigin>>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowDragOrigin {
+    drag_id: u64,
+    cursor_x: f64,
+    cursor_y: f64,
+    window_x: i32,
+    window_y: i32,
+}
+
+fn compute_drag_position(origin: WindowDragOrigin, cursor_x: f64, cursor_y: f64) -> Option<(i32, i32)> {
+    if !cursor_x.is_finite() || !cursor_y.is_finite() {
+        return None;
+    }
+    let dx = (cursor_x - origin.cursor_x).round();
+    let dy = (cursor_y - origin.cursor_y).round();
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some((
+        origin.window_x.saturating_add(dx as i32),
+        origin.window_y.saturating_add(dy as i32),
+    ))
+}
+
+fn custom_drag_supported_on_platform() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+            return false;
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var("GDK_BACKEND").as_deref() != Ok("x11")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[tauri::command]
+async fn begin_window_drag(
+    window: WebviewWindow,
+    drag: tauri::State<'_, WindowDragState>,
+    drag_id: u64,
+) -> tauri::Result<bool> {
+    if !custom_drag_supported_on_platform() {
+        if let Ok(mut guard) = drag.0.lock() {
+            if guard.is_some_and(|origin| origin.drag_id == drag_id) {
+                *guard = None;
+            }
+        }
+        return Ok(false);
+    }
+    let origin = on_window_thread(window, move |native| {
+        let cursor = native.cursor_position()?;
+        let pos = native.outer_position()?;
+        if !cursor.x.is_finite() || !cursor.y.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(WindowDragOrigin {
+            drag_id,
+            cursor_x: cursor.x,
+            cursor_y: cursor.y,
+            window_x: pos.x,
+            window_y: pos.y,
+        }))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Ok(mut guard) = drag.0.lock() {
+        if let Some(next) = origin {
+            if guard.map_or(true, |cur| next.drag_id >= cur.drag_id) {
+                *guard = Some(next);
+            }
+        }
+    }
+    Ok(origin.is_some())
+}
+
+#[tauri::command]
+async fn step_window_drag(
+    window: WebviewWindow,
+    drag: tauri::State<'_, WindowDragState>,
+) -> tauri::Result<()> {
+    let origin = match drag.0.lock().ok().and_then(|guard| *guard) {
+        Some(origin) => origin,
+        None => return Ok(()),
+    };
+    let _ = on_window_thread(window, move |native| {
+        if let Ok(cursor) = native.cursor_position() {
+            if let Some((x, y)) = compute_drag_position(origin, cursor.x, cursor.y) {
+                let _ = native.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(x, y),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+fn end_window_drag(drag: tauri::State<'_, WindowDragState>, drag_id: Option<u64>) {
+    if let Ok(mut guard) = drag.0.lock() {
+        if drag_id.is_none() || guard.is_some_and(|origin| Some(origin.drag_id) == drag_id) {
+            *guard = None;
+        }
+    }
+}
+
 #[tauri::command]
 async fn toggle_mode(window: WebviewWindow, expanded: Option<bool>) -> tauri::Result<Mode> {
     on_window_thread(window, move |native| apply_window_mode(native, expanded)).await
@@ -850,6 +1089,25 @@ fn camera_status(camera: tauri::State<'_, camera::Host>) -> camera::CameraStatus
 }
 
 #[tauri::command]
+async fn camera_setup(
+    app: tauri::AppHandle,
+    camera: tauri::State<'_, camera::Host>,
+) -> Result<camera::CameraStatus, Failure> {
+    let camera = camera.inner().clone();
+    let platform_dir = app.path().resolve("platform", BaseDirectory::Resource).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        camera.setup_virtual_camera(platform_dir.as_deref())
+    })
+    .await
+    .map_err(|_| {
+        Failure::new(
+            "vcam-setup-failed",
+            "Не удалось выполнить настройку виртуальной камеры.",
+        )
+    })?
+}
+
+#[tauri::command]
 fn camera_start(
     host: tauri::State<'_, Host>,
     camera: tauri::State<'_, camera::Host>,
@@ -922,27 +1180,103 @@ fn camera_stop(camera: tauri::State<'_, camera::Host>) -> camera::CameraStatus {
 }
 
 #[tauri::command]
+async fn audio_list_devices(
+    audio: tauri::State<'_, audio::Host>,
+) -> Result<audio::AudioDeviceList, Failure> {
+    let audio = audio.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || audio.list_devices())
+        .await
+        .map_err(|_| Failure::new("audio-unavailable", "Не удалось получить список аудиоустройств."))?
+}
+
+#[tauri::command]
+async fn audio_select_device(
+    audio: tauri::State<'_, audio::Host>,
+    track: audio::AudioTrack,
+    device_id: String,
+) -> Result<audio::TrackState, Failure> {
+    let audio = audio.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || audio.select_device(track, device_id))
+        .await
+        .map_err(|_| Failure::new("audio-unavailable", "Не удалось выбрать аудиоустройство."))?
+}
+
+#[tauri::command]
+async fn audio_set_enabled(
+    host: tauri::State<'_, Host>,
+    audio: tauri::State<'_, audio::Host>,
+    track: audio::AudioTrack,
+    enabled: bool,
+) -> Result<audio::TrackState, Failure> {
+    if enabled && !matches!(host.state().status, Status::Verified | Status::Visible) {
+        return Err(Failure::new(
+            "privacy-required",
+            "Аудиозахват доступен только после проверки окна.",
+        ));
+    }
+    let streaming_allowed = {
+        let inner = host.inner.lock().expect("host lock");
+        inner.capture_allowed && inner.active_meeting.is_some()
+    };
+    audio.set_streaming_allowed(streaming_allowed);
+    let audio = audio.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || audio.set_enabled(track, enabled))
+        .await
+        .map_err(|_| Failure::new("audio-unavailable", "Не удалось изменить состояние аудиодорожки."))?
+}
+
+#[tauri::command]
+fn audio_status(audio: tauri::State<'_, audio::Host>) -> audio::AudioStatus {
+    audio.status()
+}
+
+#[tauri::command]
+async fn audio_check_level(
+    audio: tauri::State<'_, audio::Host>,
+    track: audio::AudioTrack,
+    device_id: Option<String>,
+) -> Result<audio::AudioLevel, Failure> {
+    let audio = audio.inner().clone();
+    let target = device_id.unwrap_or_else(|| audio::DEFAULT_DEVICE_ID.to_owned());
+    tauri::async_runtime::spawn_blocking(move || audio.check_level(track, &target))
+        .await
+        .map_err(|_| Failure::new("audio-unavailable", "Не удалось проверить уровень звука."))?
+}
+
+#[tauri::command]
+fn set_window_opacity(window: WebviewWindow, percent: u8) -> Result<f64, Failure> {
+    window_surface::set_window_opacity(&window, percent)
+        .map_err(|message| Failure::new("window-surface-unavailable", message))
+}
+
+#[tauri::command]
 fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
 fn main() {
+    window_surface::prepare_renderer_env();
+
+    let hide_from_capture = privacy::load_hide_from_capture();
     tauri::Builder::default()
-        .manage(Host::new())
+        .manage(Host::with_hide_from_capture(hide_from_capture))
+        .manage(audio::Host::new())
         .manage(camera::Host::new())
         .manage(input::Host::new())
         .manage(WindowMode::default())
         .manage(FocusFitTickets::default())
+        .manage(WindowDragState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .setup(|app| {
-            let window =
+        .setup(move |app| {
+            let window = window_surface::configure_builder(
                 WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
-                    .title("Реплика")
+                    .title(if hide_from_capture { "" } else { "Реплика" })
                     .inner_size(WIDTH, COMPACT)
                     .min_inner_size(410.0, MIN_HEIGHT)
-                    .decorations(false)
-                    .transparent(cfg!(not(target_os = "macos")))
-                    .always_on_top(true)
+                    .shadow(false)
+                    .skip_taskbar(hide_from_capture),
+            )
+            .always_on_top(true)
                     .on_navigation(|url| {
                         (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
                             || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
@@ -960,11 +1294,14 @@ fn main() {
                         }
                     })
                     .build()?;
-            // Each passive X11 grab is scoped to one application shortcut. Never
+            window_surface::attach_surface_fixes(&window);
+            stealth::apply_window_stealth(&window, stealth::StealthConfig::for_privacy_mode(hide_from_capture));
+            app.state::<audio::Host>().attach_window(window.clone());
+            // Each passive global shortcut is scoped to one application action. Never
             // grab the keyboard or subscribe to arbitrary/raw keyboard input.
-            let x11 = cfg!(target_os = "linux")
-                && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11");
-            let mode_registered = x11 && app.global_shortcut()
+            let shortcuts_supported = !cfg!(target_os = "linux")
+                || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11");
+            let mode_registered = shortcuts_supported && app.global_shortcut()
                 .on_shortcut(input::MODE_SHORTCUT, |app, _, event| {
                     if event.state == ShortcutState::Pressed {
                         if let Some(window) = app.get_webview_window(WINDOW) {
@@ -975,7 +1312,7 @@ fn main() {
                         }
                     }
                 }).is_ok();
-            let click_registered = x11 && app.global_shortcut()
+            let click_registered = shortcuts_supported && app.global_shortcut()
                 .on_shortcut(input::CLICK_THROUGH_SHORTCUT, |app, _, event| {
                     if event.state == ShortcutState::Pressed {
                         if let Some(window) = app.get_webview_window(WINDOW) {
@@ -986,15 +1323,37 @@ fn main() {
                         }
                     }
                 }).is_ok();
+            let boss_registered = shortcuts_supported && app.global_shortcut()
+                .on_shortcut(input::BOSS_KEY_SHORTCUT, |app, _, event| {
+                    if event.state == ShortcutState::Pressed {
+                        if let Some(window) = app.get_webview_window(WINDOW) {
+                            let native = window.clone();
+                            let _ = window.run_on_main_thread(move || {
+                                if native.is_visible().unwrap_or(true) {
+                                    let _ = native.hide();
+                                } else {
+                                    let _ = native.show();
+                                    if !stealth::is_non_activating() {
+                                        let _ = native.set_focus();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }).is_ok();
             let input = app.state::<input::Host>().inner().clone();
-            input.registered(mode_registered, click_registered);
+            input.registered(mode_registered, click_registered, boss_registered);
             let host = app.state::<Host>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(150)).await;
+                if !host.hide_from_capture() {
+                    input.inspect(&window).await;
+                    return;
+                }
                 host.inspect(&window, true, None).await;
                 input.inspect(&window).await;
                 loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
                     if window.app_handle().get_webview_window(WINDOW).is_none() {
                         break;
                     }
@@ -1005,13 +1364,16 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             privacy_state,
+            set_window_privacy_mode,
             retry_privacy,
             accept_visible_window,
             input_state,
+            set_non_activating,
             open_cabinet,
             open_browser_login,
             browser_login_url,
             open_download_page,
+            set_always_on_top,
             set_click_through,
             operate,
             capture_preview,
@@ -1020,15 +1382,26 @@ fn main() {
             fit_focus_height,
             cancel_focus_fit,
             camera_status,
+            camera_setup,
             camera_start,
             camera_push_frame,
             camera_stop,
+            audio_list_devices,
+            audio_select_device,
+            audio_set_enabled,
+            audio_status,
+            audio_check_level,
+            set_window_opacity,
+            begin_window_drag,
+            step_window_drag,
+            end_window_drag,
             quit
         ])
         .build(tauri::generate_context!())
         .expect("cannot start Replika")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<audio::Host>().close();
                 app.state::<camera::Host>().close();
                 app.state::<Host>().close();
             }
@@ -1086,6 +1459,21 @@ mod fit_height_tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+
+    #[test]
+    fn custom_drag_computes_physical_delta_including_negative_multimonitor_coords() {
+        let origin = WindowDragOrigin {
+            drag_id: 1,
+            cursor_x: 500.4,
+            cursor_y: 300.6,
+            window_x: -1200,
+            window_y: 100,
+        };
+        assert_eq!(compute_drag_position(origin, 540.4, 280.6), Some((-1160, 80)));
+        assert_eq!(compute_drag_position(origin, -100.0, 300.6), Some((-1800, 100)));
+        assert_eq!(compute_drag_position(origin, f64::NAN, 300.0), None);
+        assert_eq!(compute_drag_position(origin, 500.0, f64::INFINITY), None);
+    }
 
     #[test]
     fn local_capture_permission_does_not_carry_to_another_meeting_or_epoch() {

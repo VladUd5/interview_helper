@@ -30,6 +30,10 @@ TLS_CERT_PATH = os.environ.get(
     "TLS_CERT_PATH",
     "/var/lib/replika/acme/production/config/live/ghosttalk.tech/fullchain.pem",
 )
+TLS_IP_CERT_PATH = os.environ.get(
+    "TLS_IP_CERT_PATH",
+    "/var/lib/replika/acme/production/config/live/201.50.112.5/fullchain.pem",
+)
 BACKUP_DIR = os.environ.get("BETA_LOCAL_BACKUP_DIR", "/var/backups/replika")
 SERVICES = ("proxy", "core", "node", "review-worker", "db")
 RUNNING = True
@@ -47,10 +51,12 @@ def is_authorized_chat(chat_id: Any, allowed_chat_id: str) -> bool:
 
 
 def status_dot(status: str | None) -> str:
-    if status in ("green", "ok", "healthy", "running", "true"):
+    if status in ("green", "ok", "healthy", "running", "true", "verified"):
         return "🟢"
     if status in ("yellow", "starting", "degraded"):
         return "🟡"
+    if status in ("unknown", "none", "", None):
+        return "⚪"
     return "🔴"
 
 
@@ -95,27 +101,46 @@ def fetch_container_json(service: str, url: str, headers: dict[str, str] | None 
         return None
 
 
-def collect_docker() -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
+def collect_docker() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     for svc in SERVICES:
         cname = f"{COMPOSE_PROJECT}-{svc}-1"
         code, out = _run_cmd(
             [
                 "docker", "inspect", "-f",
-                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}",
+                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}|{{.RestartCount}}|{{.State.OOMKilled}}",
                 cname,
             ],
             timeout=5,
         )
         if code != 0 or not out:
-            rows.append({"service": svc, "state": "missing", "health": "missing", "uptime": "-"})
+            rows.append({
+                "service": svc,
+                "state": "missing",
+                "health": "missing",
+                "uptime": "-",
+                "restarts": 0,
+                "oom_killed": False,
+            })
             continue
         parts = out.split("|")
         state = parts[0] if len(parts) > 0 else "unknown"
         health = parts[1] if len(parts) > 1 else "none"
         started = parts[2] if len(parts) > 2 else ""
+        try:
+            restarts = int(parts[3]) if len(parts) > 3 and parts[3].strip().isdigit() else 0
+        except Exception:
+            restarts = 0
+        oom_killed = (parts[4].strip().lower() == "true") if len(parts) > 4 else False
         uptime = format_uptime(started)
-        rows.append({"service": svc, "state": state, "health": health, "uptime": uptime})
+        rows.append({
+            "service": svc,
+            "state": state,
+            "health": health,
+            "uptime": uptime,
+            "restarts": restarts,
+            "oom_killed": oom_killed,
+        })
     return rows
 
 
@@ -146,6 +171,8 @@ def collect_host_stats() -> dict[str, Any]:
 
     mem_total_mb = 0
     mem_used_mb = 0
+    swap_total_mb = 0
+    swap_used_mb = 0
     try:
         meminfo: dict[str, int] = {}
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
@@ -157,8 +184,22 @@ def collect_host_stats() -> dict[str, Any]:
         avail_kb = meminfo.get("MemAvailable", 0)
         mem_total_mb = total_kb // 1024
         mem_used_mb = max(0, (total_kb - avail_kb) // 1024)
+        stotal_kb = meminfo.get("SwapTotal", 0)
+        sfree_kb = meminfo.get("SwapFree", 0)
+        swap_total_mb = stotal_kb // 1024
+        swap_used_mb = max(0, (stotal_kb - sfree_kb) // 1024)
     except Exception:
         pass
+    mem_pct = round((mem_used_mb / mem_total_mb) * 100, 1) if mem_total_mb else 0.0
+
+    load1: float | None = None
+    try:
+        with open("/proc/loadavg", "r", encoding="utf-8") as f:
+            raw_load = f.read().split()
+            if raw_load:
+                load1 = round(float(raw_load[0]), 2)
+    except Exception:
+        load1 = None
 
     tls_days: int | None = None
     if TLS_CERT_PATH and os.path.isfile(TLS_CERT_PATH):
@@ -170,6 +211,17 @@ def collect_host_stats() -> dict[str, Any]:
                 tls_days = int((exp - dt.datetime.now(dt.timezone.utc)).total_seconds() // 86400)
             except Exception:
                 tls_days = None
+
+    tls_ip_hours: int | None = None
+    if TLS_IP_CERT_PATH and os.path.isfile(TLS_IP_CERT_PATH):
+        code, out = _run_cmd(["openssl", "x509", "-enddate", "-noout", "-in", TLS_IP_CERT_PATH], timeout=5)
+        if code == 0 and "=" in out:
+            raw = out.split("=", 1)[1].strip()
+            try:
+                exp = dt.datetime.strptime(raw, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+                tls_ip_hours = int((exp - dt.datetime.now(dt.timezone.utc)).total_seconds() // 3600)
+            except Exception:
+                tls_ip_hours = None
 
     backup_age_h: float | None = None
     bdir = Path(BACKUP_DIR)
@@ -184,7 +236,12 @@ def collect_host_stats() -> dict[str, Any]:
         "disk_free_gb": disk_free_gb,
         "mem_used_mb": mem_used_mb,
         "mem_total_mb": mem_total_mb,
+        "mem_pct": mem_pct,
+        "swap_used_mb": swap_used_mb,
+        "swap_total_mb": swap_total_mb,
+        "load1": load1,
         "tls_days": tls_days,
+        "tls_ip_hours": tls_ip_hours,
         "backup_age_h": backup_age_h,
     }
 
@@ -211,15 +268,52 @@ def collect_snapshot(node_secret: str = "") -> dict[str, Any]:
     }
 
 
+def _format_transport_line(provider_transport: Any) -> str:
+    if not isinstance(provider_transport, list) or not provider_transport:
+        return ""
+    parts: list[str] = []
+    for item in provider_transport:
+        if not isinstance(item, dict):
+            continue
+        prov = str(item.get("provider") or "provider")
+        ok = bool(item.get("ok"))
+        rtt = item.get("rttMs")
+        stale = bool(item.get("stale"))
+        if ok and isinstance(rtt, (int, float)):
+            parts.append(f"🟢 {prov} ({int(round(rtt))} мс)")
+        elif stale:
+            parts.append(f"🔴 {prov} (устарело)")
+        else:
+            parts.append(f"🔴 {prov} (сбой)")
+    return " · ".join(parts)
+
+
 def format_summary(snap: dict[str, Any]) -> str:
     docker = snap.get("docker") or []
     running = sum(1 for c in docker if c.get("state") == "running" and c.get("health") in ("healthy", "none"))
     total = len(docker) or len(SERVICES)
     docker_ok = running == total
+    oom_any = any(bool(c.get("oom_killed")) for c in docker)
+    restarted = [
+        f"{c.get('service')}: {c.get('restarts', 0)}" + (" (OOM)" if c.get("oom_killed") else "")
+        for c in docker
+        if (isinstance(c.get("restarts"), int) and c.get("restarts", 0) > 0) or c.get("oom_killed")
+    ]
 
     ch = snap.get("core_health") or {}
     rw = ch.get("reviewWorker") or {}
     rw_ok = bool(rw.get("online") and rw.get("compatible"))
+    rw_model_status = rw.get("modelStatus")
+    rw_model_bad = rw_model_status == "unavailable"
+    rw_err = rw.get("lastError")
+    if not rw_ok:
+        rw_label = "🔴 оффлайн / ошибка"
+    elif rw_model_bad:
+        rw_label = f"🔴 модель недоступна ({rw_err})" if rw_err else "🔴 модель недоступна"
+    elif rw_model_status == "verified":
+        rw_label = "🟢 онлайн (модель OK)"
+    else:
+        rw_label = "🟢 онлайн"
 
     ps = snap.get("public_status") or {}
     servers = ps.get("servers") or {}
@@ -228,12 +322,19 @@ def format_summary(snap: dict[str, Any]) -> str:
 
     host = snap.get("host") or {}
     nm = snap.get("node_metrics") or {}
+    cm = snap.get("core_metrics") or {}
+    provider_transport = cm.get("providerTransport") or []
+    transport_bad = any(isinstance(t, dict) and not t.get("ok") for t in provider_transport)
+    transport_line = _format_transport_line(provider_transport)
 
     all_good = (
         docker_ok
+        and not oom_any
         and bool(ch.get("ok"))
         and bool((snap.get("node_health") or {}).get("ok"))
         and rw_ok
+        and not rw_model_bad
+        and not transport_bad
         and speech.get("status") != "red"
         and llm.get("status") != "red"
     )
@@ -243,17 +344,29 @@ def format_summary(snap: dict[str, Any]) -> str:
         header,
         f"Обновлено: {snap.get('ts', '-')}",
         "",
-        f"🐳 Контейнеры: {'🟢' if docker_ok else '🔴'} {running}/{total} работают",
-        f"🔍 Review Worker: {'🟢 онлайн' if rw_ok else '🔴 оффлайн / ошибка'}",
+        f"🐳 Контейнеры: {'🟢' if docker_ok and not oom_any else '🔴'} {running}/{total} работают",
+        f"🔍 Review Worker: {rw_label}",
         f"🎙 STT (Речь): {status_dot(speech.get('status'))} {speech.get('statusLabel') or speech.get('status') or 'нет данных'}",
         f"🤖 LLM (Ответы): {status_dot(llm.get('status'))} {llm.get('statusLabel') or llm.get('status') or 'нет данных'}",
+    ]
+    if transport_line:
+        lines.append(f"🔌 Провайдеры: {transport_line}")
+    if restarted:
+        lines.append(f"⚠️ Рестарты/OOM: {', '.join(restarted)}")
+    lines.extend([
         "",
         f"📊 Активных встреч: {nm.get('meetings', 0)} · Аудио-линий: {nm.get('lanes', 0)}",
         f"⚡ Ошибок провайдеров: {nm.get('providerErrors', 0)} · Circuit Breaker: {nm.get('circuitBreakerTrips', 0)}",
         f"💾 Диск: {host.get('disk_pct', 0)}% (свободно {host.get('disk_free_gb', 0)} ГБ) · RAM: {host.get('mem_used_mb', 0)}/{host.get('mem_total_mb', 0)} МБ",
-    ]
-    if host.get("tls_days") is not None:
-        lines.append(f"🔒 TLS сертификат: осталось {host['tls_days']} дн.")
+    ])
+    tls_days = host.get("tls_days")
+    tls_ip_hours = host.get("tls_ip_hours")
+    if tls_days is not None and tls_ip_hours is not None:
+        lines.append(f"🔒 TLS сертификат: домен {tls_days} дн. · IP {tls_ip_hours} ч.")
+    elif tls_days is not None:
+        lines.append(f"🔒 TLS сертификат: осталось {tls_days} дн.")
+    elif tls_ip_hours is not None:
+        lines.append(f"🔒 TLS IP: осталось {tls_ip_hours} ч.")
     if host.get("backup_age_h") is not None:
         lines.append(f"📦 Последний бэкап: {host['backup_age_h']} ч. назад")
     return "\n".join(lines)
@@ -266,12 +379,16 @@ def format_models(snap: dict[str, Any]) -> str:
     servers = ps.get("servers") or {}
     speech = servers.get("speech") or {}
     llm = servers.get("llm") or {}
+    cm = snap.get("core_metrics") or {}
+    transport_line = _format_transport_line(cm.get("providerTransport") or [])
     lines = [
         f"🤖 Модели и AI ({HOST_LABEL}) · {snap.get('ts', '-')}",
         f"Речь: {status_dot(speech.get('status'))} {speech.get('statusLabel') or speech.get('status')}",
         f"LLM: {status_dot(llm.get('status'))} {llm.get('statusLabel') or llm.get('status')}",
-        "",
     ]
+    if transport_line:
+        lines.append(f"Транспорт: {transport_line}")
+    lines.append("")
     models = ps.get("models") or []
     if not models:
         lines.append("Включённые модели не найдены.")
@@ -288,6 +405,8 @@ def format_models(snap: dict[str, Any]) -> str:
 def format_metrics(snap: dict[str, Any]) -> str:
     nm = snap.get("node_metrics") or {}
     cm = snap.get("core_metrics") or {}
+    ch = snap.get("core_health") or {}
+    rw = ch.get("reviewWorker") or {}
     lines = [f"📊 Метрики ({HOST_LABEL}) · {snap.get('ts', '-')}", ""]
     if nm:
         lines.extend([
@@ -296,6 +415,28 @@ def format_metrics(snap: dict[str, Any]) -> str:
             f"• Ответов всего: {nm.get('answersTotal', 0)} · Ошибок: {nm.get('answersFailed', 0)} · Fallback: {nm.get('answerFallbacks', 0)}",
             f"• Ошибки провайдеров: {nm.get('providerErrors', 0)} · Реконнекты STT: {nm.get('laneReconnects', 0)}",
             f"• Circuit Breaker trips: {nm.get('circuitBreakerTrips', 0)}",
+        ])
+        sc = nm.get("speechConnections")
+        if isinstance(sc, dict):
+            audio_kb = round(float(sc.get("audioBytesSent", 0)) / 1024.0, 1)
+            lines.append(
+                f"• STT ({sc.get('provider', 'speech')}): active={sc.get('active', 0)} · opened={sc.get('opened', 0)} · failed={sc.get('failed', 0)} · audio={audio_kb} КБ"
+            )
+        nk = nm.get("nexaraKeys")
+        if isinstance(nk, dict):
+            lines.append(
+                f"• Nexara ключи: {nk.get('activatedKeys', 0)} акт. ({nk.get('activatedRemainingMinutes', 0)} мин), "
+                f"{nk.get('reserveKeys', 0)} резерв, {nk.get('deadKeys', 0)} исчерп., "
+                f"всего {nk.get('totalRemainingMinutes', 0)} мин"
+            )
+        dropped = nm.get("audioBytesDropped")
+        overhead = nm.get("overheadMs")
+        if dropped is not None or isinstance(overhead, dict):
+            extra = f"• Аудио дропы: {dropped if dropped is not None else 0} Б"
+            if isinstance(overhead, dict):
+                extra += f" · overhead p50={overhead.get('p50', 0)}/p95={overhead.get('p95', 0)} мс"
+            lines.append(extra)
+        lines.extend([
             f"• Память Node: RSS {round(float(nm.get('rssMb', 0)), 1)} МБ · Heap {round(float(nm.get('heapUsedMb', 0)), 1)} МБ",
             f"• Event Loop p99: {round(float(nm.get('eventLoopDelayP99Ms', 0)), 1)} мс",
         ])
@@ -312,6 +453,9 @@ def format_metrics(snap: dict[str, Any]) -> str:
             f"• DB Pool: total={db.get('total', 0)} · idle={db.get('idle', 0)} · waiting={db.get('waiting', 0)}",
             f"• Память Core: RSS {round(float(cm.get('rssMb', 0)), 1)} МБ · Heap {round(float(cm.get('heapUsedMb', 0)), 1)} МБ",
         ])
+        if rw.get("modelStatus"):
+            err_suffix = f" ({rw['lastError']})" if rw.get("lastError") else ""
+            lines.append(f"• Review model: {rw['modelStatus']}{err_suffix}")
     else:
         lines.append("Core API: /internal/metrics недоступен")
     return "\n".join(lines)
@@ -324,17 +468,27 @@ def format_server(snap: dict[str, Any]) -> str:
     for c in docker:
         st = c.get("state", "missing")
         hl = c.get("health", "none")
-        ok = st == "running" and hl in ("healthy", "none")
+        restarts = int(c.get("restarts", 0)) if isinstance(c.get("restarts"), int) else 0
+        oom_killed = bool(c.get("oom_killed"))
+        ok = st == "running" and hl in ("healthy", "none") and not oom_killed
         dot = "🟢" if ok else ("🟡" if hl == "starting" else "🔴")
         health_str = f" ({hl})" if hl != "none" else ""
-        lines.append(f"{dot} {c['service']}: {st}{health_str} · up {c.get('uptime', '-')}")
+        restart_str = f" · рестартов: {restarts}" if restarts > 0 else ""
+        oom_str = " · OOM!" if oom_killed else ""
+        lines.append(f"{dot} {c['service']}: {st}{health_str} · up {c.get('uptime', '-')}{restart_str}{oom_str}")
     lines.extend([
         "",
         f"💾 Диск /: {host.get('disk_pct', 0)}% (свободно {host.get('disk_free_gb', 0)} ГБ)",
         f"🧠 RAM: {host.get('mem_used_mb', 0)} / {host.get('mem_total_mb', 0)} МБ",
-        f"🔒 TLS: {host['tls_days']} дн." if host.get("tls_days") is not None else "🔒 TLS: нет данных",
-        f"📦 Бэкап: {host['backup_age_h']} ч. назад" if host.get("backup_age_h") is not None else "📦 Бэкап: не найден",
     ])
+    if host.get("swap_total_mb"):
+        lines.append(f"Swap: {host.get('swap_used_mb', 0)}/{host.get('swap_total_mb', 0)} МБ")
+    if host.get("load1") is not None:
+        lines.append(f"📈 Load: {host['load1']}")
+    lines.append(f"🔒 TLS: {host['tls_days']} дн." if host.get("tls_days") is not None else "🔒 TLS: нет данных")
+    if host.get("tls_ip_hours") is not None:
+        lines.append(f"🔒 TLS IP: {host['tls_ip_hours']} ч.")
+    lines.append(f"📦 Бэкап: {host['backup_age_h']} ч. назад" if host.get("backup_age_h") is not None else "📦 Бэкап: не найден")
     return "\n".join(lines)
 
 

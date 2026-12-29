@@ -19,7 +19,7 @@ import { clearContext, getContext, setContextText } from './contexts.js';
 import { getLanguage, setLanguage } from './settings.js';
 import { resumeSession, closeSessionRuntime, closeMeeting, endSession, getActiveSession, openMeeting, resumeMeeting, startSession } from './meetings.js';
 import { ingestEvents } from './events.js';
-import { addSamples, addTransportProbes } from './latency.js';
+import { addSamples, addTransportProbes, readProviderTransportStatus, type ProviderTransportStatus } from './latency.js';
 import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
 import { cabinetPlugin, CABINET_PREFIX } from './cabinet.js';
@@ -383,6 +383,13 @@ export function createCoreApp(a: CoreAppOptions) {
       return reply.code(401).send({ error: 'unauthorized', message: 'Нет доступа' });
     }
     let reviewWorkerOnline: boolean | null = null;
+    let reviewWorkerSummary: {
+      online: boolean;
+      compatible: boolean;
+      modelReady: boolean;
+      modelStatus: 'verified' | 'unknown' | 'unavailable';
+      lastError: string | null;
+    } | null = null;
     if (reviewSecret) {
       try {
         const health = await getReviewWorkerHealth(db, {
@@ -390,6 +397,13 @@ export function createCoreApp(a: CoreAppOptions) {
           ttlSeconds: reviewHeartbeatTtlSeconds,
         });
         reviewWorkerOnline = health.compatibleWorkerOnline;
+        reviewWorkerSummary = {
+          online: health.workerOnline,
+          compatible: health.compatibleWorkerOnline,
+          modelReady: health.modelReady,
+          modelStatus: health.modelStatus,
+          lastError: health.lastError,
+        };
       } catch {
         reviewWorkerOnline = false;
       }
@@ -404,7 +418,17 @@ export function createCoreApp(a: CoreAppOptions) {
     if (query?.format === 'prom' || accept.includes('text/plain') || accept.includes('application/openmetrics-text')) {
       return reply.type('text/plain; version=0.0.4; charset=utf-8').send(formatCoreMetricsPrometheus(snapshot));
     }
-    return snapshot;
+    let providerTransport: ProviderTransportStatus[] = [];
+    try {
+      providerTransport = await readProviderTransportStatus(db);
+    } catch {
+      providerTransport = [];
+    }
+    return {
+      ...snapshot,
+      providerTransport,
+      ...(reviewWorkerSummary ? { reviewWorker: reviewWorkerSummary } : {}),
+    };
   });
 
   app.post('/service/document-search', { bodyLimit: 24_000 }, async (req, reply) => {
@@ -719,10 +743,10 @@ export function createCoreApp(a: CoreAppOptions) {
 
     r.post('/transport-latency', { logLevel: 'warn' }, async (req) => {
       const body = z.object({ samples: z.array(z.object({
-        provider: z.enum(['getapi', 'polza', 'getapi-ru']),
+        provider: z.enum(['getapi', 'polza', 'getapi-ru', 'openrouter', 'nexara']),
         rttMs: z.number().int().min(0).max(10000).nullable(),
         at: z.number().int().min(0).max(8_640_000_000_000_000),
-      })).max(3) }).parse(req.body);
+      })).max(5) }).parse(req.body);
       await addTransportProbes(db, body.samples);
       return { ok: true };
     });

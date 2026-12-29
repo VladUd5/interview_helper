@@ -169,6 +169,8 @@ ENV
     BETA_ACME_DIR="$work_tmp/acme" \
     "${base_compose[@]}" config --quiet
 
+  mkdir -p "$work_tmp/nexara-keys" "$work_tmp/nexara-state"
+
   env -i PATH="$PATH" HOME="$HOME" \
     BETA_NODE_SHA256="$digest" \
     BETA_CORE_SHA256="$digest" \
@@ -176,22 +178,41 @@ ENV
     BETA_CADDY_SHA256="$digest" \
     BETA_POSTGRES_SHA256="$digest" \
     BETA_ACME_DIR="$work_tmp/acme" \
+    NEXARA_KEYS_HOST_DIR="$work_tmp/nexara-keys" \
+    NEXARA_STATE_HOST_DIR="$work_tmp/nexara-state" \
     "${target_compose[@]}" config --quiet
 
-  # Verify target overlay fails closed when NEXARA_API_KEY is missing.
-  if env -i PATH="$PATH" HOME="$HOME" \
+  # Verify target overlay accepts NEXARA_API_KEYS_FILE when NEXARA_API_KEY is empty.
+  env -i PATH="$PATH" HOME="$HOME" \
     BETA_NODE_SHA256="$digest" \
     BETA_CORE_SHA256="$digest" \
     BETA_REVIEW_WORKER_SHA256="$digest" \
     BETA_CADDY_SHA256="$digest" \
     BETA_POSTGRES_SHA256="$digest" \
     BETA_ACME_DIR="$work_tmp/acme" \
+    NEXARA_KEYS_HOST_DIR="$work_tmp/nexara-keys" \
+    NEXARA_STATE_HOST_DIR="$work_tmp/nexara-state" \
     NEXARA_API_KEY="" \
-    "${target_compose[@]}" config --quiet 2>/dev/null; then
-    echo "ERROR: Target overlay accepted empty NEXARA_API_KEY" >&2
-    exit 1
-  fi
-  echo "    compose preflight ok (base + models02 target overlay, fail-closed verified)"
+    NEXARA_API_KEYS="" \
+    NEXARA_API_KEYS_FILE="/run/secrets/nexara/api_keys_nexara" \
+    "${target_compose[@]}" config --quiet
+
+  # Verify target overlay renders empty Nexara auth vars cleanly when unset
+  # (multi-source fail-closed check runs in remote preflight because Compose v2 evaluates nested :? eagerly).
+  env -i PATH="$PATH" HOME="$HOME" \
+    BETA_NODE_SHA256="$digest" \
+    BETA_CORE_SHA256="$digest" \
+    BETA_REVIEW_WORKER_SHA256="$digest" \
+    BETA_CADDY_SHA256="$digest" \
+    BETA_POSTGRES_SHA256="$digest" \
+    BETA_ACME_DIR="$work_tmp/acme" \
+    NEXARA_KEYS_HOST_DIR="$work_tmp/nexara-keys" \
+    NEXARA_STATE_HOST_DIR="$work_tmp/nexara-state" \
+    NEXARA_API_KEY="" \
+    NEXARA_API_KEYS="" \
+    NEXARA_API_KEYS_FILE="" \
+    "${target_compose[@]}" config --quiet
+  echo "    compose preflight ok (base + models02 target overlay verified)"
 }
 
 pack_and_audit_tarball() {
@@ -326,6 +347,12 @@ chmod 600 /etc/replika/beta.env
 
 compose_cmd=(docker compose -p replika-beta --env-file /etc/replika/beta.env -f /opt/replika/deploy/compose.yml -f /opt/replika/deploy/beta/compose.yml)
 if grep -qE '^SPEECH_PROVIDER=["'"'"']?nexara["'"'"']?[[:space:]]*$' /etc/replika/beta.env; then
+  nexara_keys_host_dir=$(grep -E '^NEXARA_KEYS_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+  nexara_keys_host_dir=${nexara_keys_host_dir:-/etc/replika/nexara-keys.d}
+  mkdir -p "$nexara_keys_host_dir"
+  nexara_state_host_dir=$(grep -E '^NEXARA_STATE_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+  nexara_state_host_dir=${nexara_state_host_dir:-/var/lib/replika/nexara-state}
+  install -d -o 1000 -g 1000 -m 700 "$nexara_state_host_dir"
   compose_cmd+=(-f /opt/replika/deploy/beta/compose.models02.yml)
 fi
 
@@ -381,7 +408,7 @@ if [[ $target == sync-catalog ]]; then
 set -euo pipefail
 
 python3 - "$CATALOG_FILE" <<'PY'
-import pathlib, sys
+import os, pathlib, stat, sys
 catalog = sys.argv[1]
 env = {}
 for line in pathlib.Path("/etc/replika/beta.env").read_text().splitlines():
@@ -390,14 +417,45 @@ for line in pathlib.Path("/etc/replika/beta.env").read_text().splitlines():
         continue
     k, v = s.split("=", 1)
     env[k.strip()] = v.strip()
+def can_access_as_node(st, need_bits):
+    if st.st_uid == 1000:
+        return ((st.st_mode >> 6) & need_bits) == need_bits
+    if st.st_gid == 1000:
+        return ((st.st_mode >> 3) & need_bits) == need_bits
+    return (st.st_mode & need_bits) == need_bits
+speech_provider = env.get("SPEECH_PROVIDER", "").strip("\"'")
 if catalog == "config/catalog.nexara.yaml":
-    if env.get("SPEECH_PROVIDER") != "nexara":
+    if speech_provider != "nexara":
         sys.stderr.write("ERROR: SPEECH_PROVIDER in /etc/replika/beta.env must be nexara before syncing catalog.nexara.yaml\n")
         sys.exit(1)
-    if not env.get("NEXARA_API_KEY"):
-        sys.stderr.write("ERROR: NEXARA_API_KEY must be set in /etc/replika/beta.env before syncing catalog.nexara.yaml\n")
+    api_key = env.get("NEXARA_API_KEY", "").strip("\"'")
+    api_keys = env.get("NEXARA_API_KEYS", "").strip("\"'")
+    keys_file = env.get("NEXARA_API_KEYS_FILE", "").strip("\"'")
+    if not (api_key or api_keys or keys_file):
+        sys.stderr.write("ERROR: NEXARA_API_KEY, NEXARA_API_KEYS, or NEXARA_API_KEYS_FILE must be set in /etc/replika/beta.env before syncing catalog.nexara.yaml\n")
         sys.exit(1)
-    delay = env.get("NEXARA_DELAY_MS", "")
+    if keys_file.startswith("/run/secrets/nexara/"):
+        rel = keys_file[len("/run/secrets/nexara/"):]
+        if not rel or ".." in pathlib.PurePosixPath(rel).parts:
+            sys.stderr.write("ERROR: Invalid NEXARA_API_KEYS_FILE path under /run/secrets/nexara/\n")
+            sys.exit(1)
+        host_dir = env.get("NEXARA_KEYS_HOST_DIR", "").strip("\"'") or "/etc/replika/nexara-keys.d"
+        host_file = pathlib.Path(host_dir) / rel
+        if not host_file.is_file():
+            sys.stderr.write(f"ERROR: NEXARA_API_KEYS_FILE host path must be a non-empty regular file: {host_file}\n")
+            sys.exit(1)
+        dir_st = os.stat(host_dir)
+        file_st = os.stat(host_file)
+        if not stat.S_ISREG(file_st.st_mode) or file_st.st_size == 0:
+            sys.stderr.write(f"ERROR: NEXARA_API_KEYS_FILE host path must be a non-empty regular file: {host_file}\n")
+            sys.exit(1)
+        if not stat.S_ISDIR(dir_st.st_mode) or not can_access_as_node(dir_st, 0o5) or not can_access_as_node(file_st, 0o4):
+            sys.stderr.write(
+                f"ERROR: Nexara keys path is not readable by node container (uid 1000). "
+                f"Fix with: chown -R 1000:1000 {host_dir} && chmod 700 {host_dir} && chmod 600 {host_file}\n"
+            )
+            sys.exit(1)
+    delay = env.get("NEXARA_DELAY_MS", "").strip("\"'")
     if delay and delay != "80":
         sys.stderr.write("ERROR: NEXARA_DELAY_MS must be 80\n")
         sys.exit(1)
@@ -442,7 +500,7 @@ tar -xzf /tmp/replika-src.tar.gz -C "$build_dir"
 
 # Validate /etc/replika/beta.env invariants before touching running containers (never print secrets).
 python3 - "$SYNC_CATALOG" "$CATALOG_FILE" <<'PY'
-import pathlib, sys
+import os, pathlib, stat, sys
 sync_catalog = sys.argv[1] == "1"
 catalog = sys.argv[2]
 env = {}
@@ -452,15 +510,46 @@ for line in pathlib.Path("/etc/replika/beta.env").read_text().splitlines():
         continue
     k, v = s.split("=", 1)
     env[k.strip()] = v.strip()
-if env.get("SPEECH_PROVIDER") == "nexara":
-    if not env.get("NEXARA_API_KEY"):
-        sys.stderr.write("ERROR: SPEECH_PROVIDER=nexara requires non-empty NEXARA_API_KEY in /etc/replika/beta.env\n")
+def can_access_as_node(st, need_bits):
+    if st.st_uid == 1000:
+        return ((st.st_mode >> 6) & need_bits) == need_bits
+    if st.st_gid == 1000:
+        return ((st.st_mode >> 3) & need_bits) == need_bits
+    return (st.st_mode & need_bits) == need_bits
+speech_provider = env.get("SPEECH_PROVIDER", "").strip("\"'")
+if speech_provider == "nexara":
+    api_key = env.get("NEXARA_API_KEY", "").strip("\"'")
+    api_keys = env.get("NEXARA_API_KEYS", "").strip("\"'")
+    keys_file = env.get("NEXARA_API_KEYS_FILE", "").strip("\"'")
+    if not (api_key or api_keys or keys_file):
+        sys.stderr.write("ERROR: SPEECH_PROVIDER=nexara requires non-empty NEXARA_API_KEY, NEXARA_API_KEYS, or NEXARA_API_KEYS_FILE in /etc/replika/beta.env\n")
         sys.exit(1)
-    delay = env.get("NEXARA_DELAY_MS", "")
+    if keys_file.startswith("/run/secrets/nexara/"):
+        rel = keys_file[len("/run/secrets/nexara/"):]
+        if not rel or ".." in pathlib.PurePosixPath(rel).parts:
+            sys.stderr.write("ERROR: Invalid NEXARA_API_KEYS_FILE path under /run/secrets/nexara/\n")
+            sys.exit(1)
+        host_dir = env.get("NEXARA_KEYS_HOST_DIR", "").strip("\"'") or "/etc/replika/nexara-keys.d"
+        host_file = pathlib.Path(host_dir) / rel
+        if not host_file.is_file():
+            sys.stderr.write(f"ERROR: NEXARA_API_KEYS_FILE host path must be a non-empty regular file: {host_file}\n")
+            sys.exit(1)
+        dir_st = os.stat(host_dir)
+        file_st = os.stat(host_file)
+        if not stat.S_ISREG(file_st.st_mode) or file_st.st_size == 0:
+            sys.stderr.write(f"ERROR: NEXARA_API_KEYS_FILE host path must be a non-empty regular file: {host_file}\n")
+            sys.exit(1)
+        if not stat.S_ISDIR(dir_st.st_mode) or not can_access_as_node(dir_st, 0o5) or not can_access_as_node(file_st, 0o4):
+            sys.stderr.write(
+                f"ERROR: Nexara keys path is not readable by node container (uid 1000). "
+                f"Fix with: chown -R 1000:1000 {host_dir} && chmod 700 {host_dir} && chmod 600 {host_file}\n"
+            )
+            sys.exit(1)
+    delay = env.get("NEXARA_DELAY_MS", "").strip("\"'")
     if delay and delay != "80":
         sys.stderr.write("ERROR: NEXARA_DELAY_MS must be 80 in /etc/replika/beta.env\n")
         sys.exit(1)
-if sync_catalog and catalog == "config/catalog.nexara.yaml" and env.get("SPEECH_PROVIDER") != "nexara":
+if sync_catalog and catalog == "config/catalog.nexara.yaml" and speech_provider != "nexara":
     sys.stderr.write("ERROR: --sync-catalog with config/catalog.nexara.yaml requires SPEECH_PROVIDER=nexara in /etc/replika/beta.env\n")
     sys.exit(1)
 PY
@@ -494,6 +583,9 @@ cp -f "$build_dir/deploy/beta/alert-telegram.sh" /opt/replika/deploy/beta/alert-
 cp -f "$build_dir/deploy/beta/health-alert.sh" /opt/replika/deploy/beta/health-alert.sh
 cp -f "$build_dir/deploy/beta/telegram-status-bot.py" /opt/replika/deploy/beta/telegram-status-bot.py
 chmod +x /opt/replika/deploy/backup.sh /opt/replika/deploy/beta/monitor.sh /opt/replika/deploy/beta/alert-telegram.sh /opt/replika/deploy/beta/health-alert.sh /opt/replika/deploy/beta/telegram-status-bot.py
+if systemctl is-active --quiet replika-telegram-bot.service 2>/dev/null; then
+  systemctl restart replika-telegram-bot.service
+fi
 
 new_core=""
 new_node=""
@@ -547,6 +639,12 @@ chmod 600 /etc/replika/beta.env
 
 compose_cmd=(docker compose -p replika-beta --env-file /etc/replika/beta.env -f /opt/replika/deploy/compose.yml -f /opt/replika/deploy/beta/compose.yml)
 if grep -qE '^SPEECH_PROVIDER=["'"'"']?nexara["'"'"']?[[:space:]]*$' /etc/replika/beta.env; then
+  nexara_keys_host_dir=$(grep -E '^NEXARA_KEYS_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+  nexara_keys_host_dir=${nexara_keys_host_dir:-/etc/replika/nexara-keys.d}
+  mkdir -p "$nexara_keys_host_dir"
+  nexara_state_host_dir=$(grep -E '^NEXARA_STATE_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+  nexara_state_host_dir=${nexara_state_host_dir:-/var/lib/replika/nexara-state}
+  install -d -o 1000 -g 1000 -m 700 "$nexara_state_host_dir"
   compose_cmd+=(-f /opt/replika/deploy/beta/compose.models02.yml)
 fi
 
@@ -626,7 +724,14 @@ rollback_deploy() {
   cp -p "$backup_env" /etc/replika/beta.env
   chmod 600 /etc/replika/beta.env
   local rb_cmd=(docker compose -p replika-beta --env-file /etc/replika/beta.env -f /opt/replika/deploy/compose.yml -f /opt/replika/deploy/beta/compose.yml)
-  if grep -qE '^SPEECH_PROVIDER=nexara$' /etc/replika/beta.env; then
+  if grep -qE '^SPEECH_PROVIDER=["'"'"']?nexara["'"'"']?[[:space:]]*$' /etc/replika/beta.env; then
+    local rb_keys_dir rb_state_dir
+    rb_keys_dir=$(grep -E '^NEXARA_KEYS_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+    rb_keys_dir=${rb_keys_dir:-/etc/replika/nexara-keys.d}
+    mkdir -p "$rb_keys_dir"
+    rb_state_dir=$(grep -E '^NEXARA_STATE_HOST_DIR=' /etc/replika/beta.env | tail -n 1 | cut -d= -f2- | sed -E 's/^[[:space:]]*["'"'"']?|["'"'"']?[[:space:]]*$//g' || true)
+    rb_state_dir=${rb_state_dir:-/var/lib/replika/nexara-state}
+    install -d -o 1000 -g 1000 -m 700 "$rb_state_dir"
     rb_cmd+=(-f /opt/replika/deploy/beta/compose.models02.yml)
   fi
   "${rb_cmd[@]}" up -d --no-build "${services[@]}"

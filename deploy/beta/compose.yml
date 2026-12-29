@@ -114,6 +114,12 @@ services:
       REVIEW_MODEL_API_KEY: ${REVIEW_MODEL_API_KEY:-}
       REVIEW_CONCURRENCY: "1"
       REVIEW_POLL_MS: ${REVIEW_POLL_MS:-5000}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://core:8090/healthz').then(r=>r.json()).then(d=>process.exit(d?.ok&&d?.reviewWorker?.online&&d?.reviewWorker?.compatible?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
   db:
     image: pgvector/pgvector@sha256:${BETA_POSTGRES_SHA256:?BETA_POSTGRES_SHA256 is required}
     mem_limit: 768m

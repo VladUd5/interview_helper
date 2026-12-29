@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { AddressInfo } from 'node:net';
@@ -214,5 +217,323 @@ describe('Nexara realtime speech adapter', () => {
     await vi.waitFor(() => expect(signals.some((s) => s.kind === 'closed')).toBe(true));
     expect(attempts).toBe(1);
     expect(signals.filter((s) => s.kind === 'status').map((s) => s.kind === 'status' ? s.state : '')).toEqual(['connecting', 'unavailable']);
+  });
+
+  it('passes diarize=true when requested and extracts optional speaker labels from top-level or words', async () => {
+    let observedUrl = '';
+    const url = await setup((ws, request) => {
+      observedUrl = request.url ?? '';
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary && data.toString().includes('input_audio.end')) {
+          ws.send(JSON.stringify({ type: 'session.ended', billed_ms: 100 }));
+          ws.close(1000);
+        }
+      });
+      ws.send(JSON.stringify({ type: 'session.created', model: 'nexara-realtime', delay_ms: 80 }));
+    });
+
+    const signals: SpeechSignal[] = [];
+    const provider = new NexaraSpeech({ apiKey: 'local-contract-key', url, log: pino({ level: 'silent' }) });
+    stream = provider.open({
+      lane: 'me',
+      model: 'nexara-realtime',
+      language: 'ru',
+      terms: [],
+      diarize: true,
+      onSignal: (s) => signals.push(s),
+    });
+
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'status' && s.state === 'connected')).toBe(true));
+    expect(new URLSearchParams(observedUrl.split('?')[1]).get('diarize')).toBe('true');
+
+    // Turn 0: speaker provided at top level (`speaker_id: 0`), turn.end inherits tracked speaker if omitted
+    socket!.send(JSON.stringify({
+      type: 'transcript',
+      turn: 0,
+      speaker_id: 0,
+      text: 'Расскажите про опыт?',
+      words: [{ start: 0, end: 500 }],
+    }));
+    socket!.send(JSON.stringify({
+      type: 'turn.end',
+      turn: 0,
+      start: 0,
+      end: 500,
+      confidence: 0.94,
+      text: 'Расскажите про опыт?',
+    }));
+
+    // Turn 1: speaker provided on words (`words[0].speaker = 'SPEAKER_01'`)
+    socket!.send(JSON.stringify({
+      type: 'turn.end',
+      turn: 1,
+      start: 600,
+      end: 1400,
+      confidence: 0.9,
+      text: 'Я разрабатывал распределённые сервисы.',
+      words: [
+        { start: 600, end: 950, speaker: 'SPEAKER_01' },
+        { start: 960, end: 1400, speaker: 'SPEAKER_01' },
+      ],
+    }));
+
+    stream.close();
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'closed')).toBe(true));
+
+    expect(signals).toContainEqual({
+      kind: 'transcript',
+      text: 'Расскажите про опыт?',
+      startSec: 0,
+      endSec: 0.5,
+      speaker: '0',
+    });
+    expect(signals).toContainEqual({
+      kind: 'turn_end',
+      text: 'Расскажите про опыт?',
+      startSec: 0,
+      endSec: 0.5,
+      confidence: 0.94,
+      turn: 0,
+      speaker: '0',
+    });
+    expect(signals).toContainEqual({
+      kind: 'turn_end',
+      text: 'Я разрабатывал распределённые сервисы.',
+      startSec: 0.6,
+      endSec: 1.4,
+      confidence: 0.9,
+      turn: 1,
+      speaker: 'SPEAKER_01',
+    });
+  });
+
+  it('loads Nexara key pool from NEXARA_API_KEYS and NEXARA_API_KEYS_FILE via createProviders', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexara-registry-'));
+    try {
+      const keysFile = path.join(tmpDir, 'api_keys_nexara');
+      fs.writeFileSync(keysFile, 'login:test@example.com\napi:nx-file-a\napi:nx-file-b\n', 'utf8');
+      const fromFile = createProviders({
+        SPEECH_PROVIDER: 'nexara',
+        NEXARA_API_KEYS_FILE: keysFile,
+        NEXARA_MAX_STREAMS: '4',
+      }).speech as NexaraSpeech;
+      expect(fromFile.capacity).toEqual({ active: 0, max: 8, available: 8 });
+      expect(fromFile.canOpenLanes(8)).toBe(true);
+      expect(fromFile.canOpenLanes(9)).toBe(false);
+
+      const fromEnv = createProviders({
+        SPEECH_PROVIDER: 'nexara',
+        NEXARA_API_KEYS: 'nx-env-1, nx-env-2;nx-env-3',
+        NEXARA_MAX_STREAMS: '2',
+      }).speech as NexaraSpeech;
+      expect(fromEnv.capacity).toEqual({ active: 0, max: 6, available: 6 });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails over transparently on HTTP 401/402 handshake rejection without closing the stream or leaking secrets', async () => {
+    const authHeaders: string[] = [];
+    const url = await setup(
+      (ws, req) => {
+        authHeaders.push(req.headers.authorization ?? '');
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary && data.toString().includes('input_audio.end')) {
+            ws.send(JSON.stringify({ type: 'session.ended', billed_ms: 80 }));
+            ws.close(1000);
+          }
+        });
+        ws.send(JSON.stringify({ type: 'session.created', model: 'nexara-realtime', delay_ms: 80 }));
+      },
+      (info, callback) => {
+        const auth = info.req.headers.authorization ?? '';
+        if (auth === 'Bearer nx-dead-key-secret') {
+          authHeaders.push(auth);
+          callback(false, 402);
+          return;
+        }
+        callback(true);
+      },
+    );
+
+    const logWarnings: unknown[] = [];
+    const log = {
+      warn: vi.fn((...args: unknown[]) => logWarnings.push(args)),
+    } as unknown as pino.Logger;
+    const signals: SpeechSignal[] = [];
+    const provider = new NexaraSpeech({
+      apiKeys: ['nx-dead-key-secret', 'nx-good-key-secret'],
+      url,
+      maxStreams: 2,
+      log,
+    });
+    stream = provider.open({ lane: 'me', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: (s) => signals.push(s) });
+
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'status' && s.state === 'connected')).toBe(true), { timeout: 3000 });
+    expect(authHeaders).toEqual(['Bearer nx-dead-key-secret', 'Bearer nx-good-key-secret']);
+    expect(signals.filter((s) => s.kind === 'status').map((s) => s.kind === 'status' ? s.state : '')).toEqual([
+      'connecting',
+      'reconnecting',
+      'connected',
+    ]);
+    // Dead key removed from max capacity; only good key remains (1 active, 1 available)
+    expect(provider.capacity).toEqual({ active: 1, max: 2, available: 1 });
+    expect(JSON.stringify(logWarnings)).not.toContain('nx-dead-key-secret');
+    expect(JSON.stringify(logWarnings)).not.toContain('nx-good-key-secret');
+
+    stream.close();
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'closed')).toBe(true));
+  });
+
+  it('fails over on WS close 4402 (insufficient_balance) and 4010 (concurrent_session_limit)', async () => {
+    const authHeaders: string[] = [];
+    const url = await setup((ws, req) => {
+      const auth = req.headers.authorization ?? '';
+      authHeaders.push(auth);
+      if (auth === 'Bearer nx-empty-balance') {
+        ws.close(4402, 'insufficient_balance');
+        return;
+      }
+      if (auth === 'Bearer nx-busy-key') {
+        ws.close(4010, 'concurrent_session_limit');
+        return;
+      }
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary && data.toString().includes('input_audio.end')) {
+          ws.send(JSON.stringify({ type: 'session.ended', billed_ms: 0 }));
+          ws.close(1000);
+        }
+      });
+      ws.send(JSON.stringify({ type: 'session.created', model: 'nexara-realtime', delay_ms: 80 }));
+    });
+
+    const signals: SpeechSignal[] = [];
+    const provider = new NexaraSpeech({
+      apiKeys: ['nx-empty-balance', 'nx-busy-key', 'nx-healthy-key'],
+      url,
+      maxStreams: 2,
+      keyCooldownMs: 60_000,
+      log: pino({ level: 'silent' }),
+    });
+    stream = provider.open({ lane: 'them', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: (s) => signals.push(s) });
+
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'status' && s.state === 'connected')).toBe(true), { timeout: 3000 });
+    expect(authHeaders).toEqual(['Bearer nx-empty-balance', 'Bearer nx-busy-key', 'Bearer nx-healthy-key']);
+    // nx-empty-balance is dead (excluded from max), nx-busy-key is in cooldown (in max, 0 available), nx-healthy-key has 1 active / 1 available
+    expect(provider.capacity).toEqual({ active: 1, max: 4, available: 1 });
+
+    stream.close();
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'closed')).toBe(true));
+  });
+
+  it('fails over on JSON error events (insufficient_balance) and closes unavailable when all keys are exhausted', async () => {
+    const authHeaders: string[] = [];
+    const url = await setup((ws, req) => {
+      authHeaders.push(req.headers.authorization ?? '');
+      ws.send(JSON.stringify({ type: 'error', code: 'insufficient_balance' }));
+    });
+
+    const signals: SpeechSignal[] = [];
+    const provider = new NexaraSpeech({
+      apiKeys: ['nx-k1', 'nx-k2'],
+      url,
+      maxStreams: 2,
+      log: pino({ level: 'silent' }),
+    });
+    stream = provider.open({ lane: 'me', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: (s) => signals.push(s) });
+
+    await vi.waitFor(() => expect(signals.some((s) => s.kind === 'closed')).toBe(true), { timeout: 3000 });
+    expect(authHeaders).toEqual(['Bearer nx-k1', 'Bearer nx-k2']);
+    expect(signals.filter((s) => s.kind === 'status').map((s) => s.kind === 'status' ? s.state : '')).toEqual([
+      'connecting',
+      'reconnecting',
+      'unavailable',
+    ]);
+    expect(provider.capacity).toEqual({ active: 0, max: 0, available: 0 });
+  });
+
+  it('distributes openPair lanes across multiple keys in the pool', async () => {
+    const authHeaders: string[] = [];
+    const url = await setup((ws, req) => {
+      authHeaders.push(req.headers.authorization ?? '');
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary && data.toString().includes('input_audio.end')) {
+          ws.send(JSON.stringify({ type: 'session.ended', billed_ms: 0 }));
+          ws.close(1000);
+        }
+      });
+      ws.send(JSON.stringify({ type: 'session.created', model: 'nexara-realtime', delay_ms: 80 }));
+    });
+
+    const provider = new NexaraSpeech({
+      apiKeys: ['nx-pool-1', 'nx-pool-2'],
+      url,
+      maxStreams: 1,
+      log: pino({ level: 'silent' }),
+    });
+    expect(provider.canOpenLanes(2)).toBe(true);
+    const [s1, s2] = provider.openPair(
+      { lane: 'me', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: () => undefined },
+      { lane: 'them', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: () => undefined },
+    );
+    extraStreams.push(s1, s2);
+    await vi.waitFor(() => expect(authHeaders).toHaveLength(2), { timeout: 3000 });
+    expect(new Set(authHeaders)).toEqual(new Set(['Bearer nx-pool-1', 'Bearer nx-pool-2']));
+    expect(provider.capacity).toEqual({ active: 2, max: 2, available: 0 });
+  });
+
+  it('records billedMs and byte-based fallback usage into NexaraKeyPool summary', async () => {
+    let connectionCount = 0;
+    const url = await setup((ws) => {
+      connectionCount++;
+      const current = connectionCount;
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary && data.toString().includes('input_audio.end')) {
+          if (current === 1) {
+            // Session 1 reports explicit billed_ms (60 seconds = 1.0 min)
+            ws.send(JSON.stringify({ type: 'session.ended', billed_ms: 60_000 }));
+            ws.close(1000);
+          } else {
+            // Session 2 closes abruptly without session.ended -> fallback to sent bytes
+            ws.terminate();
+          }
+        }
+      });
+      ws.send(JSON.stringify({ type: 'session.created', model: 'nexara-realtime', delay_ms: 80 }));
+    });
+
+    const provider = new NexaraSpeech({
+      apiKeys: ['nx-usage-key'],
+      url,
+      defaultBudgetMinutes: 100,
+      maxReconnects: 0,
+      log: pino({ level: 'silent' }),
+    });
+
+    // Session 1: explicit billed_ms = 60_000 (1 min)
+    const signals1: SpeechSignal[] = [];
+    const s1 = provider.open({ lane: 'me', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: (s) => signals1.push(s) });
+    await vi.waitFor(() => expect(signals1.some((s) => s.kind === 'status' && s.state === 'connected')).toBe(true));
+    s1.write(Buffer.alloc(2560, 1));
+    s1.close();
+    await vi.waitFor(() => expect(signals1.some((s) => s.kind === 'closed')).toBe(true));
+    expect(provider.keyPoolSummary()).toMatchObject({
+      activatedKeys: 1,
+      totalRemainingMinutes: 99,
+      activatedRemainingMinutes: 99,
+    });
+    expect(provider.keyPoolSummary().keys[0]?.usedMinutes).toBe(1);
+
+    // Session 2: no session.ended -> fallback to sent bytes (32000 * 60 = 1_920_000 bytes -> 60s -> 1.0 min, use 6s = 192_000 bytes = 0.1 min)
+    const signals2: SpeechSignal[] = [];
+    const s2 = provider.open({ lane: 'me', model: 'nexara-realtime', language: 'ru', terms: [], onSignal: (s) => signals2.push(s) });
+    await vi.waitFor(() => expect(signals2.some((s) => s.kind === 'status' && s.state === 'connected')).toBe(true));
+    s2.write(Buffer.alloc(32_000 * 6, 2)); // 6 seconds = 0.1 min
+    s2.close();
+    await vi.waitFor(() => expect(signals2.some((s) => s.kind === 'closed')).toBe(true));
+    expect(provider.keyPoolSummary().keys[0]?.usedMinutes).toBe(1.1);
+    expect(provider.keyPoolSummary().totalRemainingMinutes).toBe(98.9);
+
+    await provider.shutdown();
   });
 });

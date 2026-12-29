@@ -23,6 +23,9 @@ import { Turn } from './turn.js';
 const FEED_LIMIT = 500;
 const RECENT_THEM = 3;
 const MINUTE_MS = 60_000;
+const DRAFT_EMIT_MIN_MS = 100;
+const DRAFT_MAX_CHARS = 1200;
+const QUESTION_CUE_RE = /(?:^|[^\p{L}\p{N}])(что|как|почему|зачем|когда|где|какой|какая|какое|какие|каких|какого|какому|каким|какую|какими|расскажите|расскажи|объясните|объясни|опишите|опиши|поясните|отличается|разница|напишите|реализуйте|спроектируйте|what|how|why|when|where|which|explain|describe)(?![\p{L}\p{N}])/iu;
 
 export interface DesktopTurn {
   turnId: string; sourceQuestionId: string;
@@ -40,7 +43,25 @@ export interface AnswerLatencySnapshot {
 interface FeedItem extends TranscriptItem { verdict: Verdict | null; id?: string }
 interface Stream { onUtterance(u: UtteranceOut): void; onEnd(err?: EngineError): void }
 interface DesktopMeeting { canServe(): boolean; onEvent(event: DesktopEvent): void }
-interface LaneRec { audio: AudioLane; stream: Stream | null; pauseAt: number | null }
+interface DiarizationLaneState {
+  roles: Map<string, Lane>;
+  seen: Set<string>;
+  confirmedThem: string | null;
+}
+interface LaneRec {
+  audio: AudioLane;
+  stream: Stream | null;
+  pauseAt: number | null;
+  clearDraft?: () => void;
+  firstAudioAt: number | null;
+  lastAudioAt: number | null;
+  utteranceCount: number;
+}
+interface MeetingClosed extends Closed {
+  u: Closed['u'] & { speaker?: string };
+  sourceRec?: LaneRec;
+  rerouted?: boolean;
+}
 interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
   questionEndMono?: number; firstVisibleClock?: number; visibleCharacters?: number;
@@ -69,11 +90,15 @@ export class Meeting {
   private readonly deps: EngineDeps;
   private autoAnswer: boolean;
   private readonly lanes = new Map<Lane, LaneRec>();
-  private readonly echo = new EchoSuppressor();
+  private readonly echo: EchoSuppressor;
+  private readonly diarizationByLane: Record<Lane, DiarizationLaneState> = {
+    me: { roles: new Map(), seen: new Set(), confirmedThem: null },
+    them: { roles: new Map(), seen: new Set(), confirmedThem: null },
+  };
   private readonly feed: FeedItem[] = [];
   private readonly qa: QaPair[] = [];
   /** The pause-to-confirmation state of the interviewer lane; `prep.hidden` is the turn nobody has taken yet. */
-  private readonly prep: Prep<Run, Closed>;
+  private readonly prep: Prep<Run, MeetingClosed>;
   private visible: Run | null = null;
   private readonly live = new Set<Run>();
   private readonly savings = new Set<Saving>();
@@ -82,20 +107,34 @@ export class Meeting {
   private readonly desktop?: DesktopMeeting;
   private desktopQuestion: { id: string; text: string; endedMono?: number } | null = null;
   private desktopLastAnswer: Run | null = null;
+  private suppressAutoOnDrain = false;
   private lastMetrics: AnswerLatencySnapshot | null = null;
 
   constructor(a: { snapshot: Snapshot; autoAnswer: boolean; deps: EngineDeps; history?: MeetingEvent[]; desktop?: DesktopMeeting }) {
     this.desktop = a.desktop;
     this.snapshot = a.snapshot; this.deps = a.deps; this.autoAnswer = a.autoAnswer;
     this.id = a.snapshot.meetingId; this.userId = a.snapshot.userId;
-    this.prep = new Prep<Run, Closed>({
+    this.echo = new EchoSuppressor({
+      windowMs: this.deps.config.echoWindowMs,
+      singleWordWindowMs: this.deps.config.singleWordEchoWindowMs,
+      tokenOverlap: this.deps.config.echoTokenOverlap,
+      reverseEnabled: this.deps.config.reverseEchoEnabled,
+      reverseWindowMs: this.deps.config.reverseEchoWindowMs,
+      reverseTokenOverlap: this.deps.config.reverseEchoTokenOverlap,
+    });
+    this.prep = new Prep<Run, MeetingClosed>({
       discard: (run, reason) => {
         run.silent = true;
         if (run.held) this.clearHold(run); else this.finish(run, 'cancelled');
         if (reason) this.emit({ type: 'service', kind: 'prep_cancelled', data: { reason } });
       },
       begin: (item) => this.checkOnClose(item),
-      deliver: (item) => { const rec = this.lanes.get('them'); if (rec) this.onUtterance('them', rec, item); },
+      deliver: (item) => {
+        const rec = this.lanes.get('them')?.stream
+          ? this.lanes.get('them')
+          : (item.sourceRec ?? this.lanes.get('them') ?? this.lanes.get('me'));
+        this.onUtterance('them', rec, item);
+      },
     }, this.deps.log);
     replay(a.history ?? [], {
       utterance: (e) => capped(this.feed, { lane: e.lane, text: e.text, verdict: e.verdict }),
@@ -111,9 +150,15 @@ export class Meeting {
 
   warmSpeech(): void {
     if (this.deps.meter || !this.deps.speech.authoritativeTurns || this.closed) return;
+    const capacityAware = this.deps.speech as SpeechProvider & { canOpenLanes?(count: number): boolean };
+    if (this.deps.config.singleChannelDiarize) {
+      if (this.lanes.size === 0 && capacityAware.canOpenLanes && !capacityAware.canOpenLanes(1)) {
+        throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи');
+      }
+      return;
+    }
     const missing = (['me', 'them'] as const).filter((lane) => !this.lanes.has(lane));
     if (missing.length === 0) return;
-    const capacityAware = this.deps.speech as SpeechProvider & { canOpenLanes?(count: number): boolean };
     if (capacityAware.canOpenLanes && !capacityAware.canOpenLanes(missing.length)) {
       throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
     }
@@ -122,9 +167,12 @@ export class Meeting {
     for (const lane of missing) {
       const rec = this.openLane(lane, (error) => { openError ??= error; });
       if (openError !== undefined) {
+        rec.clearDraft?.();
         rec.audio.close();
         for (const prev of opened) {
-          this.lanes.get(prev)?.audio.close();
+          const prevRec = this.lanes.get(prev);
+          prevRec?.clearDraft?.();
+          prevRec?.audio.close();
           this.lanes.delete(prev);
         }
         throw new EngineError('limit', 'Недостаточно свободных каналов распознавания речи: требуется два независимых канала (me и them)');
@@ -148,11 +196,20 @@ export class Meeting {
     lr.stream = stream;
     if (old) { lr.audio.resetInput(); this.end(old); }
     return {
-      audio: (pcm) => { if (lr.stream === stream) lr.audio.write(pcm); },
+      audio: (pcm) => {
+        if (lr.stream === stream) {
+          if (pcm.length > 0) {
+            const now = Date.now();
+            lr.firstAudioAt ??= now;
+            lr.lastAudioAt = now;
+          }
+          lr.audio.write(pcm);
+        }
+      },
       close: () => {
         if (lr.stream !== stream) return;
         lr.stream = null;
-        if (this.deps.meter) { lr.audio.close(); this.lanes.delete(lane); }
+        if (this.deps.meter) { lr.clearDraft?.(); lr.audio.close(); this.lanes.delete(lane); }
       },
     };
   }
@@ -211,7 +268,8 @@ export class Meeting {
     questionEndMono?: number): Run {
     const now = Date.now();
     this.checkAskLimit(now); this.asks.push(now);
-    this.prep.cancel('ask');
+    this.suppressAutoOnDrain = true;
+    try { this.prep.cancel('ask'); } finally { this.suppressAutoOnDrain = false; }
     if (this.prep.hidden) this.displaceHidden('superseded');
     const run = this.newRun(kind, question, 'streaming');
     run.sourceQuestionId = sourceQuestionId; run.questionEndMono = questionEndMono; run.turn.marks.decision = now;
@@ -253,7 +311,7 @@ export class Meeting {
     for (const s of this.savings) s.flush(); // the request events go out with the files stored so far
     if (this.prep.hidden?.held) { const h = this.prep.hidden; this.prep.hidden = null; this.settleHeld(h, 'cancelled'); }
     const abortAudio = err?.code === 'access_denied' || err?.code === 'access_unavailable';
-    for (const rec of this.lanes.values()) { rec.audio.close(abortAudio); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
+    for (const rec of this.lanes.values()) { rec.clearDraft?.(); rec.audio.close(abortAudio); if (rec.stream) { const s = rec.stream; rec.stream = null; this.end(s, err); } }
     for (const run of [...this.live]) this.finish(run, 'cancelled');
   }
 
@@ -262,7 +320,14 @@ export class Meeting {
   }
 
   private openLane(lane: Lane, onOpenError?: (error: unknown) => void): LaneRec {
-    const rec: LaneRec = { audio: undefined as unknown as AudioLane, stream: null, pauseAt: null };
+    const rec: LaneRec = {
+      audio: undefined as unknown as AudioLane,
+      stream: null,
+      pauseAt: null,
+      firstAudioAt: null,
+      lastAudioAt: null,
+      utteranceCount: 0,
+    };
     const provider: SpeechProvider = onOpenError
       ? {
           ...(this.deps.speech.authoritativeTurns ? { authoritativeTurns: true as const } : {}),
@@ -272,20 +337,129 @@ export class Meeting {
           },
         }
       : this.deps.speech;
+    let lastDraft = '';
+    let lastDraftAt = 0;
+    let pendingDraft: string | null = null;
+    let draftTimer: NodeJS.Timeout | null = null;
+    const clearDraftTimer = (): void => {
+      if (draftTimer) {
+        clearTimeout(draftTimer);
+        draftTimer = null;
+      }
+      pendingDraft = null;
+    };
+    rec.clearDraft = clearDraftTimer;
     rec.audio = new AudioLane({
       lane, provider, model: this.snapshot.models.speech, language: this.snapshot.language,
       terms: this.snapshot.context.terms, config: this.deps.config, onBytesDropped: (n) => this.deps.metrics?.bytesDropped(n),
       canServe: this.desktop?.canServe,
       events: {
-        draft: () => { if (lane === 'them') this.prep.newWords(); },
+        draft: (text) => {
+          if (lane === 'them' && text.trim()) this.prep.newWords();
+          if (!this.desktop) return;
+          const trimmed = text.trim().slice(-DRAFT_MAX_CHARS);
+          const now = Date.now();
+          const suppressedEchoDraft = lane === 'me' && Boolean(trimmed)
+            && this.echo.isEcho(trimmed, this.lanes.get('them')?.audio.openText() ?? '', now);
+          if (!trimmed || suppressedEchoDraft) {
+            clearDraftTimer();
+            if (lastDraft) {
+              lastDraft = '';
+              lastDraftAt = 0;
+              this.desktop.onEvent({ kind: 'transcriptDraft', lane, questionText: '' });
+            }
+            return;
+          }
+          if (trimmed === lastDraft) {
+            clearDraftTimer();
+            return;
+          }
+          const elapsed = now - lastDraftAt;
+          if (!lastDraft || elapsed >= DRAFT_EMIT_MIN_MS) {
+            clearDraftTimer();
+            lastDraft = trimmed;
+            lastDraftAt = now;
+            this.desktop.onEvent({ kind: 'transcriptDraft', lane, questionText: trimmed });
+            return;
+          }
+          pendingDraft = trimmed;
+          if (!draftTimer) {
+            draftTimer = setTimeout(() => {
+              draftTimer = null;
+              if (this.closed || !this.desktop || !this.desktop.canServe()) {
+                pendingDraft = null;
+                return;
+              }
+              const next = pendingDraft;
+              pendingDraft = null;
+              if (!next) return;
+              if (lane === 'me' && this.echo.isEcho(next, this.lanes.get('them')?.audio.openText() ?? '', Date.now())) {
+                if (lastDraft) {
+                  lastDraft = '';
+                  lastDraftAt = 0;
+                  this.desktop.onEvent({ kind: 'transcriptDraft', lane, questionText: '' });
+                }
+                return;
+              }
+              if (next !== lastDraft) {
+                lastDraft = next;
+                lastDraftAt = Date.now();
+                this.desktop.onEvent({ kind: 'transcriptDraft', lane, questionText: next });
+              }
+            }, Math.min(DRAFT_EMIT_MIN_MS, DRAFT_EMIT_MIN_MS - elapsed));
+            draftTimer.unref?.();
+          }
+        },
         pause: (p) => { rec.pauseAt = Date.now(); if (lane === 'them') this.onPause(rec, p); },
         utterance: (u) => {
-          const item = { u, pauseAt: rec.pauseAt, started: false };
+          clearDraftTimer();
+          const hadDraft = Boolean(lastDraft);
+          lastDraft = '';
+          lastDraftAt = 0;
+          const pauseAt = rec.pauseAt;
           rec.pauseAt = null;
-          if (lane === 'them') this.prep.enqueue(item); else this.onUtterance(lane, rec, item); // the interviewer's queue up behind a model check
+          rec.utteranceCount++;
+          const now = Date.now();
+
+          if (this.isSingleChannel(lane, now, u.speaker !== undefined)) {
+            const targetLane = this.resolveSingleChannelLane(lane, u.text, u.speaker);
+            const item: MeetingClosed = { u, pauseAt, started: false, sourceRec: rec, rerouted: targetLane !== lane };
+            if (hadDraft && targetLane !== lane) {
+              this.desktop?.onEvent({ kind: 'transcriptDraft', lane, questionText: '' });
+            }
+            if (targetLane === 'them') this.prep.enqueue(item);
+            else this.onUtterance('me', rec, item);
+            return;
+          }
+
+          const item: MeetingClosed = { u, pauseAt, started: false, sourceRec: rec };
+          if (lane === 'them') {
+            if (this.areBothLanesActive(now) && this.echo.isReverseEcho(u.text, this.lanes.get('me')?.audio.openText() ?? '', now)) {
+              this.prep.newWords();
+              if (hadDraft) this.desktop?.onEvent({ kind: 'transcriptDraft', lane: 'them', questionText: '' });
+              this.deps.log.debug({ meetingId: this.id }, 'suppressed reverse cross-bleed on them lane');
+              return;
+            }
+            this.echo.recordThem(u.text, now);
+            this.prep.enqueue(item);
+          } else {
+            if (hadDraft && this.echo.isEcho(u.text, this.lanes.get('them')?.audio.openText() ?? '', now)) {
+              this.desktop?.onEvent({ kind: 'transcriptDraft', lane: 'me', questionText: '' });
+            }
+            this.onUtterance(lane, rec, item);
+          }
         },
-        status: (speechStatus, apiRttMs, lostAudioBytes) =>
-          this.desktop?.onEvent({ kind: 'speechStatus', lane, speechStatus, apiRttMs, lostAudioBytes }),
+        status: (speechStatus, apiRttMs, lostAudioBytes) => {
+          if (speechStatus === 'reconnecting' || speechStatus === 'unavailable') {
+            clearDraftTimer();
+            if (lastDraft) {
+              lastDraft = '';
+              lastDraftAt = 0;
+              this.desktop?.onEvent({ kind: 'transcriptDraft', lane, questionText: '' });
+            }
+          }
+          this.desktop?.onEvent({ kind: 'speechStatus', lane, speechStatus, apiRttMs, lostAudioBytes });
+        },
         recognition: (recognitionMetric, recognitionMs) => {
           this.desktop?.onEvent({ kind: 'speechRecognition', lane, recognitionMetric, recognitionMs });
           this.emit({ type: 'service', kind: 'speech_metric',
@@ -298,7 +472,7 @@ export class Meeting {
   }
 
   /** On close the utterances still waiting for a check reach the feed with the verdict of the rules, no auto-answer. */
-  private flushWaiting(waiting: Closed[]): void {
+  private flushWaiting(waiting: MeetingClosed[]): void {
     for (const { u } of waiting) {
       const verdict = judge(u.text, this.recentThem()).verdict;
       this.emit({ type: 'utterance', lane: 'them', text: u.text, confidence: u.confidence, startSec: u.startSec, endSec: u.endSec, verdict });
@@ -306,12 +480,70 @@ export class Meeting {
     }
   }
 
+  private areBothLanesActive(now: number): boolean {
+    const me = this.lanes.get('me');
+    const them = this.lanes.get('them');
+    if (!me || !them) return false;
+    const windowMs = this.deps.config.singleChannelWindowMs;
+    const meActive = Boolean(me.stream) || (me.lastAudioAt !== null && now - me.lastAudioAt <= windowMs);
+    const themActive = Boolean(them.stream) || (them.lastAudioAt !== null && now - them.lastAudioAt <= windowMs);
+    return meActive && themActive;
+  }
+
+  private isSingleChannel(physicalLane: Lane, now: number, hasSpeakerLabel: boolean): boolean {
+    if (!this.deps.config.singleChannelEnabled) return false;
+    const otherLane: Lane = physicalLane === 'me' ? 'them' : 'me';
+    const other = this.lanes.get(otherLane);
+    if (other?.stream) return false;
+
+    const windowMs = this.deps.config.singleChannelWindowMs;
+    const otherHasRecentAudio = other?.lastAudioAt !== null && other?.lastAudioAt !== undefined
+      && (now - other.lastAudioAt <= windowMs);
+    const otherHasOpenSpeech = Boolean(other?.audio.openText());
+    if (otherHasRecentAudio || otherHasOpenSpeech) return false;
+
+    return Boolean(this.desktop) || this.deps.config.singleChannelDiarize || hasSpeakerLabel;
+  }
+
+  private resolveSingleChannelLane(physicalLane: Lane, text: string, speaker?: string): Lane {
+    const j = judge(text, this.recentThem());
+    if (speaker !== undefined) {
+      const state = this.diarizationByLane[physicalLane];
+      state.seen.add(speaker);
+      const hasQuestionSignal = j.verdict === 'question' || (j.verdict === 'unsure' && QUESTION_CUE_RE.test(text));
+      if (state.confirmedThem === null && hasQuestionSignal) {
+        state.confirmedThem = speaker;
+        state.roles.set(speaker, 'them');
+        for (const seen of state.seen) {
+          if (seen !== speaker) state.roles.set(seen, 'me');
+        }
+        return 'them';
+      }
+      if (state.confirmedThem !== null) {
+        if (speaker === state.confirmedThem) {
+          state.roles.set(speaker, 'them');
+          return 'them';
+        }
+        if (!state.roles.has(speaker)) {
+          state.roles.set(speaker, 'me');
+        }
+        return state.roles.get(speaker)!;
+      }
+      return state.roles.get(speaker) ?? physicalLane;
+    }
+
+    if (physicalLane === 'me' && j.verdict === 'question') {
+      return 'them';
+    }
+    return physicalLane;
+  }
+
   /**
    * The check of an uncertain utterance that closes. Without an early start it begins here, with its preparation. With
    * one, the pause already started both, unless the closed text differs from the pause text: then that preparation and
    * its check are stale and the check starts over for the closed text.
    */
-  private checkOnClose(item: Closed): void {
+  private checkOnClose(item: MeetingClosed): void {
     if (!this.canCheck(item.u.text)) return;
     if (this.deps.config.earlyStart) {
       if (!this.prep.pending || this.prep.isPendingText(item.u.text)) return;
@@ -321,25 +553,39 @@ export class Meeting {
   }
 
   private canCheck(text: string): boolean {
+    if (this.suppressAutoOnDrain) return false;
+    if (this.desktop && !this.desktop.canServe()) return false;
     return this.autoAnswer && this.deps.config.classifierEnabled && judge(text, this.recentThem()).verdict === 'unsure' && this.prep.gate.answer(text) === null;
   }
 
-  /** An uncertain utterance: the answer preparation and the model check start together. */
+  /** An uncertain utterance: the answer preparation and the model check start together (desktop runs check only). */
   private beginCheck(text: string, marks: { speechEnd: number; pause?: number; decision: number }): void {
+    const { classifierTimeoutMs: timeoutMs } = this.deps.config;
+    const runCheck = (signal: AbortSignal) => classify({
+      text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts,
+      timeoutMs, signal, meter: this.deps.meter?.text, log: this.deps.log, meetingId: this.id,
+    });
+    if (this.desktop) {
+      this.prep.gate.start(text, runCheck, () => {}, () => this.prep.drain());
+      return;
+    }
     this.startAuto(text, marks, true);
     const run = this.prep.hidden!;
-    const { classifierTimeoutMs: timeoutMs } = this.deps.config;
-    this.prep.check(run, text, (signal) => classify({ text, fast: this.snapshot.models.fast, providers: this.deps.text, prompts: this.deps.prompts, timeoutMs, signal, log: this.deps.log, meetingId: this.id }));
+    this.prep.check(run, text, runCheck);
   }
 
-  private onUtterance(lane: Lane, rec: LaneRec, { u, pauseAt }: Closed): void {
+  private onUtterance(lane: Lane, rec: LaneRec | undefined, { u, pauseAt, rerouted }: MeetingClosed): void {
     if (this.desktop && !this.desktop.canServe()) return;
     const decision = Date.now();
-    if (lane === 'them') {
-      this.echo.recordThem(u.text, decision);
-    } else if (this.echo.isEcho(u.text, this.lanes.get('them')?.audio.openText() ?? '', decision)) {
-      this.deps.log.debug({ meetingId: this.id }, 'suppressed acoustic echo on me lane');
-      return;
+    if (!rerouted) {
+      if (lane === 'them') {
+        this.echo.recordThem(u.text, decision);
+      } else if (this.echo.isEcho(u.text, this.lanes.get('them')?.audio.openText() ?? '', decision)) {
+        this.deps.log.debug({ meetingId: this.id }, 'suppressed acoustic echo on me lane');
+        return;
+      } else {
+        this.echo.recordMe(u.text, decision);
+      }
     }
     const questionEndMono = performance.now();
     const prep = lane === 'them' ? this.prep.take(u.text, this.autoAnswer) : null;
@@ -357,10 +603,11 @@ export class Meeting {
     if (lane === 'them' && verdict === 'question') this.desktopQuestion = { id: sourceId, text: u.text, endedMono: questionEndMono };
     this.desktop?.onEvent({ kind: 'utterance', questionId: lane === 'them' && verdict === 'question' ? sourceId : '',
       questionText: u.text, lane, verdict: verdict ?? '' });
-    const auto = prep !== null || (lane === 'them' && this.autoAnswer && verdict === 'question');
+    const auto = !this.suppressAutoOnDrain && (prep !== null || (lane === 'them' && this.autoAnswer && verdict === 'question'));
     if (prep) this.confirm(prep);
     else if (auto) this.startAuto(u.text, { speechEnd: u.speechEndAt, pause: pauseAt ?? undefined, decision }, false, questionEndMono);
-    rec.stream?.onUtterance({
+    const targetStream = this.lanes.get(lane)?.stream ?? rec?.stream;
+    targetStream?.onUtterance({
       id: sourceId, meetingId: this.id, lane, text: u.text, confidence: u.confidence, startSec: u.startSec,
       endSec: u.endSec, verdict, questionConfidence, autoTriggered: auto });
   }
@@ -619,15 +866,10 @@ export class Meeting {
       signal: run.ac.signal, raceOnDeadline: this.deps.config.raceOnDeadline, hooks, meter: this.deps.meter?.text };
     const dualRequested = !answerSections && this.snapshot.settings.dualAnswer && (run.kind === 'auto' || run.kind === 'ask');
     const budget = this.deps.config.llmBudget;
-    const dual = dualRequested && !budget;
-    if (dualRequested && budget) {
-      body.system += this.snapshot.language.startsWith('ru')
-        ? '\nСначала дай короткий полезный ответ, затем добавь подробности.'
-        : '\nStart with a short useful answer, then provide the details.';
-    }
+    const dual = dualRequested;
     void (dual
       ? generateDual({
-        ...common, main: { choice, body }, boundShortWait: Boolean(desktop),
+        ...common, main: { choice, body, budget }, boundShortWait: Boolean(desktop),
         short: {
           model: this.snapshot.models.fast,
           body: { ...buildRequest({ ...req, kind: 'short' }), maxTokens: this.deps.config.shortMaxTokens },

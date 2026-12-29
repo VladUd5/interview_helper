@@ -2681,6 +2681,7 @@ name = "replika"
 version = "0.1.16"
 dependencies = [
  "base64 0.23.1",
+ "gtk",
  "libc",
  "raw-window-handle",
  "serde",
@@ -2689,6 +2690,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tokio",
+ "webkit2gtk",
 ]
 
 [[package]]

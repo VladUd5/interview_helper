@@ -43,3 +43,19 @@ it('does not mistake stale, fake, future, sparse or transport-only data for live
   expect((await publicModelStatus(db, new Date(at + 2))).models.find(m => m.kind === 'text'))
     .toMatchObject({ status: 'red', reason: 'unavailable' });
 });
+
+it('marks openrouter and nexara models unavailable when latest transport probe fails', async () => {
+  const { db } = test;
+  await db.query(`insert into catalog_models(key,kind,title,provider,model,enabled,median_first_token_ms) values
+    ('or-text','text','Claude Sonnet','openrouter','anthropic/claude-sonnet-5.6',true,null)`);
+  const probeAt = new Date(now.getTime() + 1_000);
+  await db.query(
+    "insert into provider_transport_samples(provider,at,rtt_ms) values ('openrouter',$1,null),('nexara',$1,null)",
+    [probeAt],
+  );
+  const res = await publicModelStatus(db, new Date(probeAt.getTime() + 1_000));
+  expect(res.models.find(m => m.name === 'Claude Sonnet')).toMatchObject({ status: 'red', reason: 'unavailable' });
+  expect(res.models.find(m => m.kind === 'speech' && m.name.includes('Realtime'))).toMatchObject({ status: 'red', reason: 'unavailable' });
+  expect(res.servers.speech.status).toBe('red');
+  expect(res.servers.llm.status).toBe('red');
+});

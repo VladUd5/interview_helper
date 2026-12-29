@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createConnection, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NativeClient, NativeRequestError, type NativeConnectionOptions, type NativeMeetingRef,
   type NativeSessionScope, type NativeSessionAnswer } from '../../../tools/testclient/src/native.js';
-import { linuxAvailableSources, linuxAudioLevel, streamLinuxAudio } from '../../../tools/testclient/src/linux-capture.js';
-import { AudioTrack } from '../../../tools/testclient/src/native-audio.js';
+import { AudioTrack, isNativeAudioLoss } from '../../../tools/testclient/src/native-audio.js';
 import { AccountApi, PublicError, loopback } from './http.js';
 
 // Defined by the sidecar build; source-mode runs keep the normal local configuration.
@@ -19,6 +19,106 @@ type Event = { id: string; event: 'chunk' | 'result' | 'error'; value: unknown }
 type Pending = { stop: AbortController; generation: number };
 type AudioChannel = 'microphone' | 'system';
 const AUDIO_CHANNELS: readonly AudioChannel[] = ['microphone', 'system'];
+const PCM_IPC_MAGIC = Buffer.from('RPKA', 'ascii');
+const PCM_IPC_HEADER_LEN = 8;
+const PCM_IPC_MAX_PAYLOAD = 6_400;
+const PCM_QUEUE_MAX_FRAMES = 30; // 0.6 s at 20 ms per frame
+const PCM_BATCH_TARGET_BYTES = 2_560; // 80 ms at 16 kHz mono S16LE (matches speech-nexara FRAME_BYTES)
+const PCM_BATCH_MAX_WAIT_MS = 80;
+const AUDIO_WRITE_TIMEOUT_MS = 1_500;
+const AUDIO_RECONNECT_BASE_MS = 500;
+const AUDIO_RECONNECT_MAX_MS = 10_000;
+const AUDIO_STABLE_RESET_MS = 15_000;
+
+/**
+ * Connects to the local binary PCM IPC channel exposed by the Rust `audio::Host`
+ * (Unix domain socket on Unix, named pipe on Windows) and routes 640-byte PCM
+ * frames to currently authorized track streams.
+ */
+class NativeAudioPipe {
+  private socket?: Socket;
+  private buffer: Buffer = Buffer.alloc(0);
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+  private readonly listeners = new Map<AudioChannel, (frame: Buffer) => void>();
+
+  constructor(private readonly ipcPath: string | undefined) {}
+
+  subscribe(track: AudioChannel, onFrame: (frame: Buffer) => void): () => void {
+    this.listeners.set(track, onFrame);
+    this.ensureConnected();
+    return () => {
+      if (this.listeners.get(track) === onFrame) this.listeners.delete(track);
+      if (this.listeners.size === 0) this.disconnect();
+    };
+  }
+
+  close(): void {
+    this.closed = true;
+    this.listeners.clear();
+    this.disconnect();
+  }
+
+  private ensureConnected(): void {
+    if (this.closed || !this.ipcPath || this.socket || this.reconnectTimer || this.listeners.size === 0) return;
+    const socket = createConnection(this.ipcPath);
+    this.socket = socket;
+    this.buffer = Buffer.alloc(0);
+    socket.on('data', (chunk: Buffer) => this.onData(chunk));
+    const onDrop = (): void => {
+      if (this.socket === socket) {
+        this.socket = undefined;
+        this.buffer = Buffer.alloc(0);
+      }
+      socket.destroy();
+      if (!this.closed && this.listeners.size > 0 && !this.reconnectTimer) {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = undefined;
+          this.ensureConnected();
+        }, 300);
+      }
+    };
+    socket.once('error', onDrop);
+    socket.once('close', onDrop);
+  }
+
+  private disconnect(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const socket = this.socket;
+    this.socket = undefined;
+    this.buffer = Buffer.alloc(0);
+    socket?.destroy();
+  }
+
+  private onData(chunk: Buffer): void {
+    if (this.closed) return;
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    while (this.buffer.length >= PCM_IPC_HEADER_LEN) {
+      const magicIdx = this.buffer.indexOf(PCM_IPC_MAGIC);
+      if (magicIdx < 0) {
+        this.buffer = this.buffer.subarray(Math.max(0, this.buffer.length - 3));
+        return;
+      }
+      if (magicIdx > 0) this.buffer = this.buffer.subarray(magicIdx);
+      if (this.buffer.length < PCM_IPC_HEADER_LEN) return;
+      const trackWire = this.buffer[4];
+      const payloadLen = this.buffer.readUInt16LE(6);
+      if (payloadLen === 0 || payloadLen > PCM_IPC_MAX_PAYLOAD || payloadLen % 2 !== 0) {
+        this.buffer = this.buffer.subarray(4);
+        continue;
+      }
+      const totalLen = PCM_IPC_HEADER_LEN + payloadLen;
+      if (this.buffer.length < totalLen) return;
+      const payload = Buffer.from(this.buffer.subarray(PCM_IPC_HEADER_LEN, totalLen));
+      this.buffer = this.buffer.subarray(totalLen);
+      const track: AudioChannel | undefined = trackWire === 1 ? 'microphone' : trackWire === 2 ? 'system' : undefined;
+      if (track) this.listeners.get(track)?.(payload);
+    }
+  }
+}
 const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const INPUT_MAX_BYTES = 8 * 1024 * 1024;
 const ANSWER_REPLAY_MAX_CHARS = 256 * 1024;
@@ -110,7 +210,7 @@ export class DesktopRuntime {
   private question?: AbortController;
   private watch?: { stop: AbortController; task: Promise<void> };
   private readonly capture = new Map<AudioChannel, { stop: AbortController; task: Promise<boolean> }>();
-  private readonly levels = new Map<AudioChannel, { stop: AbortController; task: Promise<{ rms: number; peak: number }> }>();
+  private readonly audioPipe: NativeAudioPipe;
   private readonly api: AccountApi;
   private readonly connection: NativeConnectionOptions;
   private readonly sessionPath: string | null;
@@ -118,6 +218,7 @@ export class DesktopRuntime {
 
   constructor(private readonly emit: (event: Event) => void, env: NodeJS.ProcessEnv = process.env) {
     this.sessionPath = resolveSessionPath(env);
+    this.audioPipe = new NativeAudioPipe(env.REPLIKA_AUDIO_IPC_PATH?.trim() || undefined);
     if (packagedOrigin) {
       if (packagedOrigin.protocol !== 'https:') throw new PublicError('configuration', 'Сервер требует HTTPS.');
       this.connection = { addr: `${packagedOrigin.hostname}:${packagedOrigin.port || '443'}`, secure: true };
@@ -241,11 +342,8 @@ export class DesktopRuntime {
     for (const item of tracks) {
       ++this.audioGeneration[item];
       const capture = this.capture.get(item);
-      const level = this.levels.get(item);
       capture?.stop.abort();
-      level?.stop.abort();
       if (capture) pending.push(capture.task);
-      if (level) pending.push(level.task);
     }
     await Promise.allSettled(pending);
   }
@@ -515,22 +613,14 @@ export class DesktopRuntime {
           commandLease: text(args.commandLease, 8192), opId: text(args.opId, 128) });
       } finally { this.transition = false; if (op === 'start') this.starting = false; }
     }
-    if (op === 'audio-sources') return await linuxAvailableSources(pending.stop.signal);
+    if (op === 'audio-sources') {
+      return {
+        microphone: [{ id: 'default', label: 'Системное по умолчанию' }],
+        system: [{ id: 'default', label: 'Системное по умолчанию' }],
+      };
+    }
     if (op === 'audio-level') {
-      this.authenticate();
-      if (this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
-      const track = channel(args.track);
-      if (this.levels.has(track) || this.capture.has(track)) throw new PublicError('busy', 'Этот источник уже используется.');
-      const sourceId = text(args.sourceId, 512);
-      const stop = new AbortController();
-      const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
-      const task = linuxAudioLevel(track, sourceId, signal);
-      this.levels.set(track, { stop, task });
-      try { return await task; }
-      catch (error) {
-        if (signal.aborted) throw new PublicError('cancelled', 'Измерение отменено.');
-        throw new PublicError('audio-unavailable', 'Не удалось получить сигнал от источника. Проверьте подключение и права.');
-      } finally { if (this.levels.get(track)?.stop === stop) this.levels.delete(track); }
+      throw new PublicError('unsupported', 'Измерение уровня выполняется нативным аудиомодулем.');
     }
     const client = this.authenticate();
     if (this.browserLogin?.saving) this.browserLogin = null;
@@ -563,13 +653,32 @@ export class DesktopRuntime {
     if (op === 'models') return await this.api.get('/desktop/v1/models', client.getAccessToken(), pending.stop.signal);
     if (op === 'models-set') {
       if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
-      if (args.kind !== 'speech' && args.kind !== 'text' && args.kind !== 'vision') throw new PublicError('invalid', 'Выберите тип модели.');
+      if (args.kind !== 'speech' && args.kind !== 'text' && args.kind !== 'vision' && args.kind !== 'fast') throw new PublicError('invalid', 'Выберите тип модели.');
       const key = args.key;
       if (key !== null && (typeof key !== 'string' || !key.length || key.length > 256 || key.includes('\0'))) {
         throw new PublicError('invalid', 'Выберите профиль.');
       }
       this.modelWrite = true;
       try { return await this.api.put('/desktop/v1/models', { kind: args.kind, key }, client.getAccessToken(), pending.stop.signal); }
+      finally { this.modelWrite = false; }
+    }
+    if (op === 'dual-answer-set') {
+      if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      this.modelWrite = true;
+      try { return await this.api.put('/desktop/v1/settings/dual-answer', { enabled: Boolean(args.enabled) }, client.getAccessToken(), pending.stop.signal); }
+      finally { this.modelWrite = false; }
+    }
+    if (op === 'reasoning-set') {
+      if (this.starting || this.modelWrite) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      if (args.kind !== 'fast' && args.kind !== 'text' && args.kind !== 'vision') {
+        throw new PublicError('invalid', 'Выберите тип модели.');
+      }
+      const effort = args.effort;
+      if (effort !== null && effort !== 'off' && effort !== 'low' && effort !== 'medium') {
+        throw new PublicError('invalid', 'Выберите режим Effort.');
+      }
+      this.modelWrite = true;
+      try { return await this.api.put('/desktop/v1/settings/reasoning', { kind: args.kind, effort }, client.getAccessToken(), pending.stop.signal); }
       finally { this.modelWrite = false; }
     }
     if (op === 'context') return await this.api.get('/desktop/v1/context', client.getAccessToken(), pending.stop.signal);
@@ -581,6 +690,14 @@ export class DesktopRuntime {
         throw new PublicError('invalid', 'Выберите контекст.');
       }
       return await this.api.post('/desktop/v1/contexts/' + encodeURIComponent(id) + '/activate', client.getAccessToken(), pending.stop.signal);
+    }
+    if (op === 'context-local') {
+      if (this.starting || this.transition) throw new PublicError('busy', 'Дождитесь завершения операции.');
+      const title = text(args.title, 200);
+      if (typeof args.text !== 'string' || args.text.includes('\0') || args.text.length > 20_000) {
+        throw new PublicError('invalid', 'Контекст слишком длинный. Не больше 20 000 знаков.');
+      }
+      return await this.api.post('/desktop/v1/contexts/local', client.getAccessToken(), pending.stop.signal, { title, text: args.text });
     }
     if (op === 'history') return await this.api.get('/desktop/v1/history' + page(args, 100), client.getAccessToken(), pending.stop.signal);
     if (op === 'history-detail') return await this.api.get('/desktop/v1/history/' + encodeURIComponent(text(args.meetingId, 200)) + page(args, 100), client.getAccessToken(), pending.stop.signal);
@@ -701,31 +818,26 @@ export class DesktopRuntime {
 
   private async startAudio(id: string, meeting: NativeMeetingRef, args: Args, pending: Pending, generation: number, audioGeneration: number): Promise<unknown> {
     const track = channel(args.track);
-    const sourceId = text(args.sourceId, 512);
+    if (args.sourceId !== undefined) text(args.sourceId, 512);
     if (this.capture.has(track)) throw new PublicError('busy', 'Запись этого канала уже запущена.');
-    if (audioGeneration !== this.audioGeneration[track]) throw new PublicError('cancelled', 'Операция отменена.');
-    const available = await linuxAvailableSources(pending.stop.signal);
-    this.check(pending);
-    if (!available[track].some((source) => source.id === sourceId)) throw new PublicError('invalid', 'Источник больше недоступен. Обновите список устройств.');
-    if (generation !== this.meetingGeneration || audioGeneration !== this.audioGeneration[track] || this.capture.has(track)) throw new PublicError('cancelled', 'Операция отменена.');
-    if (this.levels.has(track)) throw new PublicError('busy', 'Дождитесь окончания проверки уровня.');
+    if (audioGeneration !== this.audioGeneration[track] || generation !== this.meetingGeneration) {
+      throw new PublicError('cancelled', 'Операция отменена.');
+    }
     this.mediaScope = `${meeting.meetingId}:${meeting.epoch}`;
     const stop = new AbortController();
     const signal = AbortSignal.any([stop.signal, pending.stop.signal]);
     const emit = (value: unknown) => {
-      if (!signal.aborted && generation === this.meetingGeneration && audioGeneration === this.audioGeneration[track] && pending.generation === this.generation && !this.stopped) this.emit({ id, event: 'chunk', value });
+      if (!signal.aborted && generation === this.meetingGeneration && audioGeneration === this.audioGeneration[track] && pending.generation === this.generation && !this.stopped) {
+        this.emit({ id, event: 'chunk', value });
+      }
     };
     const client = this.authenticate();
     const session = { meetingId: meeting.meetingId, expectedEpoch: meeting.epoch, commandLease: meeting.commandLease };
-    const task = streamLinuxAudio({ sources: track === 'microphone' ? [sourceId, ''] : ['', sourceId],
-      tracks: [track === 'microphone' ? AudioTrack.MICROPHONE : AudioTrack.SYSTEM],
-      client: { openAudio: (_id, lane, onUtterance, abort) => client.openSessionAudio(session, lane, onUtterance, abort) },
-      meetingId: meeting.meetingId, signal, reconnect: true,
-      ready: () => emit({ kind: 'audio-ready', track }),
-      level: (_lane, peak) => emit({ kind: 'audio-signal', track, peak }),
-      utterance: ({ text }) => emit({ kind: 'utterance', text, track }),
-      error: () => emit({ kind: 'audio-loss', message: 'Часть аудио не передана.', track }),
-    }).catch(() => { emit({ kind: 'audio-loss', message: 'Запись прервана.', track }); return true; });
+    const audioTrack = track === 'microphone' ? AudioTrack.MICROPHONE : AudioTrack.SYSTEM;
+
+    const task = this.streamNativeAudio(client, session, track, audioTrack, signal, emit)
+      .catch(() => { emit({ kind: 'audio-loss', message: 'Запись прервана.', track }); return true; });
+
     this.capture.set(track, { stop, task });
     void task.finally(() => {
       if (this.capture.get(track)?.stop === stop) {
@@ -736,6 +848,172 @@ export class DesktopRuntime {
     return { connecting: true, track };
   }
 
+  /**
+   * Streams 640-byte PCM frames from the native Rust audio IPC pipe into the
+   * gRPC session audio stream with unlimited exponential-backoff reconnects
+   * (stopped only on explicit abort or fatal session/auth error).
+   */
+  private async streamNativeAudio(
+    client: NativeClient,
+    session: NativeSessionScope,
+    track: AudioChannel,
+    audioTrack: AudioTrack,
+    signal: AbortSignal,
+    emit: (value: unknown) => void,
+  ): Promise<boolean> {
+    const queue: Buffer[] = [];
+    let wakeReader: (() => void) | undefined;
+    const unsubscribe = this.audioPipe.subscribe(track, (frame) => {
+      if (signal.aborted) return;
+      if (queue.length >= PCM_QUEUE_MAX_FRAMES) queue.shift();
+      queue.push(frame);
+      if (wakeReader) {
+        const wake = wakeReader;
+        wakeReader = undefined;
+        wake();
+      }
+    });
+
+    const nextFrame = (attemptSignal: AbortSignal): Promise<Buffer | null> => {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      if (attemptSignal.aborted) return Promise.resolve(null);
+      return new Promise<Buffer | null>((resolve) => {
+        const onAbort = (): void => {
+          if (wakeReader === onWake) wakeReader = undefined;
+          resolve(null);
+        };
+        const onWake = (): void => {
+          attemptSignal.removeEventListener('abort', onAbort);
+          resolve(queue.shift() ?? null);
+        };
+        wakeReader = onWake;
+        attemptSignal.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    const nextChunk = async (attemptSignal: AbortSignal): Promise<Buffer | null> => {
+      const first = await nextFrame(attemptSignal);
+      if (!first || attemptSignal.aborted) return null;
+      if (first.length >= PCM_BATCH_TARGET_BYTES) return first;
+
+      const batch: Buffer[] = [first];
+      let totalBytes = first.length;
+      const deadline = Date.now() + PCM_BATCH_MAX_WAIT_MS;
+
+      const drainAvailable = (): boolean => {
+        while (queue.length > 0 && totalBytes < PCM_BATCH_TARGET_BYTES) {
+          const peek = queue[0]!;
+          if (totalBytes + peek.length > PCM_IPC_MAX_PAYLOAD) return true;
+          queue.shift();
+          batch.push(peek);
+          totalBytes += peek.length;
+        }
+        return totalBytes >= PCM_BATCH_TARGET_BYTES;
+      };
+
+      while (!drainAvailable()) {
+        if (attemptSignal.aborted) return null;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
+        const woke = await new Promise<'frame' | 'timeout' | 'abort'>((resolve) => {
+          let settled = false;
+          const finish = (reason: 'frame' | 'timeout' | 'abort'): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            attemptSignal.removeEventListener('abort', onAbort);
+            if (wakeReader === onWake) wakeReader = undefined;
+            resolve(reason);
+          };
+          const onAbort = (): void => finish('abort');
+          const onWake = (): void => finish('frame');
+          const timer = setTimeout(() => finish('timeout'), remainingMs);
+          wakeReader = onWake;
+          attemptSignal.addEventListener('abort', onAbort, { once: true });
+        });
+        if (woke === 'abort' || attemptSignal.aborted) return null;
+        if (woke === 'timeout') {
+          drainAvailable();
+          break;
+        }
+      }
+
+      if (attemptSignal.aborted) return null;
+      return batch.length === 1 ? batch[0]! : Buffer.concat(batch);
+    };
+
+    let lost = false;
+    let attempt = 0;
+    try {
+      while (!signal.aborted) {
+        const attemptStop = new AbortController();
+        const attemptSignal = AbortSignal.any([signal, attemptStop.signal]);
+        const audio = client.openSessionAudio(
+          session,
+          audioTrack,
+          ({ text }) => emit({ kind: 'utterance', text, track }),
+          attemptSignal,
+        );
+        void audio.done.catch(() => attemptStop.abort());
+        let readyAt: number | undefined;
+        try {
+          await audio.ready;
+          readyAt = Date.now();
+          if (!signal.aborted) emit({ kind: 'audio-ready', track });
+          while (!attemptSignal.aborted) {
+            const chunk = await nextChunk(attemptSignal);
+            if (!chunk || attemptSignal.aborted) break;
+            const writeTimer = setTimeout(() => audio.cancel(), AUDIO_WRITE_TIMEOUT_MS);
+            try {
+              await audio.write(chunk);
+            } finally {
+              clearTimeout(writeTimer);
+            }
+          }
+          if (signal.aborted) {
+            await audio.finish().catch(() => undefined);
+            return lost;
+          }
+        } catch (error) {
+          audio.cancel();
+          if (signal.aborted) return lost;
+          lost = true;
+          emit({ kind: 'audio-loss', message: 'Часть аудио не передана. Переподключаем…', track });
+          if (error instanceof NativeRequestError && [7, 9, 10, 16].includes(error.status)) {
+            return lost;
+          }
+          if (!isNativeAudioLoss(error) && error instanceof PublicError) {
+            return lost;
+          }
+        } finally {
+          attemptStop.abort();
+        }
+
+        if (signal.aborted) return lost;
+        if (readyAt !== undefined && Date.now() - readyAt >= AUDIO_STABLE_RESET_MS) {
+          attempt = 0;
+        }
+        const delayMs = Math.min(AUDIO_RECONNECT_BASE_MS * (2 ** Math.min(attempt, 5)), AUDIO_RECONNECT_MAX_MS);
+        attempt += 1;
+        await new Promise<void>((resolve) => {
+          const onAbort = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      return lost;
+    } finally {
+      unsubscribe();
+      queue.length = 0;
+    }
+  }
+
   async shutdown(): Promise<void> {
     this.stopped = true;
     ++this.generation;
@@ -744,6 +1022,7 @@ export class DesktopRuntime {
     for (const pending of this.pending.values()) pending.stop.abort();
     this.client?.close(); this.client = undefined; this.signedIn = false;
     await this.stopMedia();
+    this.audioPipe.close();
   }
 }
 

@@ -9,8 +9,10 @@ const BODY_TIMEOUT_MS = 30_000;
 const STREAM_IDLE_TIMEOUT_MS = 30_000;
 const STREAM_MAX_DURATION_MS = 120_000;
 const DONE_DRAIN_TIMEOUT_MS = 2_000;
-const WARM_TIMEOUT_MS = 3_000;
+const WARM_TIMEOUT_MS = 5_000;
+const WARM_CACHE_MS = 15_000;
 const MAX_SSE_BUFFER = 2 * 1024 * 1024;
+const MAX_MODELS_PROBE_BYTES = 8 * 1024 * 1024;
 
 export class TextStatusError extends Error {
   constructor(readonly status: number) { super(`Text provider answered with status ${status}`); }
@@ -33,7 +35,7 @@ function part(p: ChatPart): object {
 
 interface Chunk {
   choices?: { delta?: { content?: string | null } }[];
-  usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number } | null;
   error?: { code?: number | string };
 }
 
@@ -44,21 +46,24 @@ export class OpenAiText implements TextProvider {
   private readonly apiKey: string;
   private readonly log: Logger;
   private readonly sendReasoning: boolean;
+  private readonly probePath: string;
   private readonly streamIdleMs: number;
   private readonly maxStreamMs: number;
   private readonly doneDrainMs: number;
   private warming?: Promise<{ rttMs: number | null; at: number }>;
   private warmResult?: { rttMs: number | null; at: number };
   private warmedAt = -Infinity;
+  private readonly noOffReasoningModels = new Set<string>();
   private readonly lifecycle = new AbortController();
 
   constructor(a: {
-    baseUrl: string; apiKey: string; log: Logger; reasoning?: boolean;
+    baseUrl: string; apiKey: string; log: Logger; reasoning?: boolean; probePath?: string;
     headersTimeoutMs?: number; bodyTimeoutMs?: number;
     streamIdleMs?: number; maxStreamMs?: number; doneDrainMs?: number;
   }) {
     this.baseUrl = a.baseUrl.replace(/\/+$/, ''); this.apiKey = a.apiKey; this.log = a.log;
     this.sendReasoning = a.reasoning ?? true;
+    this.probePath = a.probePath ? (a.probePath.startsWith('/') ? a.probePath : `/${a.probePath}`) : '/models';
     this.streamIdleMs = a.streamIdleMs ?? STREAM_IDLE_TIMEOUT_MS;
     this.maxStreamMs = a.maxStreamMs ?? STREAM_MAX_DURATION_MS;
     this.doneDrainMs = a.doneDrainMs ?? DONE_DRAIN_TIMEOUT_MS;
@@ -72,14 +77,17 @@ export class OpenAiText implements TextProvider {
 
   async *stream(req: TextRequest): AsyncGenerator<TextEvent> {
     req.signal.throwIfAborted();
-    const body = JSON.stringify({
+    const effectiveReasoning: Reasoning = this.sendReasoning && req.reasoning === 'off' && this.noOffReasoningModels.has(req.model)
+      ? 'low'
+      : req.reasoning;
+    const makeBody = (reasoning: Reasoning): string => JSON.stringify({
       model: req.model, stream: true, stream_options: { include_usage: true },
       ...(req.maxTokens === undefined ? {} : { max_tokens: req.maxTokens }),
       messages: [
         { role: 'system', content: req.system },
         ...req.messages.map((m) => ({ role: m.role, content: m.parts.map(part) })),
       ],
-      ...(this.sendReasoning ? reasoningParam(req.reasoning) : {}),
+      ...(this.sendReasoning ? reasoningParam(reasoning) : {}),
     });
     const streamAc = new AbortController();
     const signal = AbortSignal.any([req.signal, this.lifecycle.signal, streamAc.signal]);
@@ -92,10 +100,23 @@ export class OpenAiText implements TextProvider {
     };
     armIdle();
     try {
-      const res = await request(`${this.baseUrl}/chat/completions`, {
-        method: 'POST', dispatcher: this.agent, signal, body,
+      const send = (reasoning: Reasoning) => request(`${this.baseUrl}/chat/completions`, {
+        method: 'POST', dispatcher: this.agent, signal, body: makeBody(reasoning),
         headers: { authorization: `Bearer ${this.apiKey}`, 'content-type': 'application/json', accept: 'text/event-stream' },
       });
+      let res = await send(effectiveReasoning);
+      if (res.statusCode === 400 && this.sendReasoning && effectiveReasoning === 'off') {
+        discardBody(res.body);
+        this.log.warn({ model: req.model, status: 400 }, 'text provider rejected reasoning=none; retrying with reasoning=low');
+        res = await send('low');
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          if (this.noOffReasoningModels.size >= 64) {
+            const oldest = this.noOffReasoningModels.values().next().value;
+            if (oldest !== undefined) this.noOffReasoningModels.delete(oldest);
+          }
+          this.noOffReasoningModels.add(req.model);
+        }
+      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         discardBody(res.body);
         this.log.warn({ model: req.model, status: res.statusCode }, 'text provider returned an error status');
@@ -134,9 +155,11 @@ export class OpenAiText implements TextProvider {
         }
         const input = chunk.usage?.prompt_tokens;
         const output = chunk.usage?.completion_tokens;
+        const rawCost = chunk.usage?.cost;
+        const cost = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : undefined;
         if (typeof input === 'number' && Number.isSafeInteger(input) && input >= 0
           && typeof output === 'number' && Number.isSafeInteger(output) && output >= 0) {
-          out.push({ type: 'usage', in: input, out: output });
+          out.push({ type: 'usage', in: input, out: output, ...(cost !== undefined ? { cost } : {}) });
         }
         return out;
       };
@@ -174,7 +197,7 @@ export class OpenAiText implements TextProvider {
 
   transportProbe(): Promise<{ rttMs: number | null; at: number }> {
     if (this.warming) return this.warming;
-    if (this.warmResult && performance.now() - this.warmedAt < 30_000) return Promise.resolve(this.warmResult);
+    if (this.warmResult && performance.now() - this.warmedAt < WARM_CACHE_MS) return Promise.resolve(this.warmResult);
     if (this.lifecycle.signal.aborted) return Promise.resolve({ rttMs: null, at: Date.now() });
     this.warmedAt = performance.now();
     this.warming = this.warmConnection().then((result) => (this.warmResult = result))
@@ -185,7 +208,7 @@ export class OpenAiText implements TextProvider {
   private async warmConnection(): Promise<{ rttMs: number | null; at: number }> {
     const start = performance.now();
     try {
-      const res = await request(`${this.baseUrl}/models`, {
+      const res = await request(`${this.baseUrl}${this.probePath}`, {
         method: 'GET', dispatcher: this.agent,
         signal: AbortSignal.any([this.lifecycle.signal, AbortSignal.timeout(WARM_TIMEOUT_MS)]),
         headers: { authorization: `Bearer ${this.apiKey}` },
@@ -194,7 +217,7 @@ export class OpenAiText implements TextProvider {
       let size = 0;
       for await (const bytes of res.body) {
         size += (bytes as Buffer).length;
-        if (size > MAX_SSE_BUFFER) { discardBody(res.body); return { rttMs: null, at: Date.now() }; }
+        if (size > MAX_MODELS_PROBE_BYTES) { discardBody(res.body); return { rttMs: null, at: Date.now() }; }
       }
       return { rttMs: Math.round(performance.now() - start), at: Date.now() };
     } catch {

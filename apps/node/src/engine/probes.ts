@@ -115,8 +115,15 @@ export function startProbes(a: { core: CoreApi; text: TextProviders; config: Pic
   };
 }
 
+const TRANSPORT_TEXT_PROVIDERS = new Set(['getapi', 'polza', 'getapi-ru', 'openrouter']);
+
 /** No inference: enabled, allowlisted providers only, globally at most two in flight. */
-export function startTransportProbes(a: { core: CoreApi; text: TextProviders; log: Logger }): () => Promise<void> {
+export function startTransportProbes(a: {
+  core: CoreApi;
+  text: TextProviders;
+  log: Logger;
+  speechProbe?: { provider: string; probe: () => Promise<{ rttMs: number | null; at: number }> };
+}): () => Promise<void> {
   if (!a.core.pushTransportProbes) return async () => {};
   let stopped = false;
   let work: Promise<void> | undefined;
@@ -125,14 +132,28 @@ export function startTransportProbes(a: { core: CoreApi; text: TextProviders; lo
     work = (async () => {
       const models = await a.core.catalog();
       const names = [...new Set(models.filter((m) => m.enabled && (m.kind === 'text' || m.kind === 'vision'))
-        .map((m) => m.provider).filter((name) => name === 'getapi' || name === 'polza' || name === 'getapi-ru'))];
+        .map((m) => m.provider).filter((name) => TRANSPORT_TEXT_PROVIDERS.has(name)))];
       const results: import('@ia/shared').TransportProbeSample[] = [];
-      const worker = async () => {
-        for (let provider = names.shift(); provider && !stopped; provider = names.shift()) {
+      const tasks: (() => Promise<void>)[] = names.map((provider) => async () => {
+        try {
+          const result = await a.text(provider).transportProbe?.();
+          if (result) results.push({ provider, ...result });
+        } catch { /* No configured provider: no fabricated measurement. */ }
+      });
+      if (a.speechProbe && models.some((m) => m.enabled && m.kind === 'speech' && m.provider === a.speechProbe!.provider)) {
+        const sp = a.speechProbe;
+        tasks.push(async () => {
           try {
-            const result = await a.text(provider).transportProbe?.();
-            if (result) results.push({ provider, ...result });
-          } catch { /* No configured provider: no fabricated measurement. */ }
+            const result = await sp.probe();
+            if (result) results.push({ provider: sp.provider, ...result });
+          } catch {
+            results.push({ provider: sp.provider, rttMs: null, at: Date.now() });
+          }
+        });
+      }
+      const worker = async () => {
+        for (let task = tasks.shift(); task && !stopped; task = tasks.shift()) {
+          await task();
         }
       };
       await Promise.all([worker(), worker()]);

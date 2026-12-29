@@ -6,22 +6,19 @@
 <link rel="stylesheet" href="./style.css">
 <link rel="stylesheet" href="./guide.css">
 <link rel="stylesheet" href="./onboarding.css">
-<div class="shell">
-  <header class="topbar" data-tauri-drag-region="deep">
-    <strong>Реплика</strong>
+<div class="shell" data-view="onboarding">
+  <header class="topbar">
+    <strong class="topbar-brand">Реплика</strong>
     <nav id="navigation" aria-label="Разделы" hidden>
       <button id="focus-tab" type="button" aria-current="page">Фокус</button>
       <button id="history-tab" type="button">История</button>
     </nav>
     <div id="focus-topbar"></div>
-    <details id="window-actions" class="window-actions">
-      <summary aria-label="Действия с окном" title="Действия с окном"><svg class="icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></svg></summary>
-      <div class="window-menu">
-      <button id="size" type="button">Развернуть</button>
-      <button id="end-meeting" type="button" hidden>Завершить встречу</button>
-      <button id="quit" type="button" aria-label="Закрыть приложение">Закрыть</button>
-      </div>
-    </details>
+    <span id="visible-window-warning" class="visible-window-badge" role="status" hidden>
+      <span class="visible-window-dot" aria-hidden="true"></span>
+      <span class="visible-window-label">Видимое окно</span>
+      <button id="visible-window-retry" class="visible-window-overlay" type="button" title="Окно может попасть в запись или демонстрацию экрана. Нажмите, чтобы проверить защиту.">Проверить защиту</button>
+    </span>
     <p id="input-status" class="muted" role="status" hidden></p>
   </header>
   <div id="update-banner" class="update-banner" role="status" aria-live="polite" hidden>
@@ -31,11 +28,6 @@
       <button id="update-banner-dismiss" class="quiet" type="button" aria-label="Скрыть уведомление об обновлении">✕</button>
     </div>
   </div>
-  <aside id="visible-window-warning" role="status" hidden>
-    <strong>Видимое окно</strong>
-    <span>Окно может попасть в запись или демонстрацию экрана.</span>
-    <button id="visible-window-retry" type="button" class="quiet">Проверить защиту</button>
-  </aside>
   <main id="surface" data-view="onboarding">
     <section class="page">
       <h1>Проверяем защиту окна</h1>
@@ -48,6 +40,12 @@
   <section class="onboarding" aria-label="Начало работы">
     <div class="onboard-portrait" aria-hidden="true">
       <img src="./mascot.png" alt="" width="512" height="512">
+      <svg class="onboard-bubble" viewBox="0 0 12 10" shape-rendering="crispEdges" aria-hidden="true">
+        <path fill="#ffffff" d="M2 1h8v1h1v5h-1v1H4v1H3v1H2V8H1V2h1V1z"/>
+        <rect class="onboard-dot" x="2.5" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+        <rect class="onboard-dot" x="5.25" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+        <rect class="onboard-dot" x="8" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+      </svg>
     </div>
     <div id="protection-step" class="onboard-protection">
       <p class="onboard-state" id="protection-status"></p>
@@ -69,20 +67,20 @@
     <div id="login-step" class="onboard-login" hidden>
       <p id="login-speech" class="onboard-speech"></p>
       <h1 id="login-title" tabindex="-1">Войдите в Реплику</h1>
-      <p id="login-description" class="muted">Выберите способ входа в свой аккаунт.</p>
+      <p id="login-description" class="muted" hidden>Выберите способ входа в свой аккаунт.</p>
       <div id="login-methods" class="onboard-methods" role="group" aria-label="Способ входа">
         <button id="code-method" type="button" aria-pressed="true">Код из письма</button>
         <button id="browser-login" type="button" aria-pressed="false">Через браузер</button>
         <button id="password-method" type="button" aria-pressed="false">По паролю</button>
       </div>
-      <form id="email-form">
+      <form id="email-form" novalidate>
         <label for="email">Электронная почта</label>
         <input id="email" type="email" autocomplete="email" placeholder="name@example.com" maxlength="320" required>
         <button id="request-code" class="primary" type="submit">Получить код</button>
       </form>
-      <form id="code-form" hidden>
+      <form id="code-form" novalidate hidden>
         <label for="code">Код из письма</label>
-        <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+        <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6 цифр из письма" spellcheck="false" maxlength="32" required>
         <button id="submit-code" class="primary" type="submit">Войти</button>
         <div class="row">
           <button id="resend-code" class="quiet" type="button">Запросить новый код</button>
@@ -90,21 +88,28 @@
         </div>
       </form>
       <div id="browser-login-wait" class="onboard-wait" hidden>
+        <p id="browser-wait-status" class="onboard-wait-status" hidden><span class="onboard-spinner" aria-hidden="true"></span><span id="browser-wait-label">Ожидаем подтверждение в браузере…</span></p>
         <div id="browser-link-panel" hidden>
           <label for="browser-link">Ссылка для входа</label>
           <input id="browser-link" type="text" readonly>
         </div>
-        <div class="row">
+        <div class="row onboard-browser-actions">
+          <button id="open-browser-link" class="primary" type="button" hidden>Открыть в браузере ↗</button>
+          <button id="retry-browser-login" class="primary" type="button" hidden>Попробовать снова</button>
           <button id="copy-browser-link" type="button" hidden>Скопировать ссылку</button>
-          <button id="cancel-browser-login" class="quiet" type="button">Отменить ожидание</button>
+          <button id="cancel-browser-login" class="quiet" type="button">Отменить</button>
         </div>
       </div>
-      <form id="password-form" hidden>
+      <form id="password-form" novalidate hidden>
         <label for="password-email">Электронная почта</label>
         <input id="password-email" type="email" autocomplete="username" placeholder="name@example.com" maxlength="320" required>
         <label for="account-password">Пароль, заданный в кабинете</label>
-        <input id="account-password" type="password" autocomplete="current-password" maxlength="128" required>
+        <div class="password-field">
+          <input id="account-password" type="password" autocomplete="current-password" placeholder="Введите пароль" maxlength="128" required>
+          <button id="toggle-password" class="quiet password-toggle" type="button" aria-label="Показать пароль" aria-pressed="false">Показать</button>
+        </div>
         <button id="submit-password" class="primary" type="submit">Войти</button>
+        <button id="password-forgot" class="quiet onboard-inline-link" type="button">Забыли пароль? Войти по коду</button>
       </form>
       <p id="feedback" class="onboard-feedback" role="status"></p>
       <div class="onboard-signup">
@@ -125,9 +130,10 @@
           <p id="meeting-model-status" class="muted" role="status" aria-live="polite" hidden></p>
           <p id="focus-context" class="muted"><span>Контекст · </span><strong id="context-title"></strong></p>
           <div id="context-picker-row" class="context-picker-row">
-            <label for="context-picker">Для следующей встречи</label>
+            <label for="context-picker">Контекст встречи</label>
             <select id="context-picker" aria-describedby="context-list-status" disabled><option value="">Загрузка…</option></select>
-            <button id="refresh-context-list" class="quiet" type="button">Обновить</button>
+            <button id="refresh-context-list" class="quiet" type="button" title="Обновить список контекстов" aria-label="Обновить">↻</button>
+            <input id="local-context-file" type="file" accept=".txt,.md,.markdown,.json,.yaml,.yml,.csv,.log,.html,.xml,text/*" hidden>
             <p id="context-list-status" class="muted" role="status"></p>
           </div>
         </div>
@@ -146,8 +152,10 @@
           <button id="system-controls" class="quiet signal-control" type="button" aria-label="Системный звук" aria-controls="system-panel" aria-expanded="false" aria-describedby="system-tooltip"><svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.25 6.25h2.5l3.5-3v9.5l-3.5-3h-2.5z"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5"/><path d="M13 3.75a6 6 0 0 1 0 8.5"/></svg></button>
         </div>
         <button id="auto" class="quiet signal-control" type="button" aria-label="Автоответ" aria-pressed="false" aria-describedby="auto-tooltip" disabled hidden><svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.25 1.75 3.5 9h4.25l-1 5.25L12.5 7H8.25z"/></svg></button>
-        <span id="signal-wave" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i></span>
-        <span id="verified-protection" class="protection-indicator" title="Сокрытие изображения этого окна проверено"><svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75 13 3.75v4c0 3.1-2.1 5.4-5 6.5-2.9-1.1-5-3.4-5-6.5v-4z"/><path d="m5.8 8.1 1.5 1.5 3-3.1"/></svg>Сокрытие</span>
+        <span id="signal-wave" class="signal-wave" aria-hidden="true"><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-mic"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i><i class="wave-sys"></i></span>
+        <span class="topbar-spacer" aria-hidden="true"></span>
+        <span id="verified-protection" class="protection-indicator" title="Сокрытие изображения этого окна проверено" hidden><svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.75 13 3.75v4c0 3.1-2.1 5.4-5 6.5-2.9-1.1-5-3.4-5-6.5v-4z"/><path d="m5.8 8.1 1.5 1.5 3-3.1"/></svg>Скрыто</span>
+        <button id="topbar-end-meeting" class="danger-chip" type="button" title="Завершить текущую встречу" hidden>■ Завершить</button>
         <button id="open-settings" class="quiet" type="button" aria-label="Настройки" title="Настройки" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.25"/><path d="M13.2 9.6a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.12a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.12a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.12a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.12a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67z"/></svg></button>
         <div id="mic-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать вход микрофона и проверить уровень.</div>
         <div id="system-tooltip" class="toolbar-tooltip" role="tooltip" hidden>Выбрать выход системного звука и проверить уровень.</div>
@@ -248,8 +256,8 @@
         </div>
       </section>
       <form id="ask-form" class="composer" hidden>
-        <textarea id="question" rows="2" maxlength="4000" aria-label="Вопрос" placeholder="Задать вопрос вручную" required></textarea>
-        <button class="primary" type="submit" title="Ctrl+Enter">Спросить</button>
+        <textarea id="question" rows="1" maxlength="4000" aria-label="Вопрос" placeholder="Спросить… (Enter — отправить, Shift+Enter — новая строка)" required></textarea>
+        <button class="primary" type="submit" title="Enter">Спросить</button>
       </form>
       <div class="row composer-actions" id="live-actions" hidden>
         <button id="ask-last" class="quiet action-chip" type="button" disabled><svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.5 2.5 8 6 11.5"/><path d="M2.5 8h7.25a3.75 3.75 0 0 1 0 7.5H9"/></svg>Ответить на последний вопрос <kbd id="last-key" aria-hidden="true"></kbd></button>
@@ -272,7 +280,14 @@
         <h2 id="focus-settings-heading">Настройки</h2>
         <button class="quiet" type="submit">Закрыть</button>
       </form>
-      <section class="settings-section" aria-labelledby="appearance-heading">
+      <div class="settings-tabs" role="tablist" aria-label="Разделы настроек">
+        <button type="button" role="tab" data-settings-tab="general" aria-selected="true">Общие</button>
+        <button type="button" role="tab" data-settings-tab="models" aria-selected="false">Модели</button>
+        <button type="button" role="tab" data-settings-tab="camera" aria-selected="false">Камера</button>
+        <button type="button" role="tab" data-settings-tab="account" aria-selected="false">Аккаунт</button>
+      </div>
+      <div class="settings-body">
+      <section class="settings-section" data-settings-panel="general" aria-labelledby="appearance-heading">
         <h3 id="appearance-heading">Оформление</h3>
         <div class="settings-fields">
           <label>Цветовая тема
@@ -285,6 +300,13 @@
           <label>Вид окна
             <select id="focus-layout"><option value="compact">Компактный</option><option value="expanded">Развёрнутый</option></select>
           </label>
+          <label>Сокрытие экрана
+            <select id="window-privacy-mode" aria-describedby="window-privacy-hint">
+              <option value="hidden">Сокрытие экрана (по умолчанию)</option>
+              <option value="visible">Без сокрытия (видимое окно)</option>
+            </select>
+          </label>
+          <p id="window-privacy-hint" class="muted settings-note">При изменении режима сокрытия приложение перезапустится.</p>
           <label>Размер текста
             <select id="focus-font"><option value="13">13</option><option value="15">15</option><option value="17">17</option><option value="19">19</option></select>
           </label>
@@ -303,7 +325,7 @@
           <label class="settings-check"><input id="focus-recent" type="checkbox"> Показывать последнюю реплику</label>
         </div>
       </section>
-      <section class="settings-section" aria-labelledby="meeting-settings-heading">
+      <section class="settings-section" data-settings-panel="general" aria-labelledby="meeting-settings-heading">
         <h3 id="meeting-settings-heading">Управление встречей</h3>
         <div class="settings-fields">
           <label>Последний вопрос
@@ -313,20 +335,31 @@
             <select id="shot-binding"><option value="Shift">Ctrl+Shift+2</option><option value="Alt">Ctrl+Alt+2</option></select>
           </label>
           <label class="settings-check"><input id="attach-screenshot" type="checkbox"> Не отправлять снимок сразу</label>
+          <label class="settings-check"><input id="stealth-non-activating" type="checkbox" checked> Не перехватывать фокус во время встречи</label>
           <div class="row settings-actions">
             <button id="click-through" type="button" aria-pressed="false" disabled>Сквозные клики</button>
+            <button id="menu-click-through" class="visually-hidden-compat" type="button" tabindex="-1" aria-hidden="true" hidden>Сквозные клики</button>
+            <button id="end-meeting" type="button" hidden>Завершить встречу</button>
           </div>
           <p id="click-through-hint" class="muted settings-note"></p>
+          <p id="boss-key-hint" class="muted settings-note"></p>
+          <div class="row settings-actions settings-app-actions">
+            <button id="quit" class="danger-btn" type="button" aria-label="Закрыть приложение">Закрыть Реплику</button>
+          </div>
         </div>
       </section>
-      <section class="settings-section" aria-labelledby="camera-heading">
+      <section class="settings-section" data-settings-panel="camera" aria-labelledby="camera-heading" hidden>
         <div class="settings-section-head">
           <h3 id="camera-heading" tabindex="-1">Виртуальная камера</h3>
           <button id="camera-refresh-status" class="quiet" type="button">Обновить статус</button>
         </div>
-        <p class="muted settings-note">100% локальная обработка на вашем ПК для Zoom, Google Meet, Teams и Discord («Replika Camera»). Кадры не сохраняются на диск и не отправляются в сеть.</p>
+        <p class="muted settings-note">100% локальная обработка на вашем ПК для Zoom, Google Meet, Teams и Discord («HD USB Camera»). Кадры не сохраняются на диск и не отправляются в сеть.</p>
         <p id="camera-vcam-status" class="muted" role="status">Проверяем виртуальную камеру…</p>
         <p id="camera-telemetry" class="muted model-latency" role="status" hidden></p>
+        <div class="row settings-actions camera-auto-setup-row">
+          <button id="camera-setup-auto" class="primary" type="button" hidden>Настроить камеру (1 клик)</button>
+        </div>
+        <p id="camera-secure-boot-note" class="muted settings-note" role="status" hidden></p>
         <div class="camera-preview-wrap">
           <canvas id="camera-preview" class="camera-preview" width="320" height="180" aria-label="Предпросмотр виртуальной камеры"></canvas>
           <div class="row camera-compare-row" role="group" aria-label="Режим предпросмотра">
@@ -366,78 +399,115 @@
           <p id="camera-eye-status" class="muted settings-note" role="status"></p>
         </div>
         <details id="camera-diagnostics" class="camera-diagnostics" hidden>
-          <summary>Настройка v4l2loopback на Linux (1 шаг)</summary>
+          <summary>Ручная настройка и диагностика</summary>
           <p id="camera-diagnostics-text" class="muted settings-note"></p>
           <div class="row camera-setup-row">
-            <input id="camera-setup-command" type="text" aria-label="Команда настройки v4l2loopback" readonly>
+            <input id="camera-setup-command" type="text" aria-label="Команда настройки виртуальной камеры" readonly>
             <button id="camera-copy-setup" class="quiet" type="button">Скопировать</button>
           </div>
-          <p class="muted settings-note">Для сохранения после перезагрузки: <code>sudo bash apps/desktop/packaging/setup-v4l2loopback.sh --persist</code></p>
+          <p id="camera-setup-hint" class="muted settings-note"></p>
         </details>
         <p id="camera-feedback" role="status"></p>
       </section>
-      <section class="settings-section" aria-labelledby="models-heading">
+      <section class="settings-section" data-settings-panel="models" aria-labelledby="models-heading" hidden>
         <div class="settings-section-head">
-          <h3 id="models-heading" tabindex="-1">Модели и задержки</h3>
-          <button id="refresh-model-latency" class="quiet" type="button">Обновить задержки</button>
+          <h3 id="models-heading" tabindex="-1">Модели</h3>
+          <span id="models-saved-badge" class="models-saved-badge" role="status" aria-live="polite" hidden>Сохранено</span>
         </div>
-        <p class="muted settings-note">Текстовый профиль общий для краткого и подробного ответа. У Codex low, medium и high — уровни рассуждения одной модели по умолчанию. Сохранённые выборы применяются к следующим встречам.</p>
-        <p id="models-next-meeting-warning" class="muted settings-note" role="status" hidden>Текущая встреча продолжит работу на уже выбранных моделях.</p>
+        <label class="settings-check models-dual-toggle"><input id="dual-answer-toggle" type="checkbox" checked> Двойной ответ (короткий + полный)</label>
         <p id="models-reconciliation-notice" class="muted settings-note" role="status" hidden></p>
-        <p id="live-latency-summary" class="muted model-latency" role="status">Клиент→Node RTT: нет данных · Вопрос → первый ответ: нет данных</p>
-        <div class="model-cards">
-          <div class="model-card">
-            <label class="model-card-label">Распознавание речи
-              <select id="speech-model" disabled aria-describedby="speech-model-status models-feedback"></select>
-            </label>
-            <p id="speech-model-latency" class="muted model-latency" role="status">Nexara Realtime · фиксированная задержка модели 80 мс (конфигурация, не замер) · Нет замеров</p>
-            <p id="speech-model-status" class="muted model-status" hidden></p>
-            <div class="row model-card-actions">
-              <button id="save-speech-model" type="button" disabled>Сохранить модель речи</button>
+        <div class="model-picker-list">
+          <div id="speech-model-row" class="model-picker-row" hidden>
+            <span class="model-picker-label" id="speech-model-label">Распознавание речи</span>
+            <div class="model-picker" data-model-picker="speech">
+              <button type="button" class="model-picker-trigger" aria-labelledby="speech-model-label" aria-haspopup="listbox" aria-expanded="false" disabled>
+                <span class="model-picker-name">—</span>
+                <span class="model-picker-ping" data-ping="none">—</span>
+                <span class="model-picker-chevron" aria-hidden="true">▾</span>
+              </button>
+              <div class="model-picker-menu" role="listbox" aria-labelledby="speech-model-label" hidden></div>
+            </div>
+            <select id="speech-model" hidden disabled></select>
+          </div>
+          <div id="fast-model-row" class="model-picker-row">
+            <span class="model-picker-label" id="fast-model-label">Короткий ответ</span>
+            <div class="model-picker" data-model-picker="fast">
+              <button type="button" class="model-picker-trigger" aria-labelledby="fast-model-label" aria-haspopup="listbox" aria-expanded="false" disabled>
+                <span class="model-picker-name">—</span>
+                <span class="model-picker-ping" data-ping="none">—</span>
+                <span class="model-picker-ttft" data-ttft="none" hidden></span>
+                <span class="model-picker-chevron" aria-hidden="true">▾</span>
+              </button>
+              <div class="model-picker-menu" role="listbox" aria-labelledby="fast-model-label" hidden></div>
+            </div>
+            <select id="fast-model" hidden disabled></select>
+            <div class="model-effort-row" data-effort-row="fast" hidden>
+              <span class="model-effort-label">Effort</span>
+              <div class="model-effort-group" role="group" aria-label="Effort">
+                <button type="button" class="model-effort-btn" data-effort="off" aria-pressed="false">off</button>
+                <button type="button" class="model-effort-btn" data-effort="low" aria-pressed="false">low</button>
+                <button type="button" class="model-effort-btn" data-effort="medium" aria-pressed="false">medium</button>
+              </div>
             </div>
           </div>
-          <div class="model-card">
-            <label class="model-card-label">Текст
-              <select id="text-model" disabled aria-describedby="text-model-status models-feedback"></select>
-            </label>
-            <p id="text-model-latency" class="muted model-latency"></p>
-            <p id="text-model-status" class="muted model-status" hidden></p>
-            <div class="row model-card-actions">
-              <button id="save-text-model" type="button" disabled>Сохранить текстовый профиль</button>
-              <button id="reset-text-model" class="quiet" type="button" hidden>По умолчанию</button>
+          <div id="text-model-row" class="model-picker-row">
+            <span class="model-picker-label" id="text-model-label">Полный ответ</span>
+            <div class="model-picker" data-model-picker="text">
+              <button type="button" class="model-picker-trigger" aria-labelledby="text-model-label" aria-haspopup="listbox" aria-expanded="false" disabled>
+                <span class="model-picker-name">—</span>
+                <span class="model-picker-ping" data-ping="none">—</span>
+                <span class="model-picker-ttft" data-ttft="none" hidden></span>
+                <span class="model-picker-chevron" aria-hidden="true">▾</span>
+              </button>
+              <div class="model-picker-menu" role="listbox" aria-labelledby="text-model-label" hidden></div>
+            </div>
+            <select id="text-model" hidden disabled></select>
+            <div class="model-effort-row" data-effort-row="text" hidden>
+              <span class="model-effort-label">Effort</span>
+              <div class="model-effort-group" role="group" aria-label="Effort">
+                <button type="button" class="model-effort-btn" data-effort="off" aria-pressed="false">off</button>
+                <button type="button" class="model-effort-btn" data-effort="low" aria-pressed="false">low</button>
+                <button type="button" class="model-effort-btn" data-effort="medium" aria-pressed="false">medium</button>
+              </div>
             </div>
           </div>
-          <div class="model-card">
-            <label class="model-card-label">Снимок
-              <select id="vision-model" disabled aria-describedby="vision-model-status vision-model-latency models-feedback"></select>
-            </label>
-            <p id="vision-model-latency" class="muted model-latency"></p>
-            <p id="vision-model-status" class="muted model-status" hidden></p>
-            <div class="row model-card-actions">
-              <button id="save-vision-model" type="button" disabled>Сохранить профиль снимка</button>
-              <button id="reset-vision-model" class="quiet" type="button" hidden>По умолчанию</button>
+          <div id="vision-model-row" class="model-picker-row">
+            <span class="model-picker-label" id="vision-model-label">Снимок экрана</span>
+            <div class="model-picker" data-model-picker="vision">
+              <button type="button" class="model-picker-trigger" aria-labelledby="vision-model-label" aria-haspopup="listbox" aria-expanded="false" disabled>
+                <span class="model-picker-name">—</span>
+                <span class="model-picker-ping" data-ping="none">—</span>
+                <span class="model-picker-ttft" data-ttft="none" hidden></span>
+                <span class="model-picker-chevron" aria-hidden="true">▾</span>
+              </button>
+              <div class="model-picker-menu" role="listbox" aria-labelledby="vision-model-label" hidden></div>
+            </div>
+            <select id="vision-model" hidden disabled></select>
+            <div class="model-effort-row" data-effort-row="vision" hidden>
+              <span class="model-effort-label">Effort</span>
+              <div class="model-effort-group" role="group" aria-label="Effort">
+                <button type="button" class="model-effort-btn" data-effort="off" aria-pressed="false">off</button>
+                <button type="button" class="model-effort-btn" data-effort="low" aria-pressed="false">low</button>
+                <button type="button" class="model-effort-btn" data-effort="medium" aria-pressed="false">medium</button>
+              </div>
             </div>
           </div>
         </div>
         <p id="vision-model-note" class="muted settings-note" hidden>На локальном стенде выбранный профиль снимка — заглушка. Настройка сохраняется для следующей встречи.</p>
-        <p id="documents-next-session-note" class="muted settings-note">Готовые документы кабинета попадают в снимок следующей встречи; активная встреча сохраняет свои закреплённые материалы и не меняется.</p>
         <p id="models-feedback" role="status"></p>
       </section>
-      <section class="settings-section" aria-labelledby="account-actions-heading">
+      <section class="settings-section" data-settings-panel="account" aria-labelledby="account-actions-heading" hidden>
         <h3 id="account-actions-heading">Аккаунт и справка</h3>
         <div class="row settings-actions">
-          <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
-          <button id="open-cabinet" type="button">Открыть кабинет</button>
-          <button id="open-cabinet-documents" type="button">Документы кабинета</button>
-          <button id="open-cabinet-history" type="button">История и разбор в кабинете</button>
           <button id="refresh-context" type="button">Обновить контекст с сайта</button>
+          <button id="open-cabinet-documents" type="button">Документы кабинета</button>
           <button id="open-cabinet-practice" type="button">Тренировка ↗</button>
-          <button id="open-cabinet-privacy" type="button">Приватность и данные ↗</button>
-          <button id="open-cabinet-billing" type="button">Тариф и лимиты ↗</button>
+          <button id="replay-guide" type="button" aria-haspopup="dialog">Пройти гайд снова</button>
           <button id="sign-out" class="quiet" type="button">Выйти из аккаунта</button>
         </div>
-        <p id="settings-feedback" role="status"></p>
       </section>
+      </div>
+      <p id="settings-feedback" role="status"></p>
     </dialog>
   </section>
 </template>
@@ -492,15 +562,15 @@
     <p id="feedback" role="status"></p>
     <div id="history-actions" class="row" hidden>
       <button id="get-summary" type="button" hidden>Сделать сводку</button>
-      <button id="refresh-history" type="button">Обновить хронологию</button>
+      <button id="refresh-history" class="quiet" type="button" title="Обновить хронологию" aria-label="Обновить хронологию">↻</button>
       <button id="history-events-toggle" type="button" aria-controls="history-timeline" disabled>Все события</button>
-      <button id="delete-history" type="button" hidden>Удалить встречу</button>
+      <button id="delete-history" class="danger-btn" type="button" hidden>Удалить</button>
     </div>
     <section id="delete-history-confirm" hidden aria-label="Подтверждение удаления">
       <p>Удалить встречу, её реплики, ответы, сводку и разбор? Это действие нельзя отменить.</p>
       <div class="row">
         <button id="confirm-delete-history" type="button">Удалить</button>
-        <button id="cancel-delete-history" type="button">Отмена</button>
+        <button id="cancel-delete-history" class="quiet" type="button">Отмена</button>
       </div>
     </section>
     <section id="summary" aria-label="Сводка встречи" aria-live="polite" hidden></section>

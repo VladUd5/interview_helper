@@ -12,19 +12,36 @@ export async function copySelected(input: HTMLInputElement): Promise<boolean> {
       return true;
     }
   } catch { /* WebKit may not expose the Clipboard API on a custom scheme. */ }
+  const prevUserSelect = input.style.userSelect;
+  const prevWebkitUserSelect = input.style.webkitUserSelect;
+  input.style.userSelect = "text";
+  input.style.webkitUserSelect = "text";
   input.focus();
   input.select();
-  try { return document.execCommand("copy"); }
-  catch { return false; }
+  let copied = false;
+  try { copied = document.execCommand("copy"); }
+  catch { copied = false; }
+  finally {
+    input.setSelectionRange?.(0, 0);
+    document.getSelection()?.removeAllRanges();
+    input.blur();
+    input.style.userSelect = prevUserSelect;
+    input.style.webkitUserSelect = prevWebkitUserSelect;
+  }
+  return copied;
 }
 
 /** The whole line is exposed to assistive technology; only the visual copy is animated. */
 export function speak(element: HTMLElement, message: string): () => void {
   element.replaceChildren();
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    element.classList.remove("speaking");
     element.textContent = message;
     return () => undefined;
   }
+  element.classList.remove("speaking");
+  void element.offsetWidth;
+  element.classList.add("speaking");
   const label = document.createElement("span");
   label.className = "sr-only";
   label.textContent = message;

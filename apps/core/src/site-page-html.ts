@@ -60,7 +60,15 @@ ${footer(policy)}
 }
 
 const demo = `<section class="demo" aria-label="Интерактивный пример созвона">
-  <img class="mascot" src="/assets/mascot.webp" width="178" height="178" alt="Маскот GhostTalk — привидение в синих наушниках">
+  <div class="mascot">
+    <img class="mascot-ghost" src="/assets/mascot.webp" width="178" height="178" alt="Маскот GhostTalk — привидение в синих наушниках">
+    <svg class="mascot-bubble" viewBox="0 0 12 10" shape-rendering="crispEdges" aria-hidden="true">
+      <path fill="#ffffff" d="M2 1h8v1h1v5h-1v1H4v1H3v1H2V8H1V2h1V1z"/>
+      <rect class="mascot-dot" x="2.5" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+      <rect class="mascot-dot" x="5.25" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+      <rect class="mascot-dot" x="8" y="4" width="1.5" height="1.5" fill="#60a5fa"/>
+    </svg>
+  </div>
   <header class="demo-head">
     <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
     <span class="demo-title">Интервью · Senior Backend Engineer</span>

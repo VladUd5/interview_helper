@@ -10,7 +10,16 @@
   not use `aider` for source-code changes; its model or provider configuration
   is not a prerequisite. Codex owns specification review, implementation,
   diff review, and verification. Keep credentials in environment variables.
-- Agent workflow: follow `docs/agent-workflow.md`. The codewriter uses `gpt-6.2-sol` with reasoning `medium`; the independent tester uses `gpt-6.2-sol` with reasoning `low`. Research uses `gpt-6.1-sol` at `high`; the lead and final stage reviewer use `gpt-6-astra` at `medium`. Use explicit model and reasoning overrides if a built-in agent role has different fixed settings. The lead owns detailed task decomposition, acceptance criteria, integration, and verification.
+- Agent workflow: follow `docs/agent-workflow.md`. Строгий конвейер работы с кодом через субагентов / `swarm`:
+  1. Сначала запускается субагент определения места проблемы (`research`, read-only) — находит точные файлы, строки и причину.
+  2. Затем запускается субагент-кодер — реализует правки и фокусные проверки.
+  3. Затем запускается субагент-ревьювер (по умолчанию на модели текущего чата `Model: "inherit"`, в `swarm` — `neon` или `carbon` по сложности).
+  4. **Выбор модели и effort субагентов зависит от сложности задачи**:
+     - В `swarm`: анализ кода / `research` — **Hydrogen** (`gemini-4-hydrogen-*`); написание кода (кодер) и проверка (ревьювер) — **Neon** (`gemini-4-neon-*`) или **Carbon** (`gemini-4-carbon-*`) в зависимости от сложности задачи (простые/точечные — легче, сложные/архитектурные — мощнее).
+     - **Если ведущая (main) модель не уверена, какую модель и effort выбрать — она обязана спросить у пользователя перед запуском субагентов.**
+  5. **Кодер не завершается и не пересоздаётся**, пока ревьювер не подтвердит, что всё ок: замечания отправляются в тот же чат кодера (`send_message` / упоминание в `swarm`), чтобы он исправлял их в своём контексте.
+  6. **То же касается ревьювера**: после правок кодера повторная проверка отправляется в тот же чат ревьювера (`send_message` / упоминание в `swarm`), пока он не выдаст финальное «всё ок».
+  Ведущий отвечает за декомпозицию, передачу контекста между агентами, интеграцию и финальную верификацию.
 
 - Communicate in Russian unless the user switches languages. Keep progress updates short and make the final answer outcome-first.
 - For implementation requests, inspect the relevant code and specifications, make the change, verify it, and report the result. Do not stop at a proposal when the requested work is safe and well scoped.

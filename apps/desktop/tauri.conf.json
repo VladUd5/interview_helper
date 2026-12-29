@@ -9,6 +9,7 @@
   },
   "app": {
     "windows": [],
+    "macOSPrivateApi": true,
     "withGlobalTauri": true,
     "security": {
       "csp": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' mediastream: blob:; connect-src ipc: http://ipc.localhost"

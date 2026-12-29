@@ -25,8 +25,15 @@ import { getSemanticConsent, listDocuments } from './documents.js';
 import type { EmbeddingProvider } from './embedding-provider.js';
 import { listCatalog } from './catalog.js';
 import { readModelLatency, readSpeechLatency } from './latency.js';
-import { getModelChoices, setModel } from './settings.js';
-import { activateContext, listContextChoices } from './contexts.js';
+import { getModelEstimate } from './model-estimates.js';
+import { getDualAnswer, getModelChoices, getReasoningChoices, setDualAnswer, setModel, setReasoning } from './settings.js';
+import {
+  MAX_CONTEXT_CHARS,
+  MAX_CONTEXT_TITLE_CHARS,
+  activateContext,
+  listContextChoices,
+  upsertLocalContext,
+} from './contexts.js';
 
 export const DESKTOP_ACCOUNT_PREFIX = '/desktop/v1';
 const DEFAULT_LIMIT = 50;
@@ -72,28 +79,40 @@ export interface DesktopAccountPluginOptions {
 
 async function readDesktopModels(db: Db, userId: string) {
   const catalog = await listCatalog(db);
-  const choices = await getModelChoices(db, userId);
+  const [choices, dualAnswer, reasoningChoices] = await Promise.all([
+    getModelChoices(db, userId), getDualAnswer(db, userId), getReasoningChoices(db, userId),
+  ]);
   const [{ rows }, latencyModels, speechLatency] = await Promise.all([
     db.query<{ name: string; model_key: string }>('select name, model_key from app_defaults'),
     readModelLatency(db),
     catalog.some((m) => m.enabled && m.kind === 'speech' && m.provider === 'nexara') ? readSpeechLatency(db) : undefined,
   ]);
   const defaults = new Map(rows.map((row) => [row.name, row.model_key]));
-  const models = catalog.map((model) => ({
-    key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
-    enabled: model.enabled !== false, features: model.features,
-    ...(model.fallbacks.length ? { fallbacks: model.fallbacks } : {}),
-    ...(model.kind !== 'speech' && model.provider !== 'fake' && model.medianFirstTokenMs !== null &&
-      Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0
-      ? { medianFirstTokenMs: model.medianFirstTokenMs } : {}),
-  }));
+  const models = catalog.map((model) => {
+    const est = model.kind !== 'speech' ? getModelEstimate(model.model) : null;
+    return {
+      key: model.key, kind: model.kind, title: model.title, provider: model.provider, reasoning: model.reasoning,
+      enabled: model.enabled !== false, features: model.features,
+      ...(model.fallbacks.length ? { fallbacks: model.fallbacks } : {}),
+      ...(est ? { supportedEfforts: [...est.supportedEfforts], estimatedTtftMs: { ...est.estimatedTtftMs } } : {}),
+      ...(model.kind !== 'speech' && model.provider !== 'fake' && model.medianFirstTokenMs !== null &&
+        Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0
+        ? { medianFirstTokenMs: model.medianFirstTokenMs } : {}),
+    };
+  });
   const applicable = (kind: 'speech' | 'text' | 'vision', key: string | null | undefined): string | null =>
     models.find((model) => model.key === key && model.kind === kind && model.enabled !== false)?.key ?? null;
-  const saved = { speech: applicable('speech', choices.speech), text: applicable('text', choices.text), vision: applicable('vision', choices.vision) };
+  const saved = {
+    speech: applicable('speech', choices.speech),
+    text: applicable('text', choices.text),
+    vision: applicable('vision', choices.vision),
+    fast: applicable('text', choices.fast),
+  };
   const resolvedDefaults = {
     speech: applicable('speech', defaults.get('speech')),
     text: applicable('text', defaults.get('text')),
     vision: applicable('vision', defaults.get('vision')),
+    fast: applicable('text', defaults.get('fast')),
   };
   const unavailable = (['speech', 'text', 'vision'] as const).filter((kind) => choices[kind] && !saved[kind]);
   const reconciliationNotices: ModelReconciliationNotice[] = unavailable.map((kind) => {
@@ -106,12 +125,15 @@ async function readDesktopModels(db: Db, userId: string) {
         : 'disabled';
     return { kind, previousKey, fallbackKey: resolvedDefaults[kind], reason };
   });
+  const enabledModels = models.filter((model) => model.enabled !== false);
   return {
+    dualAnswer,
     choices: saved,
+    reasoningChoices,
     ...(unavailable.length ? { unavailable, reconciliationNotices } : {}),
     defaults: resolvedDefaults,
-    models,
-    latency: { models: Object.fromEntries(models.flatMap(model => latencyModels[model.key]
+    models: enabledModels,
+    latency: { models: Object.fromEntries(enabledModels.flatMap(model => latencyModels[model.key]
       ? [[model.key, latencyModels[model.key]]] : [])),
       ...(speechLatency ? { speech: speechLatency } : {}),
       updatedAt: [...Object.values(latencyModels).flatMap(value => [value.ttft?.measuredAt, value.apiRtt?.measuredAt]),
@@ -293,8 +315,21 @@ export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOption
     });
     app.get('/models', async (req) => readDesktopModels(db, owner(req)));
     app.put('/models', async (req) => {
-      const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision']), key: z.string().min(1).max(256).nullable() }).strict().parse(req.body);
+      const { kind, key } = z.object({ kind: z.enum(['speech', 'text', 'vision', 'fast']), key: z.string().min(1).max(256).nullable() }).strict().parse(req.body);
       await setModel(db, owner(req), kind, key);
+      return readDesktopModels(db, owner(req));
+    });
+    app.put('/settings/dual-answer', { bodyLimit: 1024 }, async (req) => {
+      const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(req.body);
+      await setDualAnswer(db, owner(req), enabled);
+      return readDesktopModels(db, owner(req));
+    });
+    app.put('/settings/reasoning', { bodyLimit: 1024 }, async (req) => {
+      const { kind, effort } = z.object({
+        kind: z.enum(['fast', 'text', 'vision']),
+        effort: z.enum(['off', 'low', 'medium']).nullable(),
+      }).strict().parse(req.body);
+      await setReasoning(db, owner(req), kind, effort);
       return readDesktopModels(db, owner(req));
     });
     app.get('/documents', async (req) => {
@@ -318,6 +353,14 @@ export const desktopAccountPlugin: FastifyPluginAsync<DesktopAccountPluginOption
     app.post('/contexts/:id/activate', async (req) => {
       const { id } = z.object({ id: uuid }).strict().parse(req.params);
       await activateContext(db, owner(req), id);
+      return readContextPicker(db, owner(req));
+    });
+    app.post('/contexts/local', { bodyLimit: 128 * 1024 }, async (req) => {
+      const body = z.object({
+        title: z.string().min(1).max(MAX_CONTEXT_TITLE_CHARS),
+        text: z.string().max(MAX_CONTEXT_CHARS),
+      }).strict().parse(req.body);
+      await upsertLocalContext(db, owner(req), body);
       return readContextPicker(db, owner(req));
     });
     app.get('/history', async (req) => listDesktopHistory(db, owner(req), req.query));

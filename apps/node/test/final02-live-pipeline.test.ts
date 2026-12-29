@@ -271,6 +271,7 @@ describe('FINAL-02 live Nexara STT, capacity, reconnect & cancellation', () => {
     them.onSignal({ kind: 'transcript', text: ' mutex?', startSec: 0.6, endSec: 1.0 });
     expect(sink.events.filter((e) => e.type === 'utterance')).toHaveLength(0);
     expect(sink.events.filter((e) => e.type === 'request')).toHaveLength(0);
+    await vi.waitFor(() => expect(events.some((e) => e.kind === 'transcriptDraft' && e.lane === 'them' && e.questionText === 'What is a')).toBe(true), { timeout: 2000 });
 
     // Authoritative turn.end triggers ONE utterance and ONE auto-answer turn.
     them.onSignal({ kind: 'speech_ended', turn: 0, endSec: 1.0 });
@@ -316,6 +317,191 @@ describe('FINAL-02 live Nexara STT, capacity, reconnect & cancellation', () => {
     expect(streams.every((s) => s.closed)).toBe(true);
     expect(engine.activeMeetings()).toHaveLength(0);
     await collect;
+  });
+
+  it('classifies unsure utterances in desktop sessions and triggers auto-answer when classifier confirms', async () => {
+    const streams: { lane: string; onSignal: SpeechOpen['onSignal']; closed: boolean }[] = [];
+    const speech: SpeechProvider = {
+      authoritativeTurns: true,
+      open(o) {
+        const entry = { lane: o.lane, onSignal: o.onSignal, closed: false };
+        streams.push(entry);
+        o.onSignal({ kind: 'status', state: 'connected' });
+        return { write() {}, close() { entry.closed = true; } };
+      },
+    };
+    const core = makeNexaraCore();
+    const sink = memorySink();
+    let classifierCalls = 0;
+    const textProvider: TextProvider = {
+      async *stream(req: TextRequest): AsyncGenerator<TextEvent> {
+        if (req.maxTokens === 3) {
+          classifierCalls++;
+          yield { type: 'delta', text: 'yes' };
+          return;
+        }
+        yield { type: 'delta', text: 'Ответ на неявный вопрос' };
+      },
+    };
+    const engine = new MeetingEngine(testDeps({
+      core, speech, sink,
+      text: () => textProvider,
+      config: { ...loadEngineConfig({}), earlyStart: true, classifierEnabled: true, classifierTimeoutMs: 2000 },
+    }));
+    engines.push(engine);
+
+    const userId = randomUUID();
+    const initial = await engine.getActiveSession(userId);
+    const started = await engine.startSession({
+      userId,
+      opId: randomUUID(),
+      commandLease: initial.startCommandLease,
+      contextRevision: core.sessionContext(userId).revision,
+    });
+    const events: DesktopEvent[] = [];
+    const watcher = await engine.watchSession({
+      userId, meetingId: started.meetingId, expectedEpoch: started.epoch, commandLease: started.commandLease, afterSeq: 0,
+    });
+    const collect = (async () => {
+      try { for await (const ev of watcher) events.push(ev); } catch { /* closed */ }
+    })();
+
+    await engine.setSessionAutoAnswer({
+      userId, meetingId: started.meetingId, expectedEpoch: started.epoch,
+      commandLease: started.commandLease, opId: randomUUID(), enabled: true,
+    });
+
+    const them = streams.find((s) => s.lane === 'them')!;
+    // Declarative-looking phrase with >=4 words -> rule detector returns 'unsure', classifier confirms 'yes'.
+    them.onSignal({ kind: 'turn_end', turn: 0, text: 'интересно узнать про ваш опыт с индексами в постгресе', startSec: 0, endSec: 2.5, confidence: 0.92 });
+    await vi.waitFor(() => expect(events.some((e) => e.kind === 'turnEnded')).toBe(true), { timeout: 3000 });
+    expect(sink.events.filter((e) => e.type === 'request' && e.kind === 'auto')).toHaveLength(1);
+    const utt = events.find((e) => e.kind === 'utterance' && e.lane === 'them');
+    expect(classifierCalls).toBe(1);
+    expect(utt?.verdict).toBe('question');
+
+    // Second unsure utterance where classifier answers 'no' -> stays 'unsure', no auto-answer.
+    const prevRequests = sink.events.filter((e) => e.type === 'request').length;
+    textProvider.stream = async function* (req: TextRequest): AsyncGenerator<TextEvent> {
+      if (req.maxTokens === 3) {
+        classifierCalls++;
+        yield { type: 'delta', text: 'no' };
+        return;
+      }
+      yield { type: 'delta', text: 'Не должно вызваться' };
+    };
+    them.onSignal({ kind: 'transcript', text: 'обычное утверждение без вопроса', startSec: 3.0, endSec: 3.5 });
+    await vi.waitFor(() => expect(events.some((e) => e.kind === 'transcriptDraft' && e.questionText === 'обычное утверждение без вопроса')).toBe(true), { timeout: 2000 });
+    them.onSignal({ kind: 'turn_end', turn: 1, text: 'обычное утверждение без вопроса вообще', startSec: 3.0, endSec: 4.0, confidence: 0.9 });
+    await vi.waitFor(() => expect(events.filter((e) => e.kind === 'utterance' && e.lane === 'them')).toHaveLength(2), { timeout: 3000 });
+    expect(classifierCalls).toBe(2);
+    expect(events.filter((e) => e.kind === 'utterance' && e.lane === 'them')[1]?.verdict).toBe('unsure');
+    expect(sink.events.filter((e) => e.type === 'request')).toHaveLength(prevRequests);
+
+    // Empty turn_end clears an active draft without creating an utterance.
+    them.onSignal({ kind: 'transcript', text: 'обрывок речи', startSec: 5.0, endSec: 5.2 });
+    await vi.waitFor(() => expect(events.some((e) => e.kind === 'transcriptDraft' && e.questionText === 'обрывок речи')).toBe(true), { timeout: 2000 });
+    them.onSignal({ kind: 'turn_end', turn: 2, text: '   ', startSec: 5.0, endSec: 5.3, confidence: 0.1 });
+    await vi.waitFor(() => expect(events.some((e) => e.kind === 'transcriptDraft' && e.questionText === '')).toBe(true), { timeout: 2000 });
+
+    watcher.close();
+    await collect;
+  });
+
+  it('flushes the trailing transcriptDraft after the 100ms throttle window without dropping rapid chunks', async () => {
+    const streams: { lane: string; onSignal: SpeechOpen['onSignal'] }[] = [];
+    const speech: SpeechProvider = {
+      authoritativeTurns: true,
+      open(o) {
+        streams.push({ lane: o.lane, onSignal: o.onSignal });
+        return { write() {}, close() {} };
+      },
+    };
+    const primary: TextModel = { key: 'getapi-fast', provider: 'getapi', model: 'fast', reasoning: 'off', firstTokenDeadlineMs: 5000 };
+    const snapshot: Snapshot = {
+      meetingId: 'm-draft-trailing', userId: 'u1', language: 'en', context: { text: '', terms: [] },
+      models: { speech: NEXARA_MODEL, text: { primary, fallbacks: [primary, primary] }, vision: { primary, fallbacks: [primary, primary] }, fast: primary },
+      settings: { dualAnswer: false },
+    };
+    const desktopEvents: DesktopEvent[] = [];
+    const meeting = new Meeting({
+      snapshot, autoAnswer: false,
+      deps: testDeps({ speech, config: { ...loadEngineConfig({}), earlyStart: false, classifierEnabled: false } }),
+      desktop: { canServe: () => true, onEvent: (ev) => desktopEvents.push(ev) },
+    });
+    try {
+      meeting.warmSpeech();
+      const them = streams.find((s) => s.lane === 'them')!;
+      const drafts = () => desktopEvents.filter((e) => e.kind === 'transcriptDraft' && e.lane === 'them').map((e) => e.questionText);
+
+      // Leading edge emits immediately; subsequent chunks inside 100ms coalesce into one trailing flush.
+      them.onSignal({ kind: 'transcript', text: 'What is a', startSec: 0, endSec: 0.3 });
+      them.onSignal({ kind: 'transcript', text: ' mutex', startSec: 0.3, endSec: 0.5 });
+      them.onSignal({ kind: 'transcript', text: '?', startSec: 0.5, endSec: 0.7 });
+      expect(drafts()).toEqual(['What is a']);
+
+      await vi.waitFor(() => expect(drafts()).toEqual(['What is a', 'What is a mutex?']), { timeout: 2000 });
+    } finally {
+      meeting.close();
+    }
+  });
+
+  it('cancels pending trailing transcriptDraft timer on utterance, empty draft, reconnecting status, and close', async () => {
+    const streams: { lane: string; onSignal: SpeechOpen['onSignal'] }[] = [];
+    const speech: SpeechProvider = {
+      authoritativeTurns: true,
+      open(o) {
+        streams.push({ lane: o.lane, onSignal: o.onSignal });
+        return { write() {}, close() {} };
+      },
+    };
+    const primary: TextModel = { key: 'getapi-fast', provider: 'getapi', model: 'fast', reasoning: 'off', firstTokenDeadlineMs: 5000 };
+    const snapshot: Snapshot = {
+      meetingId: 'm-draft-cancel', userId: 'u1', language: 'en', context: { text: '', terms: [] },
+      models: { speech: NEXARA_MODEL, text: { primary, fallbacks: [primary, primary] }, vision: { primary, fallbacks: [primary, primary] }, fast: primary },
+      settings: { dualAnswer: false },
+    };
+    const desktopEvents: DesktopEvent[] = [];
+    const meeting = new Meeting({
+      snapshot, autoAnswer: false,
+      deps: testDeps({ speech, config: { ...loadEngineConfig({}), earlyStart: false, classifierEnabled: false } }),
+      desktop: { canServe: () => true, onEvent: (ev) => desktopEvents.push(ev) },
+    });
+    const drafts = () => desktopEvents.filter((e) => e.kind === 'transcriptDraft' && e.lane === 'them').map((e) => e.questionText);
+    try {
+      meeting.warmSpeech();
+      const them = streams.find((s) => s.lane === 'them')!;
+
+      // 1) utterance cancels pending trailing draft
+      them.onSignal({ kind: 'transcript', text: 'First', startSec: 0, endSec: 0.2 });
+      them.onSignal({ kind: 'transcript', text: ' trailing', startSec: 0.2, endSec: 0.4 });
+      them.onSignal({ kind: 'turn_end', turn: 0, text: 'First trailing', startSec: 0, endSec: 0.4, confidence: 0.9 });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(drafts()).toEqual(['First']);
+
+      // 2) empty draft (via empty turn_end) cancels pending trailing draft and clears active draft
+      them.onSignal({ kind: 'transcript', text: 'Partial', startSec: 1, endSec: 1.2 });
+      them.onSignal({ kind: 'transcript', text: ' tail', startSec: 1.2, endSec: 1.4 });
+      them.onSignal({ kind: 'turn_end', turn: 1, text: '   ', startSec: 1, endSec: 1.4, confidence: 0.1 });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(drafts()).toEqual(['First', 'Partial', '']);
+
+      // 3) reconnecting status cancels pending trailing draft and clears active draft
+      them.onSignal({ kind: 'transcript', text: 'Live', startSec: 2, endSec: 2.2 });
+      them.onSignal({ kind: 'transcript', text: ' chunk', startSec: 2.2, endSec: 2.4 });
+      them.onSignal({ kind: 'status', state: 'reconnecting' });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(drafts()).toEqual(['First', 'Partial', '', 'Live', '']);
+
+      // 4) meeting.close() cancels pending trailing draft
+      them.onSignal({ kind: 'transcript', text: 'Before', startSec: 3, endSec: 3.2 });
+      them.onSignal({ kind: 'transcript', text: ' close', startSec: 3.2, endSec: 3.4 });
+      meeting.close();
+      await new Promise((r) => setTimeout(r, 150));
+      expect(drafts()).toEqual(['First', 'Partial', '', 'Live', '', 'Before']);
+    } finally {
+      meeting.close();
+    }
   });
 
   it('deduplicates turn-less duplicate turn.end events and does not double-count lostAudioBytes across reconnect failures', async () => {

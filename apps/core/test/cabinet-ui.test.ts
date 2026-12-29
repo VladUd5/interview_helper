@@ -19,7 +19,9 @@ describe('cabinet UI assets', () => {
     const html = response.body;
     for (const id of ['context-list', 'context-empty', 'context-name', 'context-create', 'context-cancel',
       'meeting-state', 'review-coverage', 'refresh-review', 'events-more', 'delete-meeting', 'documents-empty',
-      'model-latency-heading', 'refresh-model-latency', 'model-latency-status', 'model-latency-list']) {
+      'model-latency-heading', 'refresh-model-latency', 'model-latency-status', 'model-latency-list',
+      'account-password-section', 'account-password-form', 'account-password-input',
+      'account-password-save', 'account-password-delete', 'account-password-status']) {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toContain('Изменения не меняют уже начатую встречу');
@@ -36,6 +38,9 @@ describe('cabinet UI assets', () => {
     expect(browserScript).toContain("const enabledProfiles = options.filter((model) => model.enabled !== false)");
     expect(browserScript).toContain("'fixed-delay-80ms'");
     expect(browserScript).toContain("api('/settings/model', 'PUT', { kind, key })");
+    expect(browserScript).toContain("api('/account/access')");
+    expect(browserScript).toContain("api('/account/password', 'PUT', { password })");
+    expect(browserScript).toContain("api('/account/password', 'DELETE')");
     expect(browserScript).toContain("byId('refresh-model-latency').onclick = () => void refreshModelLatency()");
     expect(browserScript).toContain("result.state === 'pending' && reviewPollCount < 5");
     expect(browserScript).toContain("textContent = item.text");

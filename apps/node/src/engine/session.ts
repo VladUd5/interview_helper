@@ -15,7 +15,7 @@ const MAX_TIMER_MS = 2_147_483_647;
 export interface SessionScope { userId: string; meetingId: string; expectedEpoch: number; commandLease: string }
 export interface SessionCommand extends SessionScope { opId: string }
 export interface DesktopEvent {
-  kind: 'utterance' | 'questionState' | 'turnStarted' | 'answerDelta' | 'sectionEnded' | 'turnEnded' | 'turnMaterials' | 'answerRoute' | 'speechStatus' | 'speechRecognition' | 'autoChanged' | 'gap';
+  kind: 'utterance' | 'transcriptDraft' | 'questionState' | 'turnStarted' | 'answerDelta' | 'sectionEnded' | 'turnEnded' | 'turnMaterials' | 'answerRoute' | 'speechStatus' | 'speechRecognition' | 'autoChanged' | 'gap';
   turnId?: string; sourceQuestionId?: string; textDelta?: string; outcome?: string;
   questionId?: string; questionText?: string; enabled?: boolean; lane?: string; verdict?: string;
   materials?: DesktopMaterialRef[]; materialsStatus?: DesktopMaterialsStatus;

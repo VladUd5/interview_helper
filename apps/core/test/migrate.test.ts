@@ -10,7 +10,9 @@ const throughK6 = ['001_init.sql', '002_documents.sql', '003_meeting_reviews.sql
 const afterK6 = ['004_applications.sql', '005_desktop_sessions.sql', '006_desktop_resume.sql', '007_desktop_history.sql', '008_evidence_reviews.sql',
   '009_live_ttft.sql', '010_provider_transport.sql', '011_speech_latency.sql', '012_semantic_rag.sql', '013_evidence_review_v2.sql', '014_desktop_browser_handoff.sql',
   '015_account_access.sql', '016_commercial_release.sql', '017_practice.sql', '018_account_data.sql',
-  '019_runtime_usage.sql', '020_meeting_permissions.sql', '021_worker_usage.sql'];
+  '019_runtime_usage.sql', '020_meeting_permissions.sql', '021_worker_usage.sql',
+  '022_perf_indexes_and_triggers.sql', '023_dual_answer_default_and_fast_model.sql',
+  '024_provider_transport_openrouter_nexara.sql', '025_user_reasoning_effort.sql'];
 
 describe('migrate', () => {
   let db: Db;

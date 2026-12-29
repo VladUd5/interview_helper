@@ -19,5 +19,6 @@ if [[ "$(uname -s)" == Linux ]]; then
   read -r -a shot_flags <<< "$(pkg-config --cflags --libs x11 libpng)"
   "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror platform/linux/screenshot.c \
     -o packaging/resources/replika-snapshot "${shot_flags[@]}"
+  install -m 755 packaging/setup-v4l2loopback.sh packaging/resources/setup-v4l2loopback.sh
 fi
 node runtime/build.mjs "$@"

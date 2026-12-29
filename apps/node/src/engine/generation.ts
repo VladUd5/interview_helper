@@ -303,7 +303,7 @@ const DESKTOP_HELD_DETAIL_LIMIT = 64 * 1024;
 interface DualArgs {
   meter?: MeterText;
   short: { model: TextModel; body: { system: string; messages: ChatMessage[]; maxTokens: number } };
-  main: { choice: TextChoice; body: { system: string; messages: ChatMessage[] } };
+  main: { choice: TextChoice; body: { system: string; messages: ChatMessage[] }; budget?: { softMs: number; hardMs: number } };
   providers: TextProviders; signal: AbortSignal; hooks: GenerationHooks; raceOnDeadline: boolean; canServe?: () => boolean;
   boundShortWait?: boolean;
 }
@@ -382,7 +382,7 @@ export async function generateDual(a: DualArgs): Promise<GenerationResult> {
   let detailedStarted: Promise<GenerationResult>;
   try {
     detailedStarted = generate({
-      choice: a.main.choice, body: a.main.body, providers: a.providers, meter: a.meter, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
+      choice: a.main.choice, body: a.main.body, budget: a.main.budget, providers: a.providers, meter: a.meter, signal: detailedCtrl.signal, raceOnDeadline: a.raceOnDeadline,
       canServe: a.canServe,
       hooks: {
         ...hooks,

@@ -1,14 +1,17 @@
 import type { Snapshot, SpeechModel, TextChoice, TextModel } from '@ia/shared';
 import type { Db } from './db.js';
 import { getContext } from './contexts.js';
+import { normalizeReasoningEffort, type UserReasoningEffort } from './model-estimates.js';
 
 interface Row {
   key: string; kind: 'speech' | 'text' | 'vision'; provider: string; model: string; reasoning: TextModel['reasoning'];
   fallbacks: string[]; first_token_deadline_ms: number;
 }
 
-const textModel = (r: Row): TextModel => ({
-  key: r.key, provider: r.provider, model: r.model, reasoning: r.reasoning, firstTokenDeadlineMs: r.first_token_deadline_ms,
+const textModel = (r: Row, override?: UserReasoningEffort | null): TextModel => ({
+  key: r.key, provider: r.provider, model: r.model,
+  reasoning: override ? normalizeReasoningEffort(r.model, override) : r.reasoning,
+  firstTokenDeadlineMs: r.first_token_deadline_ms,
 });
 
 export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meetingId: string): Promise<Snapshot> {
@@ -21,7 +24,13 @@ export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meeti
   const enabled = new Map<string, Row>(cat.rows.map((r: Row) => [r.key, r]));
   const defaults = Object.fromEntries(defs.rows.map((r) => [r.name, r.model_key as string])) as Record<string, string>;
   const chosen: Record<string, string | null> = {
-    speech: set.rows[0]?.speech_model ?? null, text: set.rows[0]?.text_model ?? null, vision: set.rows[0]?.vision_model ?? null,
+    speech: set.rows[0]?.speech_model ?? null, text: set.rows[0]?.text_model ?? null,
+    vision: set.rows[0]?.vision_model ?? null, fast: set.rows[0]?.fast_model ?? null,
+  };
+  const reasoningChoices = {
+    text: (set.rows[0]?.text_reasoning ?? null) as UserReasoningEffort | null,
+    vision: (set.rows[0]?.vision_reasoning ?? null) as UserReasoningEffort | null,
+    fast: (set.rows[0]?.fast_reasoning ?? null) as UserReasoningEffort | null,
   };
 
   const need = (key: string | undefined): Row => {
@@ -46,20 +55,22 @@ export async function buildSnapshot(db: Pick<Db, 'query'>, userId: string, meeti
     if (sp.provider === 'nexara') {
       // Keep the historical tuple on the wire; the bounded generator skips repeated keys.
       while (picked.length < 2) picked.push(primary);
-      return { primary: textModel(primary), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
+      return { primary: textModel(primary, reasoningChoices[kind]), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
     }
     (kind === 'text' ? [defaults.text, defaults.fast] : [defaults.vision]).forEach(add);
     // Not enough distinct models: repeat the fast (screenshots: vision) default.
     const filler = need(kind === 'text' ? defaults.fast : defaults.vision);
     while (picked.length < 2) picked.push(filler);
-    return { primary: textModel(primary), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
+    return { primary: textModel(primary, reasoningChoices[kind]), fallbacks: [textModel(picked[0]!), textModel(picked[1]!)] };
   };
 
   const speech: SpeechModel = { key: sp.key, provider: sp.provider, model: sp.model };
+  const chosenFast = chosen.fast ? enabled.get(chosen.fast) : undefined;
+  const fastRow = chosenFast && chosenFast.kind === 'text' ? chosenFast : need(defaults.fast);
   return {
     meetingId, userId, language: user.rows[0]?.language ?? 'ru', context,
-    models: { speech, text: choice('text'), vision: choice('vision'), fast: textModel(need(defaults.fast)) },
-    settings: { dualAnswer: set.rows[0]?.dual_answer ?? false },
+    models: { speech, text: choice('text'), vision: choice('vision'), fast: textModel(fastRow, reasoningChoices.fast) },
+    settings: { dualAnswer: set.rows[0]?.dual_answer ?? true },
   };
 }
 
