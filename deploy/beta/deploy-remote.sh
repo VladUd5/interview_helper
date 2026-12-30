@@ -276,7 +276,7 @@ pack_and_audit_tarball() {
     --exclude='*.bak' \
     --exclude='*.rollback.*' \
     package.json package-lock.json tsconfig.json tsconfig.base.json \
-    packages/shared apps/core apps/node apps/review-worker \
+    packages/shared apps/core apps/node apps/review-worker apps/hh-worker \
     tools/bundle tools/testclient tools/load proto \
     "${config_entries[@]}" \
     "${deploy_entries[@]}"
