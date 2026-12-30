@@ -12,7 +12,8 @@ const afterK6 = ['004_applications.sql', '005_desktop_sessions.sql', '006_deskto
   '015_account_access.sql', '016_commercial_release.sql', '017_practice.sql', '018_account_data.sql',
   '019_runtime_usage.sql', '020_meeting_permissions.sql', '021_worker_usage.sql',
   '022_perf_indexes_and_triggers.sql', '023_dual_answer_default_and_fast_model.sql',
-  '024_provider_transport_openrouter_nexara.sql', '025_user_reasoning_effort.sql'];
+  '024_provider_transport_openrouter_nexara.sql', '025_user_reasoning_effort.sql',
+  '026_documents_docx_and_error.sql', '027_hh_automation.sql'];
 
 describe('migrate', () => {
   let db: Db;
@@ -76,7 +77,9 @@ describe('migrate', () => {
       'application_settings', 'catalog_models', 'contexts', 'desktop_auth_handoffs', 'desktop_history_file_deletions',
       'desktop_meeting_summaries', 'desktop_session_operations',
       'document_fragment_embeddings', 'document_fragments', 'documents', 'embedding_usage_daily',
-      'evidence_review_chunks', 'evidence_review_jobs', 'fake_application_receipts', 'files', 'job_applications',
+      'evidence_review_chunks', 'evidence_review_jobs', 'fake_application_receipts', 'files',
+      'hh_actions_log', 'hh_autopilot_settings', 'hh_daily_counters', 'hh_jobs', 'hh_sessions',
+      'job_applications',
       'latency_samples', 'login_codes', 'meeting_events', 'meeting_reviews', 'meetings', 'provider_transport_samples',
       'review_worker_heartbeats', 'schema_migrations', 'speech_latency_samples', 'user_embedding_settings', 'user_settings', 'users',
     ].sort());

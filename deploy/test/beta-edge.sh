@@ -111,6 +111,7 @@ target_compose=(docker compose -f deploy/compose.yml -f deploy/beta/compose.yml 
   assert.equal(env.NEXARA_DELAY_MS, "80");
   assert.equal(env.NEXARA_KEY_STATE_FILE, "/var/lib/replika/nexara-state/usage.json");
   assert.equal(env.NEXARA_KEY_DEFAULT_MINUTES, "120");
+  assert.equal(env.NEXARA_KEY_MIN_RUB, "1");
   assert.equal(env.NEXARA_BILLING_SYNC_ENABLED, "1");
   assert.equal(env.NEXARA_BILLING_SYNC_INTERVAL_MS, "86400000");
   assert.equal(env.OPENROUTER_STT_FALLBACK, "1");

@@ -1,6 +1,6 @@
 use super::{
-    linux_pipewire, yuv_buffer_size, CameraBackend, CameraDevice, CameraDiagnostics, FrameSink,
-    PixelFormat, DEFAULT_CARD_LABEL, DEFAULT_VIDEO_NR, MODPROBE_COMMAND,
+    frame_buffer_size, linux_pipewire, obs_vcam, CameraBackend, CameraDevice, CameraDiagnostics,
+    FrameSink, PixelFormat, DEFAULT_CARD_LABEL, DEFAULT_VIDEO_NR, MODPROBE_COMMAND,
 };
 use crate::sidecar::Failure;
 use std::{
@@ -23,6 +23,7 @@ const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 const V4L2_PIX_FMT_YUV420: u32 = 0x3231_5559; // 'YU12'
 const V4L2_PIX_FMT_NV12: u32 = 0x3231_564E; // 'NV12'
+const V4L2_PIX_FMT_YUYV: u32 = 0x5659_5559; // 'YUYV'
 
 // Verified against <linux/videodev2.h> on Linux x86_64:
 // sizeof(v4l2_capability) = 104, sizeof(v4l2_format) = 208, sizeof(v4l2_streamparm) = 204.
@@ -260,15 +261,22 @@ pub fn resolve_setup_script(platform_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn query_device(path: &str) -> Option<CameraDevice> {
+fn query_device(path: &str, skip_open: bool) -> Option<CameraDevice> {
     let accessible = is_rw_accessible(path);
-    // Open read-only + non-blocking for VIDIOC_QUERYCAP so probing never
-    // contends with active capture streams or exclusive_caps v4l2loopback sinks.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok();
+    // When our own V4l2Sink is actively streaming to `path`, avoid calling open() on it:
+    // v4l2loopback 0.12.x with exclusive_caps=1 can lose VIDEO_OUTPUT if a second fd
+    // overlaps writer teardown. Read sysfs metadata without opening the device instead.
+    let file = if skip_open {
+        None
+    } else {
+        // Open read-only + non-blocking for VIDIOC_QUERYCAP so probing never
+        // contends with active capture streams or exclusive_caps v4l2loopback sinks.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()
+    };
     if let Some(file) = file {
         let mut cap: V4l2Capability = unsafe { mem::zeroed() };
         // SAFETY: `file` is a valid V4L2 descriptor and `cap` matches `struct v4l2_capability`.
@@ -326,7 +334,12 @@ fn query_device(path: &str) -> Option<CameraDevice> {
     })
 }
 
+#[allow(dead_code)]
 pub fn list_devices() -> (Vec<CameraDevice>, Vec<CameraDevice>) {
+    list_devices_with_active(None)
+}
+
+pub fn list_devices_with_active(active_device: Option<&str>) -> (Vec<CameraDevice>, Vec<CameraDevice>) {
     let mut virtual_devices = Vec::new();
     let mut physical_devices = Vec::new();
 
@@ -342,7 +355,8 @@ pub fn list_devices() -> (Vec<CameraDevice>, Vec<CameraDevice>) {
         paths.sort_by_key(|(nr, _)| *nr);
 
         for (_, path) in paths {
-            if let Some(dev) = query_device(&path) {
+            let skip_open = active_device.is_some_and(|active| active == path);
+            if let Some(dev) = query_device(&path, skip_open) {
                 if dev.is_virtual {
                     virtual_devices.push(dev);
                 } else if dev.can_capture {
@@ -355,12 +369,75 @@ pub fn list_devices() -> (Vec<CameraDevice>, Vec<CameraDevice>) {
     (virtual_devices, physical_devices)
 }
 
+fn parse_os_release_distro(contents: &str) -> Option<String> {
+    let mut id = None;
+    let mut id_like = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ID=") {
+            id = Some(val.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        } else if let Some(val) = trimmed.strip_prefix("ID_LIKE=") {
+            id_like = Some(val.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        }
+    }
+    id.filter(|s| !s.is_empty()).or_else(|| {
+        id_like
+            .and_then(|s| s.split_whitespace().next().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub fn detect_distro_id() -> Option<String> {
+    fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|raw| parse_os_release_distro(&raw))
+}
+
+fn distro_install_command(distro: Option<&str>) -> &'static str {
+    match distro.unwrap_or("") {
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" => {
+            "sudo dnf install -y v4l2loopback akmod-v4l2loopback v4l-utils"
+        }
+        "arch" | "manjaro" | "endeavouros" | "cachyos" => {
+            "sudo pacman -S --needed v4l2loopback-dkms v4l2loopback-utils v4l-utils"
+        }
+        _ => "sudo apt install -y v4l2loopback-dkms v4l2loopback-utils",
+    }
+}
+
+fn parse_exclusive_caps_param(raw: &str) -> bool {
+    let first = raw
+        .trim()
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim();
+    matches!(first, "Y" | "y" | "1")
+}
+
+pub fn is_exclusive_caps_enabled() -> bool {
+    let path = Path::new("/sys/module/v4l2loopback/parameters/exclusive_caps");
+    if !path.exists() {
+        return true;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .is_none_or(|raw| parse_exclusive_caps_param(&raw))
+}
+
 pub fn diagnose() -> CameraDiagnostics {
+    diagnose_with_active(None)
+}
+
+pub fn diagnose_with_active(active_device: Option<&str>) -> CameraDiagnostics {
     let module_loaded = Path::new("/sys/module/v4l2loopback").exists();
     let module_installed = module_loaded || is_v4l2loopback_installed();
     let secure_boot_enabled = is_secure_boot_enabled();
     let pipewire_available = linux_pipewire::is_pipewire_available();
-    let (virtual_devices, physical_devices) = list_devices();
+    let distro_id = detect_distro_id();
+    let exclusive_caps_ok = !module_loaded || is_exclusive_caps_enabled();
+    let (virtual_devices, physical_devices) = list_devices_with_active(active_device);
+    let obs_available = obs_vcam::find_linux_obs_device(&virtual_devices).is_some();
 
     let preferred_virtual = virtual_devices
         .iter()
@@ -369,21 +446,35 @@ pub fn diagnose() -> CameraDiagnostics {
                 || d.name.eq_ignore_ascii_case("Replika Camera"))
                 && d.accessible
         })
+        .or_else(|| {
+            obs_vcam::find_linux_obs_device(&virtual_devices)
+        })
         .or_else(|| virtual_devices.iter().find(|d| d.accessible && d.can_output))
         .or_else(|| virtual_devices.first());
 
     let virtual_device_ready = preferred_virtual.is_some_and(|d| d.accessible && d.can_output);
+    let loopback_stuck_caps = preferred_virtual
+        .is_some_and(|d| d.accessible && !d.can_output && !d.can_capture);
+    let using_obs_fallback = preferred_virtual
+        .is_some_and(|d| obs_vcam::is_obs_virtual_device_name(&d.name));
+    let backend = if using_obs_fallback {
+        CameraBackend::ObsVirtualCam
+    } else {
+        CameraBackend::V4l2Loopback
+    };
     let can_auto_setup = !virtual_device_ready && has_pkexec() && module_installed;
+    let pkg_cmd = distro_install_command(distro_id.as_deref());
 
     let error = if !module_loaded && !module_installed && virtual_devices.is_empty() {
-        Some(
-            "Модуль ядра v4l2loopback не установлен. Установите пакеты v4l2loopback-dkms и v4l2loopback-utils."
-                .into(),
-        )
+        Some(format!(
+            "Модуль ядра v4l2loopback не установлен. Установите пакеты драйвера ({pkg_cmd})."
+        ))
     } else if !module_loaded && virtual_devices.is_empty() {
         Some("Модуль ядра v4l2loopback не загружен. Нажмите «Настроить камеру (1 клик)» или выполните команду ниже.".into())
     } else if virtual_devices.is_empty() {
         Some("Модуль v4l2loopback загружен, но виртуальное устройство /dev/video* не найдено.".into())
+    } else if loopback_stuck_caps {
+        Some("Виртуальная камера v4l2loopback потеряла состояние VIDEO_OUTPUT (известная особенность v4l2loopback 0.12.x). Нажмите «Настроить камеру (1 клик)» для перезагрузки модуля.".into())
     } else if !virtual_device_ready {
         Some("Нет прав на запись в виртуальную камеру (/dev/video*). Нажмите «Настроить камеру (1 клик)» для применения udev-правила или добавьте пользователя в группу video.".into())
     } else {
@@ -391,10 +482,9 @@ pub fn diagnose() -> CameraDiagnostics {
     };
 
     let setup_hint = if !module_installed {
-        Some(
-            "Установите пакеты v4l2loopback-dkms и v4l2loopback-utils (sudo apt install -y v4l2loopback-dkms v4l2loopback-utils), затем нажмите «Настроить камеру (1 клик)»."
-                .into(),
-        )
+        Some(format!(
+            "Установите пакеты v4l2loopback ({pkg_cmd}), затем нажмите «Настроить камеру (1 клик)»."
+        ))
     } else if secure_boot_enabled && !virtual_device_ready {
         Some(
             "На этом ПК включён Secure Boot: если загрузка v4l2loopback завершится ошибкой, подпишите модуль через MOK (mokutil) или отключите Secure Boot в BIOS."
@@ -402,12 +492,22 @@ pub fn diagnose() -> CameraDiagnostics {
         )
     } else if !virtual_device_ready {
         Some(
-            "Настройка в 1 клик загрузит v4l2loopback, добавит правило udev для доступа без перелогина и сохранит конфигурацию после перезагрузки."
+            "Настройка в 1 клик загрузит v4l2loopback с exclusive_caps=1, добавит правило udev для доступа без перелогина и сохранит конфигурацию после перезагрузки."
+                .into(),
+        )
+    } else if !exclusive_caps_ok {
+        Some(
+            "Модуль v4l2loopback загружен без exclusive_caps=1 (Chrome/WebRTC может скрывать камеру). Нажмите «Настроить камеру (1 клик)» для перезагрузки с exclusive_caps=1."
+                .into(),
+        )
+    } else if using_obs_fallback {
+        Some(
+            "Активен мост совместимости OBS Virtual Camera. Выберите «OBS Virtual Camera» в Zoom, Google Meet, Teams или Discord."
                 .into(),
         )
     } else {
         Some(
-            "Виртуальная камера v4l2loopback готова. Выберите «HD USB Camera» в Zoom, Google Meet, Teams или Discord."
+            "Виртуальная камера v4l2loopback готова (YU12 / NV12 / YUYV). Выберите «HD USB Camera» в Zoom, Google Meet, Teams или Discord."
                 .into(),
         )
     };
@@ -421,11 +521,14 @@ pub fn diagnose() -> CameraDiagnostics {
         error,
         virtual_devices,
         physical_devices,
-        backend: CameraBackend::V4l2Loopback,
+        backend,
         can_auto_setup,
         secure_boot_enabled,
         setup_hint,
         pipewire_available,
+        obs_available,
+        exclusive_caps_ok,
+        distro_id,
     }
 }
 
@@ -526,7 +629,18 @@ pub struct V4l2Sink {
 }
 
 impl V4l2Sink {
+    #[allow(dead_code)]
     pub fn open(path: &str, width: u32, height: u32, fps: u32) -> Result<Self, Failure> {
+        Self::open_with_format(path, width, height, fps, None)
+    }
+
+    pub fn open_with_format(
+        path: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        preferred: Option<PixelFormat>,
+    ) -> Result<Self, Failure> {
         let file = OpenOptions::new().read(true).write(true).open(path).map_err(|err| {
             match err.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(
@@ -568,18 +682,27 @@ impl V4l2Sink {
             ));
         }
 
-        let format = match try_set_format(&file, width, height, PixelFormat::Yuv420) {
-            Ok(()) => PixelFormat::Yuv420,
-            Err(_) => {
-                try_set_format(&file, width, height, PixelFormat::Nv12).map_err(|_| {
-                    Failure::new(
-                        "vcam-format-failed",
-                        format!("Устройство {path} не приняло формат YUV420/NV12 {width}×{height}."),
-                    )
-                })?;
-                PixelFormat::Nv12
+        let mut candidates = Vec::with_capacity(4);
+        if let Some(pref) = preferred {
+            candidates.push(pref);
+        }
+        for fallback in [PixelFormat::Yuv420, PixelFormat::Nv12, PixelFormat::Yuyv] {
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
             }
-        };
+        }
+
+        let format = candidates
+            .into_iter()
+            .find(|&candidate| try_set_format(&file, width, height, candidate).is_ok())
+            .ok_or_else(|| {
+                Failure::new(
+                    "vcam-format-failed",
+                    format!(
+                        "Устройство {path} не приняло форматы YUV420/NV12/YUYV {width}×{height}."
+                    ),
+                )
+            })?;
 
         let _ = try_set_fps(&file, fps);
 
@@ -594,11 +717,12 @@ impl V4l2Sink {
 }
 
 fn try_set_format(file: &File, width: u32, height: u32, format: PixelFormat) -> Result<(), ()> {
-    let expected_fourcc = match format {
-        PixelFormat::Yuv420 => V4L2_PIX_FMT_YUV420,
-        PixelFormat::Nv12 => V4L2_PIX_FMT_NV12,
+    let (expected_fourcc, expected_stride) = match format {
+        PixelFormat::Yuv420 => (V4L2_PIX_FMT_YUV420, width),
+        PixelFormat::Nv12 => (V4L2_PIX_FMT_NV12, width),
+        PixelFormat::Yuyv => (V4L2_PIX_FMT_YUYV, width.saturating_mul(2)),
     };
-    let expected_size = yuv_buffer_size(width, height) as u32;
+    let expected_size = frame_buffer_size(format, width, height) as u32;
     let mut fmt: V4l2Format = unsafe { mem::zeroed() };
     fmt.type_ = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     fmt.fmt.pix = V4l2PixFormat {
@@ -606,7 +730,7 @@ fn try_set_format(file: &File, width: u32, height: u32, format: PixelFormat) -> 
         height,
         pixelformat: expected_fourcc,
         field: V4L2_FIELD_NONE,
-        bytesperline: width,
+        bytesperline: expected_stride,
         sizeimage: expected_size,
         colorspace: 0,
         priv_: 0,
@@ -620,13 +744,15 @@ fn try_set_format(file: &File, width: u32, height: u32, format: PixelFormat) -> 
     if rc != 0 {
         return Err(());
     }
-    // Verify driver-negotiated format matches requested dimensions, fourcc, stride, and size.
+    // Verify driver-negotiated format matches requested dimensions, fourcc, stride,
+    // and buffer capacity (v4l2loopback rounds `sizeimage` up to a 4096-byte page boundary).
     let negotiated = unsafe { fmt.fmt.pix };
     if negotiated.pixelformat != expected_fourcc
         || negotiated.width != width
         || negotiated.height != height
-        || (negotiated.bytesperline != 0 && negotiated.bytesperline != width)
-        || negotiated.sizeimage != expected_size
+        || (negotiated.bytesperline != 0 && negotiated.bytesperline != expected_stride)
+        || negotiated.sizeimage < expected_size
+        || negotiated.sizeimage > expected_size.saturating_add(4096)
     {
         return Err(());
     }
@@ -716,5 +842,56 @@ mod tests {
             resolved.file_name().and_then(|s| s.to_str()),
             Some(SETUP_SCRIPT_NAME)
         );
+    }
+
+    #[test]
+    fn parses_os_release_and_exclusive_caps_parameters() {
+        assert_eq!(
+            parse_os_release_distro("NAME=\"Fedora Linux\"\nID=fedora\n"),
+            Some("fedora".into())
+        );
+        assert_eq!(
+            distro_install_command(Some("fedora")),
+            "sudo dnf install -y v4l2loopback akmod-v4l2loopback v4l-utils"
+        );
+        assert_eq!(
+            distro_install_command(Some("arch")),
+            "sudo pacman -S --needed v4l2loopback-dkms v4l2loopback-utils v4l-utils"
+        );
+        assert!(parse_exclusive_caps_param("Y,N,N,N\n"));
+        assert!(parse_exclusive_caps_param("1,0,0,0\n"));
+        assert!(!parse_exclusive_caps_param("N,N,N,N\n"));
+    }
+
+    #[test]
+    fn negotiates_yu12_and_yuyv_and_writes_frames_to_live_v4l2loopback_when_available() {
+        let _v4l2_guard = super::super::LIVE_V4L2_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let diag = diagnose();
+        let Some(dev) = diag.recommended_device else {
+            return;
+        };
+        if !diag.virtual_device_ready {
+            return;
+        }
+
+        // Test YU12 (YUV420) negotiation + real frame write
+        let mut sink_yu12 =
+            V4l2Sink::open_with_format(&dev, 640, 360, 30, Some(PixelFormat::Yuv420))
+                .expect("open live v4l2loopback in YU12");
+        assert_eq!(sink_yu12.format(), PixelFormat::Yuv420);
+        let rgba = vec![120u8; 640 * 360 * 4];
+        let mut yu12 = vec![0u8; super::super::yuv_buffer_size(640, 360)];
+        assert!(super::super::rgba_to_yuv420(&rgba, 640, 360, &mut yu12));
+        sink_yu12.write_frame(&yu12).expect("write YU12 frame");
+        drop(sink_yu12);
+
+        // Test YUYV (4:2:2 packed) negotiation + real frame write
+        let mut sink_yuyv =
+            V4l2Sink::open_with_format(&dev, 640, 360, 30, Some(PixelFormat::Yuyv))
+                .expect("open live v4l2loopback in YUYV");
+        assert_eq!(sink_yuyv.format(), PixelFormat::Yuyv);
+        let mut yuyv = vec![0u8; super::super::yuyv_buffer_size(640, 360)];
+        assert!(super::super::rgba_to_yuyv(&rgba, 640, 360, &mut yuyv));
+        sink_yuyv.write_frame(&yuyv).expect("write YUYV frame");
     }
 }

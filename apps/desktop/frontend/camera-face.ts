@@ -1,4 +1,8 @@
 export type PreviewCompareMode = "after" | "before" | "split";
+export type CameraEngineMode = "onnxSidecar" | "webgl2";
+export type CameraBackgroundMode = "none" | "blur" | "preset" | "image";
+export type CameraStudioPreset = "studio_slate" | "warm_office" | "nordic_light";
+export type CameraExecutionProviderPref = "auto" | "cuda" | "directml" | "coreml" | "cpu";
 
 export interface CameraEnhancementSettings {
   skin: number; // 0..100 UI scale (clamped internally to natural ceiling)
@@ -9,6 +13,14 @@ export interface CameraEnhancementSettings {
   compareMode: PreviewCompareMode;
 }
 
+export interface CameraStage1Settings {
+  engine: CameraEngineMode;
+  backgroundMode: CameraBackgroundMode;
+  backgroundBlurStrength: number; // 0..100 UI scale
+  backgroundPreset: CameraStudioPreset;
+  preferredProvider: CameraExecutionProviderPref;
+}
+
 export const DEFAULT_CAMERA_SETTINGS: CameraEnhancementSettings = {
   skin: 35,
   light: 40,
@@ -16,6 +28,14 @@ export const DEFAULT_CAMERA_SETTINGS: CameraEnhancementSettings = {
   backgroundBlur: false,
   eyeContact: false,
   compareMode: "after",
+};
+
+export const DEFAULT_CAMERA_STAGE1_SETTINGS: CameraStage1Settings = {
+  engine: "onnxSidecar",
+  backgroundMode: "none",
+  backgroundBlurStrength: 55,
+  backgroundPreset: "studio_slate",
+  preferredProvider: "auto",
 };
 
 // Safe ceilings prevent users from ever dialing in an artificial "plastic" filter.
@@ -40,6 +60,41 @@ export function normalizeCameraSettings(raw: unknown): CameraEnhancementSettings
     backgroundBlur: input.backgroundBlur === true,
     eyeContact: input.eyeContact === true,
     compareMode,
+  };
+}
+
+export function normalizeCameraStage1Settings(raw: unknown): CameraStage1Settings {
+  const input = (raw && typeof raw === "object" ? raw : {}) as Partial<CameraStage1Settings>;
+  const engine: CameraEngineMode = input.engine === "webgl2" ? "webgl2" : "onnxSidecar";
+  const backgroundMode: CameraBackgroundMode =
+    input.backgroundMode === "blur" ||
+    input.backgroundMode === "preset" ||
+    input.backgroundMode === "image"
+      ? input.backgroundMode
+      : "none";
+  const backgroundPreset: CameraStudioPreset =
+    input.backgroundPreset === "warm_office" || input.backgroundPreset === "nordic_light"
+      ? input.backgroundPreset
+      : "studio_slate";
+  const rawPref = typeof input.preferredProvider === "string" ? input.preferredProvider.trim().toLowerCase() : "";
+  const preferredProvider: CameraExecutionProviderPref =
+    rawPref === "cuda"
+      ? "cuda"
+      : rawPref === "directml" || rawPref === "dml"
+        ? "directml"
+        : rawPref === "coreml"
+          ? "coreml"
+          : rawPref === "cpu"
+            ? "cpu"
+            : "auto";
+  return {
+    engine,
+    backgroundMode,
+    backgroundBlurStrength: Math.round(
+      clamp(Number(input.backgroundBlurStrength ?? DEFAULT_CAMERA_STAGE1_SETTINGS.backgroundBlurStrength), 0, 100),
+    ),
+    backgroundPreset,
+    preferredProvider,
   };
 }
 
@@ -166,9 +221,10 @@ export class AutoFramer {
       const rawDx = (landmarks.cx - 0.5) * strength;
       const rawDy = (landmarks.eyeLineY - RULE_OF_THIRDS_EYE_Y) * strength;
 
-      // Apply small deadzone (1.2%) so micro-breathing doesn't cause jitter.
-      targetX = Math.abs(rawDx) < 0.012 ? 0 : clamp(rawDx, -maxShift, maxShift);
-      targetY = Math.abs(rawDy) < 0.012 ? 0 : clamp(rawDy, -maxShift, maxShift);
+      // Apply smooth deadband (2.0%) so micro-breathing doesn't cause jitter.
+      const deadband = 0.02;
+      targetX = Math.abs(rawDx) < deadband ? 0 : clamp(rawDx, -maxShift, maxShift);
+      targetY = Math.abs(rawDy) < deadband ? 0 : clamp(rawDy, -maxShift, maxShift);
     }
 
     this.current = {

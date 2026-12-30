@@ -18,13 +18,24 @@ let reviewPollTimer = 0;
 let reviewPollCount = 0;
 let documentRows = [];
 let semanticSettings = { enabled: false, providerEnabled: false, modelKey: null, updatedAt: null };
+let documentUsage = null;
+let serverLatencyImpact = null;
+let lastSettingsSnapshot = null;
 let documentPollCount = 0;
+const DOCUMENT_POLL_MAX_ATTEMPTS = 25;
+const MAX_CLIENT_DOCUMENT_BYTES = 2 * 1024 * 1024;
+const SUPPORTED_CLIENT_FORMATS = ['txt', 'md', 'pdf', 'docx'];
 let viewVersion = 0;
 let sessionVersion = 0;
 let latencyPollTimer = 0;
 let latencyPollBackoff = 15_000;
 let latencyRequest = false;
 let latencyRequestGeneration = 0;
+let hhPollTimer = 0;
+let hhPollCount = 0;
+let hhPollGeneration = 0;
+const HH_POLL_INTERVAL_MS = 3_000;
+const HH_POLL_MAX_ATTEMPTS = 60;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 let pendingDesktopHandoff = (() => {
   const raw = new URLSearchParams(window.location.search).get('desktop_handoff') || '';
@@ -64,6 +75,10 @@ function view(name) {
   }
   if (name !== 'documents' && documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (name !== 'detail' && reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
+  if (name !== 'applications') {
+    hhPollGeneration++;
+    if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }
+  }
   for (const id of ['login', 'history', 'detail', 'settings', 'documents', 'applications', 'billing', 'goals', 'practice']) byId(id).hidden = id !== name;
 }
 
@@ -75,6 +90,8 @@ function signedOut(message) {
   latencyRequest = false;
   if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
   if (reviewPollTimer) { clearTimeout(reviewPollTimer); reviewPollTimer = 0; }
+  hhPollGeneration++;
+  if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }
   byId('logout').hidden = true;
   byId('identity').textContent = '';
   historyList.replaceChildren();
@@ -106,6 +123,9 @@ function signedOut(message) {
   contextRows = []; editingContextId = null; contextBaseline = '';
   documentRows = [];
   semanticSettings = { enabled: false, providerEnabled: false, modelKey: null, updatedAt: null };
+  documentUsage = null;
+  serverLatencyImpact = null;
+  lastSettingsSnapshot = null;
   byId('model-reconciliation-notice').textContent = '';
   byId('model-reconciliation-notice').hidden = true;
   byId('model-forms').replaceChildren();
@@ -113,11 +133,18 @@ function signedOut(message) {
   byId('model-latency-status').textContent = '';
   byId('billing-models-summary').replaceChildren();
   byId('upload-form').reset();
+  byId('document-dropzone-text').textContent = 'Перетащите файлы сюда или нажмите для выбора';
+  byId('upload-progress').textContent = '';
+  byId('upload-progress').hidden = true;
   byId('search-form').reset();
   byId('search-mode').textContent = '';
   byId('semantic-status').textContent = '';
   byId('semantic-enable').hidden = false;
   byId('semantic-revoke').hidden = true;
+  byId('documents-quota').textContent = '';
+  byId('documents-latency-impact').replaceChildren();
+  byId('context-latency-impact').replaceChildren();
+  byId('context-char-count').textContent = '0 / 20 000 символов';
   for (const id of ['document-list', 'search-results', 'review-status', 'review-questions']) byId(id).replaceChildren();
   byId('documents-empty').hidden = true;
   cursor = null;
@@ -688,13 +715,21 @@ function renderPasswordStatus(configured) {
 async function loadSettings() {
   view('settings');
   const renderVersion = viewVersion;
-  const [settingsSnapshot, { contexts }, accessSnapshot] = await Promise.all([
+  const [settingsSnapshot, { contexts }, accessSnapshot, documentsSnapshot] = await Promise.all([
     api('/settings'),
     api('/settings/contexts'),
     api('/account/access').catch(() => null),
+    api('/documents').catch(() => null),
   ]);
   const { choices, defaults = {}, models, reconciliationNotices = [] } = settingsSnapshot;
   if (renderVersion !== viewVersion || byId('settings').hidden) return;
+  lastSettingsSnapshot = settingsSnapshot;
+  if (documentsSnapshot) {
+    documentRows = documentsSnapshot.documents || [];
+    if (documentsSnapshot.semantic) semanticSettings = documentsSnapshot.semantic;
+    if (documentsSnapshot.usage) documentUsage = documentsSnapshot.usage;
+    if (documentsSnapshot.latencyImpact) serverLatencyImpact = documentsSnapshot.latencyImpact;
+  }
   if (accessSnapshot) renderPasswordStatus(Boolean(accessSnapshot.passwordConfigured));
   else {
     byId('account-password-status').textContent = 'Не удалось проверить статус пароля.';
@@ -774,7 +809,9 @@ async function loadSettings() {
         await api('/settings/model', 'PUT', { kind, key });
         if (renderVersion !== viewVersion || byId('settings').hidden) return;
         settingsSnapshot.choices = { ...(settingsSnapshot.choices || {}), [kind]: key };
+        lastSettingsSnapshot = settingsSnapshot;
         renderModelLatency(settingsSnapshot);
+        updateContextLatencyUi();
         showSelection(key, true);
         reset.hidden = lockedSpeech || kind === 'speech';
         notice('Модель сохранена для следующих встреч.');
@@ -790,7 +827,9 @@ async function loadSettings() {
         await api('/settings/model', 'PUT', { kind, key: null });
         if (renderVersion !== viewVersion || byId('settings').hidden) return;
         settingsSnapshot.choices = { ...(settingsSnapshot.choices || {}), [kind]: null };
+        lastSettingsSnapshot = settingsSnapshot;
         renderModelLatency(settingsSnapshot);
+        updateContextLatencyUi();
         select.value = defaultModel?.key ?? '';
         reset.hidden = true;
         showSelection(select.value, false);
@@ -872,6 +911,7 @@ function showContextEditor(context = null) {
   contextBaseline = context ? JSON.stringify({ title: context.title, text: context.text, terms: context.terms }) : JSON.stringify({ title: '', text: '', terms: [] });
   byId('context-form').hidden = false;
   byId('context-create').hidden = true;
+  updateContextLatencyUi();
   byId('context-name').focus();
 }
 function renderContextList() {
@@ -909,6 +949,7 @@ function renderContextList() {
   byId('context-list').replaceChildren(...rows);
   byId('context-empty').hidden = contextRows.length > 0;
 }
+byId('context-text').oninput = () => updateContextLatencyUi();
 byId('context-create').onclick = () => { if (confirmContextDiscard()) showContextEditor(); };
 byId('context-cancel').onclick = () => {
   if (!confirmContextDiscard()) return;
@@ -941,7 +982,164 @@ const searchModeLabels = {
   hybrid: 'Режим поиска: гибридный (семантика + текст)',
   lexical: 'Режим поиска: только текстовый (лексический)',
 };
+const ragLevelMeta = {
+  low: { label: 'Минимальное влияние', pillClass: 'status-green' },
+  medium: { label: 'Умеренное влияние', pillClass: 'status-yellow' },
+  high: { label: 'Заметное влияние', pillClass: 'status-red' },
+};
 let documentPollTimer = 0;
+
+function formatLatencyDelta(ms) {
+  if (ms >= 1000) return '+' + (ms / 1000).toFixed(1) + ' с';
+  return '+' + ms + ' мс';
+}
+function formatLatencyDuration(ms) {
+  if (ms >= 1000) return (ms / 1000).toFixed(1) + ' с';
+  return ms + ' мс';
+}
+function formatFileSize(bytes) {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return bytes + ' Б';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
+  return (bytes / (1024 * 1024)).toFixed(2) + ' МБ';
+}
+function estimateRagLatencyImpactClient(input) {
+  const readyDocuments = Math.max(0, Math.floor(Number.isFinite(input.readyDocuments) ? input.readyDocuments : 0));
+  const readyFragments = Math.max(0, Math.floor(Number.isFinite(input.readyFragments) ? input.readyFragments : 0));
+  const readyChars = Math.max(0, Math.floor(Number.isFinite(input.readyChars) ? input.readyChars : 0));
+  const rawContextChars = Math.max(0, Math.floor(Number.isFinite(input.contextChars) ? input.contextChars : 0));
+  const searchOverheadMs = readyDocuments === 0 ? 0 : (input.semanticEnabled ? 55 : 15);
+  const effectiveRagChars = readyDocuments === 0
+    ? 0
+    : Math.min(readyChars, Math.min(readyFragments, 4) * 1200, 4800);
+  const effectiveContextChars = Math.max(0, Math.min(rawContextChars, 20000));
+  const totalChars = effectiveContextChars + effectiveRagChars;
+  const estimatedPromptTokens = Math.round(totalChars / 3.5);
+  const prefillOverheadMs = Math.round((totalChars / 1000) * 35);
+  const addedLatencyMs = searchOverheadMs + prefillOverheadMs;
+  const level = addedLatencyMs < 250 ? 'low' : addedLatencyMs <= 600 ? 'medium' : 'high';
+  const baseTtftMs = input.baseTtftMs !== null && input.baseTtftMs !== undefined && Number.isFinite(input.baseTtftMs) && input.baseTtftMs >= 0
+    ? Math.round(input.baseTtftMs)
+    : null;
+  return {
+    searchOverheadMs,
+    effectiveRagChars,
+    effectiveContextChars,
+    estimatedPromptTokens,
+    prefillOverheadMs,
+    addedLatencyMs,
+    level,
+    levelLabel: ragLevelMeta[level].label,
+    totalEstimatedTtftMs: baseTtftMs !== null ? baseTtftMs + addedLatencyMs : null,
+  };
+}
+function getActiveTextModelTtftMs() {
+  if (!lastSettingsSnapshot) return null;
+  const model = resolveActiveModel(lastSettingsSnapshot, 'text');
+  if (!model) return null;
+  const perModel = lastSettingsSnapshot.latency && lastSettingsSnapshot.latency.models && lastSettingsSnapshot.latency.models[model.key];
+  const measured = perModel ? extractLatencyMs(perModel.ttft) : null;
+  if (measured !== null) return measured;
+  if (Number.isFinite(model.medianFirstTokenMs) && model.medianFirstTokenMs >= 0) return Math.round(model.medianFirstTokenMs);
+  return null;
+}
+function getReadyDocumentStats() {
+  const ready = documentRows.filter((doc) => doc.state === 'ready');
+  return {
+    readyDocuments: ready.length,
+    readyFragments: ready.reduce((sum, doc) => sum + (Number(doc.fragmentCount) || 0), 0),
+    readyChars: ready.reduce((sum, doc) => sum + (Number(doc.charCount) || 0), 0),
+  };
+}
+function getActiveContextChars() {
+  const active = contextRows.find((item) => item.active);
+  if (active && typeof active.text === 'string') return active.text.length;
+  if (serverLatencyImpact && Number.isFinite(serverLatencyImpact.effectiveContextChars)) {
+    return serverLatencyImpact.effectiveContextChars;
+  }
+  return 0;
+}
+function renderRagLatencyCard(containerId, contextChars) {
+  const container = byId(containerId);
+  if (!container) return;
+  const stats = getReadyDocumentStats();
+  const semanticActive = Boolean(semanticSettings.enabled && semanticSettings.providerEnabled);
+  const baseTtftMs = getActiveTextModelTtftMs();
+  const estimate = estimateRagLatencyImpactClient({
+    contextChars,
+    readyDocuments: stats.readyDocuments,
+    readyFragments: stats.readyFragments,
+    readyChars: stats.readyChars,
+    semanticEnabled: semanticActive,
+    baseTtftMs,
+  });
+  const levelInfo = ragLevelMeta[estimate.level] || ragLevelMeta.low;
+
+  const head = document.createElement('div');
+  head.className = 'rag-latency-head';
+  const title = document.createElement('span');
+  title.className = 'rag-latency-title';
+  title.textContent = 'Влияние контекста и документов на задержку ответа';
+  const right = document.createElement('div');
+  right.className = 'rag-latency-right';
+  const badge = document.createElement('span');
+  badge.className = 'status-pill ' + levelInfo.pillClass;
+  badge.textContent = estimate.levelLabel;
+  const delta = document.createElement('span');
+  delta.className = 'rag-latency-delta';
+  delta.textContent = formatLatencyDelta(estimate.addedLatencyMs);
+  right.append(badge, delta);
+  head.append(title, right);
+
+  const searchModeNote = stats.readyDocuments === 0
+    ? 'нет готовых документов'
+    : (semanticActive ? 'гибридный/семантический' : 'лексический');
+  const detail = document.createElement('p');
+  detail.className = 'rag-latency-meta';
+  detail.textContent = 'Поиск по документам: +' + estimate.searchOverheadMs + ' мс (' + searchModeNote + ')' +
+    ' · В промпт: контекст ' + estimate.effectiveContextChars.toLocaleString('ru-RU') + ' симв. + RAG ' +
+    estimate.effectiveRagChars.toLocaleString('ru-RU') + ' симв. (~' +
+    estimate.estimatedPromptTokens.toLocaleString('ru-RU') + ' токенов, prefill +' + estimate.prefillOverheadMs + ' мс)';
+
+  const nodes = [head, detail];
+  if (estimate.totalEstimatedTtftMs !== null && baseTtftMs !== null) {
+    const total = document.createElement('p');
+    total.className = 'rag-latency-meta';
+    total.textContent = 'Ориентир первого токена (TTFT): модель ' + formatLatencyDuration(baseTtftMs) +
+      ' + добавка ' + formatLatencyDelta(estimate.addedLatencyMs) +
+      ' ≈ ' + formatLatencyDuration(estimate.totalEstimatedTtftMs);
+    nodes.push(total);
+  }
+  container.replaceChildren(...nodes);
+}
+function updateContextLatencyUi() {
+  const textarea = byId('context-text');
+  if (!textarea) return;
+  const len = textarea.value.length;
+  const counter = byId('context-char-count');
+  if (counter) counter.textContent = len.toLocaleString('ru-RU') + ' / 20 000 символов';
+  renderRagLatencyCard('context-latency-impact', len);
+}
+function updateDocumentsLatencyUi() {
+  renderRagLatencyCard('documents-latency-impact', getActiveContextChars());
+}
+function renderDocumentsQuota() {
+  const el = byId('documents-quota');
+  if (!el) return;
+  const usedDocs = documentUsage ? documentUsage.usedDocuments : documentRows.length;
+  const maxDocs = documentUsage ? documentUsage.maxDocuments : 100;
+  const usedFrags = documentUsage
+    ? documentUsage.usedFragments
+    : documentRows.reduce((sum, doc) => sum + (Number(doc.fragmentCount) || 0), 0);
+  const maxFrags = documentUsage ? documentUsage.maxFragments : 2000;
+  const formats = (documentUsage && Array.isArray(documentUsage.supportedFormats) ? documentUsage.supportedFormats : SUPPORTED_CLIENT_FORMATS)
+    .map((fmt) => '.' + fmt)
+    .join(', ');
+  el.textContent = 'Документов: ' + usedDocs + ' / ' + maxDocs +
+    ' · Фрагментов: ' + usedFrags + ' / ' + maxFrags +
+    ' · Форматы: ' + formats + ' (до 2 МБ)';
+}
+
 function renderSemanticSettings() {
   const status = byId('semantic-status');
   const enableBtn = byId('semantic-enable');
@@ -958,30 +1156,113 @@ function renderSemanticSettings() {
   enableBtn.hidden = semanticSettings.enabled;
   revokeBtn.hidden = !semanticSettings.enabled;
 }
+function scheduleDocumentPoll(requestSession, renderVersion) {
+  if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
+  if (requestSession !== sessionVersion || renderVersion !== viewVersion || byId('documents').hidden) return;
+  if (documentPollCount >= DOCUMENT_POLL_MAX_ATTEMPTS) return;
+  const delayMs = Math.min(6000, 1500 + documentPollCount * 250);
+  documentPollTimer = window.setTimeout(async () => {
+    documentPollTimer = 0;
+    if (requestSession !== sessionVersion || renderVersion !== viewVersion || byId('documents').hidden) return;
+    if (pending) {
+      scheduleDocumentPoll(requestSession, renderVersion);
+      return;
+    }
+    documentPollCount++;
+    try {
+      await loadDocuments(true);
+    } catch (error) {
+      if (requestSession !== sessionVersion) return;
+      if (error && error.status === 401) signedOut('Сессия закончилась. Войдите снова.');
+      else if (renderVersion === viewVersion && !byId('documents').hidden) {
+        scheduleDocumentPoll(requestSession, renderVersion);
+      }
+    }
+  }, delayMs);
+}
 async function loadDocuments(poll = false) {
   if (documentPollTimer) { clearTimeout(documentPollTimer); documentPollTimer = 0; }
-  if (!poll) documentPollCount = 0;
-  view('documents');
+  if (!poll) {
+    documentPollCount = 0;
+    view('documents');
+  }
   const renderVersion = viewVersion;
   const requestSession = sessionVersion;
   const payload = await api('/documents');
   if (renderVersion !== viewVersion || requestSession !== sessionVersion || byId('documents').hidden) return;
   const documents = payload.documents || [];
   if (payload.semantic) semanticSettings = payload.semantic;
+  if (payload.usage) documentUsage = payload.usage;
+  if (payload.latencyImpact) serverLatencyImpact = payload.latencyImpact;
   renderSemanticSettings();
   documentRows = documents;
+  renderDocumentsQuota();
+  updateDocumentsLatencyUi();
   const rows = documents.map((doc) => {
     const item = document.createElement('li');
-    const state = document.createElement('span');
-    const semanticLabel = semanticStateLabels[doc.semanticState || 'not_requested'] || 'Семантика: неизвестно';
-    const modelNote = doc.semanticModelKey ? ' (' + doc.semanticModelKey + ')' : '';
-    const errorNote = doc.semanticState === 'failed' && doc.semanticError
+    item.className = 'doc-item';
+
+    const head = document.createElement('div');
+    head.className = 'doc-item-head';
+    const title = document.createElement('span');
+    title.className = 'doc-item-title';
+    title.textContent = doc.name;
+    const badges = document.createElement('div');
+    badges.className = 'doc-item-badges';
+
+    if (doc.format) {
+      const fmtBadge = document.createElement('span');
+      fmtBadge.className = 'doc-format-badge';
+      fmtBadge.textContent = '.' + doc.format;
+      badges.append(fmtBadge);
+    }
+
+    const extractPill = document.createElement('span');
+    extractPill.className = 'status-pill ' + (doc.state === 'ready' ? 'status-green' : doc.state === 'failed' ? 'status-red' : 'status-yellow');
+    extractPill.textContent = documentLabels[doc.state] || 'Статус неизвестен';
+    badges.append(extractPill);
+
+    const semState = doc.semanticState || 'not_requested';
+    const semanticLabel = semanticStateLabels[semState] || 'Семантика: неизвестно';
+    const semPill = document.createElement('span');
+    semPill.className = 'status-pill ' + (semState === 'ready' ? 'status-green' : semState === 'failed' ? 'status-red' : semState === 'pending' || semState === 'processing' ? 'status-yellow' : 'doc-format-badge');
+    const errorNote = semState === 'failed' && doc.semanticError
       ? ' — ' + (semanticErrorLabels[doc.semanticError] || 'ошибка индексации')
       : '';
-    state.textContent = doc.name + ' · Извлечение: ' + (documentLabels[doc.state] || 'Статус неизвестен') +
-      (doc.state === 'failed' ? ' — удалите и загрузите файл ещё раз' : '') +
-      ' · ' + semanticLabel + modelNote + errorNote;
-    item.append(state);
+    semPill.textContent = semanticLabel + errorNote;
+    badges.append(semPill);
+
+    head.append(title, badges);
+    item.append(head);
+
+    const metaParts = [];
+    const sizeText = formatFileSize(doc.sizeBytes);
+    if (sizeText) metaParts.push(sizeText);
+    if (Number(doc.fragmentCount) > 0) {
+      metaParts.push('Фрагментов: ' + doc.fragmentCount);
+    }
+    if (Number(doc.charCount) > 0) {
+      metaParts.push(Number(doc.charCount).toLocaleString('ru-RU') + ' симв.');
+    }
+    if (doc.semanticModelKey) {
+      metaParts.push('Модель: ' + doc.semanticModelKey);
+    }
+    if (metaParts.length > 0) {
+      const meta = document.createElement('p');
+      meta.className = 'doc-item-meta';
+      meta.textContent = metaParts.join(' · ');
+      item.append(meta);
+    }
+
+    if (doc.state === 'failed') {
+      const err = document.createElement('p');
+      err.className = 'doc-item-error';
+      err.textContent = doc.errorMessage || 'Не удалось извлечь текст — удалите и загрузите файл ещё раз';
+      item.append(err);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
     if (doc.state === 'ready' && semanticSettings.enabled && semanticSettings.providerEnabled && doc.semanticState !== 'processing') {
       const reindex = document.createElement('button');
       reindex.type = 'button';
@@ -994,9 +1275,11 @@ async function loadDocuments(poll = false) {
         notice('Документ поставлен в очередь семантической индексации.');
         await loadDocuments();
       }, reindex);
-      item.append(reindex);
+      actions.append(reindex);
     }
     const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'secondary';
     remove.textContent = 'Удалить «' + doc.name + '»';
     remove.onclick = () => run(async () => {
       if (!window.confirm('Удалить документ «' + doc.name + '»?')) return;
@@ -1007,18 +1290,15 @@ async function loadDocuments(poll = false) {
       byId('search-mode').textContent = '';
       await loadDocuments();
     }, remove);
-    item.append(remove);
+    actions.append(remove);
+    item.append(actions);
     return item;
   });
   byId('document-list').replaceChildren(...rows);
   const indexing = documents.some((doc) => doc.state === 'pending' || doc.semanticState === 'pending' || doc.semanticState === 'processing');
   byId('documents-empty').hidden = documents.some((doc) => doc.state === 'ready');
-  if (indexing && documentPollCount < 5) {
-    documentPollCount++;
-    documentPollTimer = window.setTimeout(() => {
-      if (requestSession !== sessionVersion || renderVersion !== viewVersion || byId('documents').hidden) return;
-      run(() => loadDocuments(true));
-    }, 2500);
+  if (indexing && documentPollCount < DOCUMENT_POLL_MAX_ATTEMPTS) {
+    scheduleDocumentPoll(requestSession, renderVersion);
   }
 }
 
@@ -1033,6 +1313,7 @@ byId('semantic-enable').onclick = () => run(async () => {
     updatedAt: result.updatedAt ?? null,
   };
   renderSemanticSettings();
+  updateDocumentsLatencyUi();
   notice('Согласие на семантический поиск сохранено.' + (result.queuedDocuments ? ' В очередь поставлено документов: ' + result.queuedDocuments + '.' : ''));
   await loadDocuments();
 }, byId('semantic-enable'));
@@ -1049,39 +1330,127 @@ byId('semantic-revoke').onclick = () => run(async () => {
     updatedAt: result.updatedAt ?? null,
   };
   renderSemanticSettings();
+  updateDocumentsLatencyUi();
   byId('search-results').replaceChildren();
   byId('search-mode').textContent = '';
   notice('Согласие отозвано; сохранённые векторы и кэш удалены. Уже отправленные ранее данные нельзя отозвать у внешнего провайдера.');
   await loadDocuments();
 }, byId('semantic-revoke'));
 
+function resolveClientFormat(fileName) {
+  const parts = String(fileName || '').split('.');
+  if (parts.length < 2) return '';
+  const ext = parts.pop().toLowerCase();
+  return ext === 'markdown' ? 'md' : ext;
+}
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.readAsDataURL(file);
+  });
+}
+function uploadDocumentFiles(fileList, submitter) {
+  const files = Array.from(fileList || []);
+  if (!files.length || pending) return;
+  const valid = [];
+  const rejected = [];
+  for (const file of files) {
+    const format = resolveClientFormat(file.name);
+    if (!SUPPORTED_CLIENT_FORMATS.includes(format)) {
+      rejected.push(file.name + ' (неподдерживаемый формат)');
+      continue;
+    }
+    if (!file.size || file.size > MAX_CLIENT_DOCUMENT_BYTES) {
+      rejected.push(file.name + ' (файл пуст или больше 2 МБ)');
+      continue;
+    }
+    valid.push({ file, format });
+  }
+  if (!valid.length) {
+    notice('Выберите непустой TXT, Markdown, PDF или DOCX размером до 2 МБ. Отклонено: ' + rejected.join(', '));
+    return;
+  }
+  run(async () => {
+    const renderVersion = viewVersion;
+    const requestSession = sessionVersion;
+    const progressEl = byId('upload-progress');
+    progressEl.hidden = false;
+    let uploadedCount = 0;
+    let duplicateCount = 0;
+    const failedNames = [];
+    try {
+      for (let i = 0; i < valid.length; i++) {
+        const item = valid[i];
+        progressEl.textContent = 'Загрузка ' + (i + 1) + ' из ' + valid.length + ': ' + item.file.name + '…';
+        try {
+          const content = await readFileBase64(item.file);
+          const response = await api('/documents', 'POST', { name: item.file.name, format: item.format, content });
+          if (renderVersion !== viewVersion || requestSession !== sessionVersion || byId('documents').hidden) return;
+          if (response && response.document && response.document.duplicate) duplicateCount++;
+          else uploadedCount++;
+        } catch (err) {
+          if (err && err.status === 401) throw err;
+          failedNames.push(item.file.name + (err && err.message ? ' (' + err.message + ')' : ''));
+        }
+      }
+    } finally {
+      progressEl.textContent = '';
+      progressEl.hidden = true;
+    }
+    if (renderVersion !== viewVersion || requestSession !== sessionVersion || byId('documents').hidden) return;
+    byId('upload-form').reset();
+    byId('document-dropzone-text').textContent = 'Перетащите файлы сюда или нажмите для выбора';
+    await loadDocuments();
+    if (requestSession !== sessionVersion || byId('documents').hidden) return;
+    const parts = [];
+    if (uploadedCount > 0) parts.push('Загружено: ' + uploadedCount);
+    if (duplicateCount > 0) parts.push('Дубликатов (уже загружены ранее): ' + duplicateCount);
+    if (failedNames.length > 0) parts.push('Ошибки: ' + failedNames.join('; '));
+    if (rejected.length > 0) parts.push('Пропущено до отправки: ' + rejected.join('; '));
+    notice(parts.join(' · ') || 'Загрузка завершена.');
+  }, submitter);
+}
+
+const dropzone = byId('document-dropzone');
+const fileInput = byId('document-file');
+dropzone.onclick = () => fileInput.click();
+dropzone.onkeydown = (event) => {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    fileInput.click();
+  }
+};
+fileInput.onchange = () => {
+  const count = fileInput.files ? fileInput.files.length : 0;
+  byId('document-dropzone-text').textContent = count > 0
+    ? 'Выбрано файлов: ' + count + ' — нажмите «Загрузить»'
+    : 'Перетащите файлы сюда или нажмите для выбора';
+};
+for (const eventName of ['dragenter', 'dragover']) {
+  dropzone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    dropzone.classList.add('dragover');
+  });
+}
+for (const eventName of ['dragleave', 'drop']) {
+  dropzone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    dropzone.classList.remove('dragover');
+  });
+}
+dropzone.addEventListener('drop', (event) => {
+  const dropped = event.dataTransfer && event.dataTransfer.files;
+  if (dropped && dropped.length > 0) uploadDocumentFiles(dropped, byId('upload-submit'));
+});
+
 byId('open-documents').onclick = () => run(loadDocuments, byId('open-documents'));
 byId('refresh-documents').onclick = () => run(loadDocuments, byId('refresh-documents'));
 byId('documents-back').onclick = () => run(runHistory, byId('documents-back'));
 byId('upload-form').onsubmit = (event) => {
   event.preventDefault();
-  const file = byId('document-file').files[0];
-  if (!file || pending) return;
-  const ext = file.name.split('.').pop().toLowerCase();
-  const format = ext === 'markdown' ? 'md' : ext;
-  if (!['md', 'txt', 'pdf'].includes(format) || !file.size || file.size > 2 * 1024 * 1024) {
-    notice('Выберите непустой TXT, Markdown или PDF размером до 2 МБ.');
-    return;
-  }
-  run(async () => {
-    notice('Загружаем файл и отправляем на индексацию…');
-    const renderVersion = viewVersion;
-    const content = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1]);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-    await api('/documents', 'POST', { name: file.name, format, content });
-    if (renderVersion !== viewVersion || byId('documents').hidden) return;
-    byId('upload-form').reset();
-    await loadDocuments();
-  }, event.submitter);
+  uploadDocumentFiles(fileInput.files, event.submitter || byId('upload-submit'));
 };
 
 byId('search-form').onsubmit = (event) => {
@@ -1139,13 +1508,28 @@ function resetApplications() {
   applicationCursor = null;
   activeApplication = null;
   applicationConfirmKey = null;
-  for (const id of ['application-draft-form', 'application-edit-form', 'application-search-form', 'hh-campaign-form']) byId(id).reset();
+  hhPollGeneration++;
+  hhPollCount = 0;
+  if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }
+  for (const id of [
+    'application-draft-form', 'application-edit-form', 'application-search-form', 'hh-campaign-form',
+    'hh-session-form', 'hh-autopilot-settings-form',
+  ]) byId(id).reset();
   for (const id of [
     'application-list', 'application-account', 'application-vacancy', 'application-resume', 'application-edit-resume',
     'application-title', 'application-status', 'application-preview-account', 'application-preview-employer',
     'application-preview-vacancy', 'application-preview-resume', 'application-version', 'application-preview-letter',
     'application-events', 'application-receipt', 'hh-campaign-status',
+    'hh-actions-list', 'hh-session-feedback', 'hh-settings-status', 'hh-session-meta', 'hh-user-action-text',
   ]) byId(id).replaceChildren();
+  byId('hh-session-status').textContent = 'Сессия hh.ru не подключена';
+  byId('hh-job-status').textContent = 'Активных задач нет';
+  byId('hh-counter-resumes').textContent = '0 / 3';
+  byId('hh-counter-applies').textContent = '0 / 20';
+  byId('hh-counter-chats').textContent = '0 / 30';
+  byId('hh-user-action-banner').hidden = true;
+  byId('hh-session-delete').hidden = true;
+  byId('hh-actions-empty').hidden = false;
   byId('application-demo').hidden = true;
   byId('application-demo-disabled').hidden = true;
   byId('open-application-demo').hidden = false;
@@ -1211,14 +1595,201 @@ async function loadApplicationList(reset) {
   byId('application-empty').hidden = list.childElementCount > 0;
 }
 
-function openApplications() {
+const hhPath = '/hh';
+const hhSessionStatusLabels = {
+  active: '🟢 Сессия hh.ru активна',
+  needs_user_action: '🟠 Требуется проверка на hh.ru (CAPTCHA / вход / 2FA)',
+  paused: '⏸ Сессия на паузе',
+  invalid: '🔴 Сессия недействительна — загрузите свежий storageState.json',
+};
+const hhPauseReasonLabels = {
+  captcha_required: 'Обнаружена CAPTCHA на hh.ru',
+  login_required: 'Требуется повторный вход в аккаунт hh.ru',
+  two_factor_required: 'Требуется подтверждение двухфакторной аутентификации (2FA)',
+  user_paused: 'Остановлено пользователем',
+};
+const hhJobTypeLabels = {
+  full_cycle: 'Полный цикл (резюме → вакансии → чаты)',
+  resume_sync: 'Обновление резюме',
+  vacancy_apply: 'Поиск вакансий и отклики',
+  chat_reply: 'Ответы рекрутерам в чатах',
+};
+const hhJobStatusLabels = {
+  queued: 'В очереди на выполнение',
+  running: 'Выполняется воркером…',
+  needs_user_action: 'Ожидает ручной проверки пользователя',
+  completed: 'Завершено',
+  failed: 'Завершено с ошибкой',
+  cancelled: 'Остановлено',
+};
+const hhActionKindLabels = {
+  resume_create: 'Создание резюме',
+  resume_update: 'Обновление резюме',
+  resume_sync: 'Синхронизация резюме',
+  vacancy_apply: 'Отклик на вакансию',
+  chat_reply: 'Ответ рекрутеру в чате',
+  pause_user_action: 'Пауза: требуется действие пользователя',
+};
+
+function safeHhUrl(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' && (parsed.hostname === 'hh.ru' || parsed.hostname.endsWith('.hh.ru'))) {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function renderHhState(state, preserveSettingsForm) {
+  const { configured, encryptionConfigured, session, settings, dailyCounters, activeJob, actions } = state;
+
+  if (!encryptionConfigured) {
+    byId('hh-session-status').textContent = 'Хранилище сессий hh.ru не настроено на сервере (HH_SESSION_ENCRYPTION_KEY)';
+  } else if (!session) {
+    byId('hh-session-status').textContent = 'Сессия hh.ru не подключена';
+  } else {
+    byId('hh-session-status').textContent = hhSessionStatusLabels[session.status] || session.status;
+  }
+
+  byId('hh-session-meta').textContent = session
+    ? 'Домен: ' + session.domain + ' · Cookies: ' + session.cookieCount + ' · Обновлено: ' + date.format(new Date(session.updatedAt))
+      + (configured ? '' : ' · Воркер hh-worker не настроен')
+    : '';
+  byId('hh-session-delete').hidden = !session;
+
+  const needsAction = (session && session.status === 'needs_user_action')
+    || (activeJob && activeJob.status === 'needs_user_action');
+  byId('hh-user-action-banner').hidden = !needsAction;
+  if (needsAction) {
+    const reason = (activeJob && activeJob.pauseReason) || (session && session.pauseReason);
+    const msg = (activeJob && activeJob.pauseMessage) || (session && session.pauseMessage) || '';
+    const prefix = reason && hhPauseReasonLabels[reason] ? hhPauseReasonLabels[reason] + '. ' : '';
+    byId('hh-user-action-text').textContent = prefix + msg;
+  } else {
+    byId('hh-user-action-text').textContent = '';
+  }
+
+  if (dailyCounters) {
+    byId('hh-counter-resumes').textContent = dailyCounters.resumesUsed + ' / ' + dailyCounters.resumesLimit;
+    byId('hh-counter-applies').textContent = dailyCounters.appliesUsed + ' / ' + dailyCounters.appliesLimit;
+    byId('hh-counter-chats').textContent = dailyCounters.chatRepliesUsed + ' / ' + dailyCounters.chatRepliesLimit;
+  }
+
+  if (settings && !preserveSettingsForm) {
+    byId('hh-autopilot-enabled').checked = Boolean(settings.autopilotEnabled);
+    byId('hh-target-role').value = settings.targetRole || '';
+    byId('hh-search-query').value = settings.searchQuery || '';
+    byId('hh-desired-salary').value = settings.desiredSalary !== null && settings.desiredSalary !== undefined
+      ? String(settings.desiredSalary)
+      : '';
+    byId('hh-profile-text').value = settings.profileText || '';
+    byId('hh-excluded-terms').value = Array.isArray(settings.excludedTerms) ? settings.excludedTerms.join('\n') : '';
+    byId('hh-daily-apply-limit').value = String(settings.dailyApplyLimit || 20);
+    byId('hh-daily-chat-limit').value = String(settings.dailyChatReplyLimit || 30);
+    byId('hh-daily-resume-limit').value = String(settings.dailyResumeLimit || 3);
+  }
+
+  if (!activeJob) {
+    byId('hh-job-status').textContent = 'Активных задач нет';
+  } else {
+    const label = (hhJobTypeLabels[activeJob.jobType] || activeJob.jobType) + ' — ' +
+      (hhJobStatusLabels[activeJob.status] || activeJob.status);
+    const stats = ' (резюме: ' + activeJob.resumesSynced + ', откликов: ' + activeJob.vacanciesApplied + ', чатов: ' + activeJob.chatsReplied + ')';
+    const extra = activeJob.status === 'failed' && activeJob.errorMessage ? ' · ' + activeJob.errorMessage : '';
+    byId('hh-job-status').textContent = label + stats + extra;
+  }
+
+  const isBusy = Boolean(activeJob && (activeJob.status === 'queued' || activeJob.status === 'running'));
+  for (const id of ['hh-run-full-cycle', 'hh-run-resume', 'hh-run-apply', 'hh-run-chat']) {
+    byId(id).disabled = !session || isBusy || Boolean(needsAction);
+  }
+
+  const list = byId('hh-actions-list');
+  const rows = Array.isArray(actions) ? actions : [];
+  list.replaceChildren(...rows.map((item) => {
+    const li = document.createElement('li');
+    const titleLine = document.createElement('div');
+    const strong = document.createElement('strong');
+    strong.textContent = hhActionKindLabels[item.actionKind] || item.actionKind;
+    titleLine.append(strong);
+    const details = [item.targetTitle, item.companyName].filter(Boolean).join(' · ');
+    if (details) {
+      const span = document.createElement('span');
+      span.textContent = ' — ' + details;
+      titleLine.append(span);
+    }
+    const href = safeHhUrl(item.targetUrl);
+    if (href) {
+      const link = document.createElement('a');
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className = 'hh-action-link';
+      link.textContent = 'Открыть на hh.ru ↗';
+      titleLine.append(link);
+    }
+    li.append(titleLine);
+
+    if (item.summary) {
+      const summary = document.createElement('p');
+      summary.className = 'event-text';
+      summary.textContent = item.summary;
+      li.append(summary);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'hh-action-meta';
+    meta.textContent = date.format(new Date(item.createdAt)) + ' · статус: ' + item.status;
+    li.append(meta);
+    return li;
+  }));
+  byId('hh-actions-empty').hidden = rows.length > 0;
+}
+
+function scheduleHhPoll(activeJob) {
+  if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }
+  const isRunning = activeJob && (activeJob.status === 'queued' || activeJob.status === 'running');
+  if (!isRunning || byId('applications').hidden || hhPollCount >= HH_POLL_MAX_ATTEMPTS) return;
+  const generation = hhPollGeneration;
+  const expectedSession = sessionVersion;
+  hhPollTimer = setTimeout(async () => {
+    hhPollTimer = 0;
+    if (generation !== hhPollGeneration || expectedSession !== sessionVersion || byId('applications').hidden) return;
+    hhPollCount++;
+    try {
+      const state = await api(hhPath + '/state');
+      if (generation !== hhPollGeneration || expectedSession !== sessionVersion || byId('applications').hidden) return;
+      renderHhState(state, true);
+      scheduleHhPoll(state.activeJob);
+    } catch {
+      // Silent poll backoff; user can click manual refresh.
+    }
+  }, HH_POLL_INTERVAL_MS);
+}
+
+async function loadHhAutopilotState(preserveSettingsForm = false) {
+  const generation = ++hhPollGeneration;
+  hhPollCount = 0;
+  if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }
+  const state = await api(hhPath + '/state');
+  if (generation !== hhPollGeneration) return;
+  renderHhState(state, preserveSettingsForm);
+  scheduleHhPoll(state.activeJob);
+}
+
+async function openApplications() {
   byId('application-hub').hidden = false;
   byId('application-detail').hidden = true;
   view('applications');
+  await loadHhAutopilotState(false);
 }
 
 async function openApplicationDemo() {
-  openApplications();
+  await openApplications();
   try {
     const { accounts } = await api(applicationsPath + '/accounts');
     byId('application-demo-disabled').hidden = true;
@@ -1387,6 +1958,122 @@ byId('hh-export').onclick = () => {
 };
 
 byId('open-applications').onclick = () => run(openApplications, byId('open-applications'));
+byId('hh-refresh').onclick = () => run(() => loadHhAutopilotState(true), byId('hh-refresh'));
+
+byId('hh-session-file').onchange = async () => {
+  const file = byId('hh-session-file').files?.[0];
+  if (!file) return;
+  if (file.size > 512 * 1024) {
+    byId('hh-session-feedback').textContent = 'Файл storageState.json слишком велик (максимум 512 КБ).';
+    byId('hh-session-file').value = '';
+    return;
+  }
+  try {
+    byId('hh-session-json').value = await file.text();
+    byId('hh-session-feedback').textContent = 'Файл прочитан. Нажмите «Сохранить сессию hh.ru» для зашифрованной загрузки.';
+  } catch {
+    byId('hh-session-feedback').textContent = 'Не удалось прочитать выбранный файл.';
+  }
+};
+
+byId('hh-session-form').onsubmit = (event) => {
+  event.preventDefault();
+  byId('hh-session-feedback').textContent = '';
+  const raw = byId('hh-session-json').value.trim();
+  if (!raw) {
+    byId('hh-session-feedback').textContent = 'Выберите файл storageState.json или вставьте JSON с cookies.';
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    byId('hh-session-feedback').textContent = 'Некорректный JSON в storageState.';
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cookies) || parsed.cookies.length === 0) {
+    byId('hh-session-feedback').textContent = 'В storageState должен быть непустой массив cookies.';
+    return;
+  }
+  run(async () => {
+    await api(hhPath + '/session', 'PUT', { storageState: parsed });
+    byId('hh-session-json').value = '';
+    byId('hh-session-file').value = '';
+    byId('hh-session-feedback').textContent = 'Сессия hh.ru зашифрована (AES-256-GCM) и сохранена.';
+    await loadHhAutopilotState(true);
+  }, event.submitter || byId('hh-session-save'));
+};
+
+byId('hh-session-delete').onclick = () => run(async () => {
+  await api(hhPath + '/session', 'DELETE');
+  byId('hh-session-json').value = '';
+  byId('hh-session-file').value = '';
+  byId('hh-session-feedback').textContent = 'Сессия hh.ru отключена и удалена с сервера.';
+  await loadHhAutopilotState(true);
+}, byId('hh-session-delete'));
+
+byId('hh-autopilot-settings-form').onsubmit = (event) => {
+  event.preventDefault();
+  byId('hh-settings-status').textContent = '';
+  const salaryRaw = byId('hh-desired-salary').value.trim();
+  const desiredSalary = salaryRaw === '' ? null : Number(salaryRaw);
+  if (desiredSalary !== null && (!Number.isInteger(desiredSalary) || desiredSalary < 0 || desiredSalary > 100_000_000)) {
+    byId('hh-settings-status').textContent = 'Укажите корректную желаемую зарплату (целое число от 0 до 100 000 000).';
+    return;
+  }
+  const dailyApplyLimit = Number(byId('hh-daily-apply-limit').value);
+  const dailyChatReplyLimit = Number(byId('hh-daily-chat-limit').value);
+  const dailyResumeLimit = Number(byId('hh-daily-resume-limit').value);
+  if (!Number.isInteger(dailyApplyLimit) || dailyApplyLimit < 1 || dailyApplyLimit > 100
+    || !Number.isInteger(dailyChatReplyLimit) || dailyChatReplyLimit < 1 || dailyChatReplyLimit > 100
+    || !Number.isInteger(dailyResumeLimit) || dailyResumeLimit < 1 || dailyResumeLimit > 20) {
+    byId('hh-settings-status').textContent = 'Проверьте дневные лимиты (отклики 1–100, чаты 1–100, резюме 1–20).';
+    return;
+  }
+  const excludedTerms = byId('hh-excluded-terms').value
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 50);
+
+  run(async () => {
+    await api(hhPath + '/settings', 'PUT', {
+      autopilotEnabled: byId('hh-autopilot-enabled').checked,
+      targetRole: byId('hh-target-role').value.trim(),
+      searchQuery: byId('hh-search-query').value.trim(),
+      desiredSalary,
+      profileText: byId('hh-profile-text').value.trim(),
+      excludedTerms,
+      dailyApplyLimit,
+      dailyChatReplyLimit,
+      dailyResumeLimit,
+    });
+    byId('hh-settings-status').textContent = 'Настройки автопилота и дневные лимиты сохранены.';
+    await loadHhAutopilotState(false);
+  }, event.submitter || byId('hh-settings-save'));
+};
+
+for (const [buttonId, jobType] of [
+  ['hh-run-full-cycle', 'full_cycle'],
+  ['hh-run-resume', 'resume_sync'],
+  ['hh-run-apply', 'vacancy_apply'],
+  ['hh-run-chat', 'chat_reply'],
+]) {
+  byId(buttonId).onclick = () => run(async () => {
+    await api(hhPath + '/run', 'POST', { jobType });
+    await loadHhAutopilotState(true);
+  }, byId(buttonId));
+}
+
+byId('hh-stop').onclick = () => run(async () => {
+  await api(hhPath + '/stop', 'POST');
+  await loadHhAutopilotState(true);
+}, byId('hh-stop'));
+
+byId('hh-resume-after-action').onclick = () => run(async () => {
+  await api(hhPath + '/resume', 'POST');
+  await loadHhAutopilotState(true);
+}, byId('hh-resume-after-action'));
 byId('applications-back').onclick = () => { view('history'); notice(); };
 byId('application-detail-back').onclick = () => run(openApplicationDemo, byId('application-detail-back'));
 byId('open-application-demo').onclick = () => {
@@ -1524,6 +2211,7 @@ async function openInitialSection() {
   else if (section === 'practice') await openCabinetPractice();
   else if (section === 'settings') await loadSettings();
   else if (section === 'documents') await loadDocuments();
+  else if (section === 'applications') await openApplications();
   else if (section === 'billing') await openBilling();
   else await runHistory();
 }

@@ -54,7 +54,7 @@ describe('Linux release publication', () => {
     expect(home.body).toContain('id="cookie-banner"');
     expect(home.body).toContain('id="cookie-banner-accept"');
     expect(home.body).toContain('/assets/mascot.webp');
-    expect(home.body).toContain('/assets/focus-0.webp');
+    expect(home.body).toContain('id="demo-overlay"');
     expect(home.body).not.toContain('href="/downloads/');
     expect(home.body).not.toContain('not-accepted.invalid');
     expect(home.body).not.toContain('₽');

@@ -19,6 +19,7 @@ import { startProbes, startTransportProbes } from './engine/probes.js';
 import { Outbox } from './engine/outbox.js';
 import { FakeSpeech } from './providers/speech-fake.js';
 import type { NexaraKeyPoolSummary } from './providers/nexara-key-pool.js';
+import { createOpenRouterBalanceMonitor } from './providers/openrouter-balance.js';
 import { createProviders } from './providers/registry.js';
 import { createMetrics } from './metrics.js';
 import { createSpeechConnections } from './providers/speech-connections.js';
@@ -136,17 +137,27 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
     ...nativeAudioHandlers(engine, verifier),
     ...nativeSummaryHandlers({ core, runtimeUsage, verifier, text: providers.text, shutdown: nativeShutdown.signal }),
   }, Boolean(transport));
+  const openRouterKey = env.PROVIDER_OPENROUTER_KEY?.trim();
+  const openrouterBalance = openRouterKey
+    ? createOpenRouterBalanceMonitor({
+        apiKey: openRouterKey,
+        baseUrl: env.PROVIDER_OPENROUTER_URL?.trim() || undefined,
+        log,
+      })
+    : undefined;
   const http = createHttpServer({
     ...(commercial ? { ready: () => ensureMode(true).then(() => true, () => false) } : {}),
     health: () => ({ ok: true, meetings: engine.activeMeetings().length, core: tracked.state(), outbox: outbox.size() }),
-    metrics: () => {
+    metrics: async () => {
       const nexaraKeys = 'keyPoolSummary' in speech && typeof speech.keyPoolSummary === 'function'
         ? speech.keyPoolSummary()
         : undefined;
+      const openrouter = openrouterBalance ? await openrouterBalance.read() : undefined;
       return {
         ...metrics.read({ meetings: engine.activeMeetings().length, lanes: engine.activeLanes(), outbox: outbox.size() }),
         speechConnections: speechConnections.read(),
         ...(nexaraKeys ? { nexaraKeys } : {}),
+        ...(openrouter ? { openrouter } : {}),
       };
     },
   });
@@ -169,6 +180,7 @@ export function buildNode(a: { core: CoreApi; env: NodeJS.ProcessEnv; log: Logge
     stop(): Promise<void> {
       return (stopping ??= (async () => {
         nativeShutdown.abort();
+        openrouterBalance?.stop();
         probes?.stop();
         await verifier.stop();
         const finishProbes = stopTransportProbes?.();

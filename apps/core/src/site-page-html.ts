@@ -71,9 +71,17 @@ const demo = `<section class="demo" aria-label="Интерактивный пр�
   </div>
   <header class="demo-head">
     <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-    <span class="demo-title">Интервью · Senior Backend Engineer</span>
-    <span class="pill"><i class="dot"></i>Демо без записи</span>
+    <span class="demo-title" id="demo-title">Интервью · Алгоритмы и System Design</span>
+    <div class="demo-head-meta">
+      <span class="pill demo-live-pill" id="demo-live-status" data-status="unknown"><i class="dot"></i><span>API: проверяем…</span></span>
+      <span class="pill demo-sim-pill">Локальная демо-симуляция · статус API живой</span>
+    </div>
   </header>
+  <div class="demo-tabs" role="tablist" aria-label="Сценарии демонстрации GhostTalk">
+    <button type="button" class="demo-tab" role="tab" id="tab-scenario-0" data-scenario="0" aria-selected="true">01 · Алгоритмы и System Design</button>
+    <button type="button" class="demo-tab" role="tab" id="tab-scenario-1" data-scenario="1" aria-selected="false">02 · Интервью + RAG по файлам</button>
+    <button type="button" class="demo-tab" role="tab" id="tab-scenario-2" data-scenario="2" aria-selected="false">03 · Экран · SQL и багфикс</button>
+  </div>
   <div class="call-grid" id="call-grid">
     <div class="caller">
       <img class="video" src="/assets/interviewer.webp" width="1337" height="1177" alt="Собеседник в демонстрационном звонке">
@@ -81,32 +89,88 @@ const demo = `<section class="demo" aria-label="Интерактивный пр�
       <span class="who">Алексей · Интервьюер</span>
       <span class="speaking">${icon('waveform')}<span>Говорит</span></span>
     </div>
-    <div class="shared">
+    <div class="shared" id="demo-shared" data-stealth="hidden">
       <div class="code" aria-hidden="true">
-        <span>// System Design: Sharded PostgreSQL Cluster</span>
-        <pre><b>CREATE TABLE</b> outbox (
-  id uuid <b>PRIMARY KEY</b>,
-  tenant_id bigint <b>NOT NULL</b>,
-  event_type text <b>NOT NULL</b>,
+        <span id="demo-bg-title">// System Design: Sharded PostgreSQL Cluster</span>
+        <pre id="demo-bg-pre">CREATE TABLE outbox (
+  id uuid PRIMARY KEY,
+  tenant_id bigint NOT NULL,
+  event_type text NOT NULL,
   payload jsonb,
-  created_at timestamptz <b>DEFAULT</b> now()
+  created_at timestamptz DEFAULT now()
 );
 
-<b>CREATE INDEX</b> outbox_tenant_idx
-  <b>ON</b> outbox (tenant_id, created_at);</pre>
+CREATE INDEX outbox_tenant_idx
+  ON outbox (tenant_id, created_at);</pre>
       </div>
-      <button type="button" class="app-shot" aria-label="Увеличить окно приложения GhostTalk" aria-haspopup="dialog">
-        <img src="/assets/focus-0.webp" width="1168" height="888" alt="Режим «Фокус» в GhostTalk: вопрос про PostgreSQL, короткий и полный ответы, поле для своего вопроса">
-        <span class="zoom">${icon('arrows-maximize')}</span>
-      </button>
-      <div class="demo-caption">GhostTalk · Режим «Фокус»</div>
+      <div class="demo-overlay" id="demo-overlay" data-opacity="100" data-stealth="hidden" data-rag="on" data-model="fast" aria-label="Интерактивный оверлей GhostTalk">
+        <div class="overlay-bar">
+          <div class="overlay-brand">
+            <span class="overlay-name">GhostTalk · Фокус</span>
+            <span class="overlay-stealth-badge" id="demo-stealth-badge">Скрыт от захвата · X11</span>
+          </div>
+          <div class="overlay-playback">
+            <button type="button" class="chip" id="demo-pause" aria-pressed="false">Пауза</button>
+            <button type="button" class="chip" id="demo-instant">Сразу ответ</button>
+            <button type="button" class="chip" id="demo-replay">${icon('refresh')}<span>Повторить</span></button>
+          </div>
+        </div>
+        <div class="overlay-modes">
+          <div class="mode-group">
+            <button type="button" class="chip mode-chip" id="demo-stealth" aria-pressed="true" title="Переключить режим скрытия окна от захвата экрана">${icon('device-desktop-off')}<span>Скрыт от захвата</span></button>
+            <div class="segmented" role="group" aria-label="Прозрачность оверлея">
+              <button type="button" class="chip opacity-btn" data-opacity-val="100" aria-pressed="true">100%</button>
+              <button type="button" class="chip opacity-btn" data-opacity-val="75" aria-pressed="false">75%</button>
+              <button type="button" class="chip opacity-btn" data-opacity-val="50" aria-pressed="false">50%</button>
+            </div>
+          </div>
+          <div class="mode-group">
+            <div class="segmented" role="group" aria-label="Режим модели">
+              <button type="button" class="chip model-btn" data-model-val="fast" aria-pressed="true">Быстрая</button>
+              <button type="button" class="chip model-btn" data-model-val="accurate" aria-pressed="false">Точная</button>
+            </div>
+            <span class="latency-pill" id="demo-model-latency" aria-live="polite">TTFT ~480 мс · итог ~600 мс</span>
+          </div>
+          <div class="mode-group">
+            <button type="button" class="chip mode-chip" id="demo-rag-toggle" aria-pressed="true">${icon('file-type-pdf')}<span>RAG по файлам: Вкл</span></button>
+            <span class="rag-latency" id="demo-rag-latency" data-rag-state="on">+120 мс · Минимальное влияние</span>
+          </div>
+        </div>
+        <div class="overlay-transcript" aria-live="polite">
+          <div class="tr-row tr-interviewer"><span class="tr-tag">01 · Собеседник</span><p id="demo-tr-interviewer">Как сохранить согласованность и оценить риск коллизий ключей при шардировании PostgreSQL?</p></div>
+          <div class="tr-row tr-user"><span class="tr-tag">02 · Вы</span><p id="demo-tr-user">Нужен детерминированный ключ шардирования и транзакционный Outbox…</p></div>
+        </div>
+        <div class="overlay-rag-box" id="demo-rag-box">
+          <div class="rag-files" aria-label="Подключённые файлы контекста">
+            <span class="rag-file" data-file="резюме.pdf">резюме.pdf</span>
+            <span class="rag-file" data-file="кейсы.docx">кейсы.docx</span>
+            <span class="rag-file" data-file="проекты.md">проекты.md</span>
+          </div>
+          <p class="rag-snippet" id="demo-rag-snippet">кейсы.docx §2 · Подключён контекст проекта для конкретных цифр и примеров.</p>
+        </div>
+        <div class="overlay-answer" id="demo-answer">
+          <div class="answer-head">
+            <span class="answer-label">Подсказка GhostTalk</span>
+            <span class="stream-state" id="demo-stream-state" data-state="done"><i class="dot"></i><span>Готово</span></span>
+          </div>
+          <div class="answer-body" id="demo-answer-body" aria-live="polite">
+            <p>Используйте транзакционный Outbox в рамках одного шарда по ключу tenant_id и идемпотентную обработку событий на стороне консьюмера.</p>
+          </div>
+        </div>
+        <div class="overlay-actions" role="group" aria-label="Быстрые действия">
+          <button type="button" class="chip action-btn" data-action="short" aria-pressed="false">Короче</button>
+          <button type="button" class="chip action-btn" data-action="detailed" aria-pressed="true">Подробнее</button>
+          <button type="button" class="chip action-btn" data-action="code" aria-pressed="false">Пример кода</button>
+          <button type="button" class="chip action-btn" data-action="simple" aria-pressed="false">Объясни проще</button>
+        </div>
+      </div>
     </div>
   </div>
   <div id="call-ended" class="call-ended" hidden><p>Демонстрация завершена</p><button type="button" class="btn primary" id="restart">${icon('player-play')}Начать заново</button></div>
   <div class="demo-controls" id="demo-controls">
-    <div class="example-pager"><button class="tool" type="button" id="previous-example" aria-label="Предыдущий пример">${icon('arrow-left')}</button>
-      <span id="example-count" aria-live="polite">Вопрос 1 из 3</span>
-      <button class="tool" type="button" id="next-example" aria-label="Следующий пример">${icon('arrow-right')}</button></div>
+    <div class="example-pager"><button class="tool" type="button" id="previous-example" aria-label="Предыдущий сценарий">${icon('arrow-left')}</button>
+      <span id="example-count" aria-live="polite">Сценарий 1 из 3</span>
+      <button class="tool" type="button" id="next-example" aria-label="Следующий сценарий">${icon('arrow-right')}</button></div>
     <div class="call-tools">
       <button type="button" class="tool toggle" id="demo-mic" aria-label="Голос собеседника в примере" aria-pressed="true" title="Показать или скрыть активность голоса">${icon('microphone')}${icon('microphone-off')}</button>
       <button type="button" class="tool toggle" id="demo-video" aria-label="Видео в примере" aria-pressed="true" title="Показать или скрыть видео">${icon('video')}${icon('video-off')}</button>
@@ -115,11 +179,6 @@ const demo = `<section class="demo" aria-label="Интерактивный пр�
     </div>
     <span class="device-note">Камера и микрофон не используются</span>
   </div>
-  <dialog id="zoom-dialog" aria-label="Окно GhostTalk">
-    <header><strong>GhostTalk · Фокус</strong><button type="button" class="tool" id="close-zoom" autofocus aria-label="Закрыть">${icon('x')}</button></header>
-    <img width="1168" height="888" alt="Пример ответа GhostTalk на вопрос собеседника">
-    <button type="button" id="zoom-next" class="btn secondary">Следующий вопрос ${icon('arrow-right')}</button>
-  </dialog>
 </section>`;
 
 const features = `<section class="wide section features" id="features">
@@ -139,7 +198,7 @@ const features = `<section class="wide section features" id="features">
     <article class="panel feature"><span class="tag">Материалы</span>
       <h3>Ответы по вашим файлам</h3>
       <p>Добавьте резюме и заметки о проектах. GhostTalk найдёт фрагменты, которые помогут ответить на вопрос.</p>
-      <div class="file-list"><span>резюме.pdf</span><span>проекты.md</span></div>
+      <div class="file-list"><span>резюме.pdf</span><span>кейсы.docx</span><span>проекты.md</span></div>
     </article>
     <article class="panel feature"><span class="tag">Разбор</span>
       <h3>Обратная связь с примерами</h3>

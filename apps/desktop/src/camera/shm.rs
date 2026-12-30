@@ -12,10 +12,17 @@ pub const SHM_PIXEL_FORMAT_NV12: u32 = 1;
 /// - 12..16: height
 /// - 16..20: fps
 /// - 20..24: pixel_format (`1` = NV12)
-/// - 24..32: frame_seq (`u64`)
+/// - 24..32: frame_seq (`u64` seqlock: odd = write in progress, even = stable frame)
 /// - 32..36: payload_len (`u32`)
 /// - 36..40: reserved (`0`)
 pub const SHM_HEADER_LEN: usize = 40;
+pub const SHM_FRAME_SEQ_OFFSET: usize = 24;
+
+/// Advances an even seqlock counter into `(in_progress_odd, committed_even)`.
+pub fn next_seqlock_pair(current_even: u64) -> (u64, u64) {
+    let base = current_even & !1u64;
+    (base.wrapping_add(1), base.wrapping_add(2))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShmFrameHeader {
@@ -124,6 +131,9 @@ mod tests {
         assert_eq!(&raw[0..4], &SHM_MAGIC.to_le_bytes());
         assert_eq!(ShmFrameHeader::decode(&raw).expect("valid header"), header);
         assert_eq!(total_shm_size(1280, 720), SHM_HEADER_LEN + payload_len as usize);
+        assert_eq!(next_seqlock_pair(0), (1, 2));
+        assert_eq!(next_seqlock_pair(2), (3, 4));
+        assert_eq!(next_seqlock_pair(5), (5, 6));
     }
 
     #[test]

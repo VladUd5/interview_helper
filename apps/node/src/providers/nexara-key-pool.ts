@@ -7,6 +7,8 @@ const DEFAULT_MAX_STREAMS_PER_KEY = 8;
 const DEFAULT_COOLDOWN_MS = 30_000;
 const DEFAULT_RELOAD_INTERVAL_MS = 2_000;
 const DEFAULT_BUDGET_MINUTES = 120;
+const DEFAULT_REALTIME_RATE_PER_SEC = 0.01;
+const DEFAULT_MIN_REMAINING_RUB = 1;
 const DEFAULT_REALTIME_RATE_MULTIPLIER = 5 / 3; // Realtime streaming costs 0.010 RUB/s vs 0.006 RUB/s batch rate in /view_account
 const DEFAULT_BILLING_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const HARD_MIN_BILLING_SYNC_INTERVAL_MS = 60 * 60 * 1000;
@@ -65,6 +67,7 @@ export interface NexaraKeyPoolOptions {
   reloadIntervalMs?: number;
   defaultBudgetMinutes?: number;
   realtimeRatePerSec?: number;
+  minRemainingRub?: number;
   stateFile?: string;
   billingSyncEnabled?: boolean;
   billingSyncIntervalMs?: number;
@@ -81,6 +84,7 @@ interface PersistedKeyState {
   usedMs: number;
   remainingMs: number;
   lastCalibratedAt?: number;
+  calibratedRatePerSec?: number;
   nextCalibrationAt?: number;
   lastUsedAt?: number;
   dead?: boolean;
@@ -102,6 +106,7 @@ interface KeyEntry {
   usedMs: number;
   remainingMs: number;
   lastCalibratedAt?: number;
+  calibratedRatePerSec?: number;
   nextCalibrationAt?: number;
   lastUsedAt?: number;
   calibrating: boolean;
@@ -330,6 +335,8 @@ export class NexaraKeyPool {
   private readonly reloadIntervalMs: number;
   private readonly defaultBudgetMs: number;
   private readonly realtimeRatePerSec: number | undefined;
+  private readonly minRemainingRub: number;
+  private readonly minRemainingMs: number;
   private readonly stateFile: string | undefined;
   private readonly billingSyncEnabled: boolean;
   private readonly billingSyncIntervalMs: number;
@@ -359,11 +366,17 @@ export class NexaraKeyPool {
     if (opts.realtimeRatePerSec !== undefined && (!Number.isFinite(opts.realtimeRatePerSec) || opts.realtimeRatePerSec <= 0)) {
       throw new RangeError('realtimeRatePerSec must be a positive number');
     }
+    const minRub = opts.minRemainingRub ?? DEFAULT_MIN_REMAINING_RUB;
+    if (!Number.isFinite(minRub) || minRub < 0) {
+      throw new RangeError('minRemainingRub must be a non-negative number');
+    }
     this.maxStreamsPerKey = opts.maxStreamsPerKey ?? DEFAULT_MAX_STREAMS_PER_KEY;
     this.cooldownMs = opts.cooldownMs ?? DEFAULT_COOLDOWN_MS;
     this.reloadIntervalMs = opts.reloadIntervalMs ?? DEFAULT_RELOAD_INTERVAL_MS;
     this.defaultBudgetMs = Math.round(budgetMin * 60_000);
     this.realtimeRatePerSec = opts.realtimeRatePerSec;
+    this.minRemainingRub = minRub;
+    this.minRemainingMs = this.computeMinRemainingMs(this.realtimeRatePerSec ?? DEFAULT_REALTIME_RATE_PER_SEC);
     this.stateFile = opts.stateFile?.trim() || undefined;
     this.billingSyncEnabled = opts.billingSyncEnabled ?? false;
     const minInterval = opts.minBillingSyncIntervalMs ?? HARD_MIN_BILLING_SYNC_INTERVAL_MS;
@@ -521,6 +534,7 @@ export class NexaraKeyPool {
         entry.usedMs += delta;
         entry.remainingMs = Math.max(0, entry.remainingMs - delta);
         entry.lastUsedAt = this.now();
+        this.enforceMinBalance(entry);
         this.saveState();
         this.maybeCalibrateKey(entry);
       },
@@ -628,12 +642,9 @@ export class NexaraKeyPool {
           const spentDuringCalibration = Math.max(0, entry.usedMs - usedMsAtStart);
           entry.remainingMs = Math.max(0, apiRemainingMs - spentDuringCalibration);
           entry.lastCalibratedAt = this.now();
+          entry.calibratedRatePerSec = effectiveRate;
           entry.nextCalibrationAt = undefined;
-          if (entry.remainingMs === 0) {
-            entry.status = 'dead';
-            entry.cooldownUntil = 0;
-            entry.deadReason = 'insufficient_balance';
-          }
+          this.enforceMinBalance(entry, effectiveRate);
           this.saveState();
         }
       } catch (error) {
@@ -762,6 +773,7 @@ export class NexaraKeyPool {
     const desired = new Set(combined.map((e) => e.key));
     const nextMap = new Map<string, KeyEntry>();
 
+    let stateChanged = false;
     for (const item of combined) {
       const existing = this.entries.get(item.key);
       if (existing) {
@@ -773,11 +785,14 @@ export class NexaraKeyPool {
           existing.deadReason = undefined;
           existing.cooldownUntil = 0;
         }
+        if (existing.activated && this.enforceMinBalance(existing)) {
+          stateChanged = true;
+        }
         nextMap.set(item.key, existing);
       } else {
         const keyId = nexaraKeyId(item.key);
         const persisted = this.persistedByKeyId.get(keyId);
-        nextMap.set(item.key, {
+        const entry: KeyEntry = {
           key: item.key,
           keyId,
           ...(item.email ? { email: item.email } : {}),
@@ -793,7 +808,11 @@ export class NexaraKeyPool {
           ...(persisted?.deadReason !== undefined ? { deadReason: persisted.deadReason } : {}),
           cooldownUntil: 0,
           removed: false,
-        });
+        };
+        if (entry.activated && this.enforceMinBalance(entry)) {
+          stateChanged = true;
+        }
+        nextMap.set(item.key, entry);
       }
     }
 
@@ -810,5 +829,32 @@ export class NexaraKeyPool {
     for (const [key, entry] of nextMap) {
       this.entries.set(key, entry);
     }
+    if (stateChanged) {
+      this.saveState();
+    }
+  }
+
+  private computeMinRemainingMs(effectiveRatePerSec: number): number {
+    if (this.minRemainingRub <= 0) return 0;
+    return Math.round((this.minRemainingRub / effectiveRatePerSec) * 1000);
+  }
+
+  private enforceMinBalance(entry: KeyEntry, effectiveRatePerSec?: number): boolean {
+    if (entry.status === 'dead') return false;
+    const rate = effectiveRatePerSec ?? entry.calibratedRatePerSec;
+    const thresholdMs = rate !== undefined && Number.isFinite(rate) && rate > 0
+      ? this.computeMinRemainingMs(rate)
+      : this.minRemainingMs;
+    if ((this.minRemainingRub > 0 && entry.remainingMs < thresholdMs) || entry.remainingMs === 0) {
+      entry.status = 'dead';
+      entry.cooldownUntil = 0;
+      entry.deadReason = entry.remainingMs === 0 ? 'insufficient_balance' : 'below_min_balance';
+      this.log.warn(
+        { keyId: entry.keyId, reason: entry.deadReason, remainingMs: entry.remainingMs, minRemainingMs: thresholdMs },
+        'nexara api key marked dead due to low balance',
+      );
+      return true;
+    }
+    return false;
   }
 }

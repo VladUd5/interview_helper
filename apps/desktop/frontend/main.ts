@@ -1,4 +1,5 @@
 import { DEFAULT_APPEARANCE, normalizeAppearance, normalizeVisibility } from "./appearance.js";
+import { renderFormattedAnswer } from "./answer-format.js";
 import { createCameraController, type CameraUiBinding } from "./camera-ui.js";
 import { bindFocusGuide, closeActiveFocusGuide, maybeAutoOpenFocusGuide } from "./guide.js";
 import { copySelected, protectionReport, speak } from "./onboarding.js";
@@ -418,122 +419,8 @@ function setAlwaysOnTop(enabled: boolean): void {
   void core.invoke("set_always_on_top", { enabled }).catch(() => undefined);
 }
 
-function appendInlineMarkdown(target: HTMLElement, text: string): void {
-  const tokenRe = /\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*/g;
-  let last = 0;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > last) target.append(document.createTextNode(text.slice(last, match.index)));
-    if (match[1] !== undefined) {
-      const el = document.createElement("strong");
-      el.textContent = match[1];
-      target.append(el);
-    } else if (match[2] !== undefined) {
-      const el = document.createElement("code");
-      el.textContent = match[2];
-      target.append(el);
-    } else if (match[3] !== undefined) {
-      const el = document.createElement("em");
-      el.textContent = match[3];
-      target.append(el);
-    }
-    last = tokenRe.lastIndex;
-  }
-  if (last < text.length) target.append(document.createTextNode(text.slice(last)));
-}
-
-function parseMarkdownTableRow(line: string): string[] | null {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) return null;
-  const cells = trimmed.slice(1, -1).split("|").map(cell => cell.trim());
-  return cells.length >= 2 ? cells : null;
-}
-
-function isMarkdownTableSeparator(line: string): boolean {
-  const cells = parseMarkdownTableRow(line);
-  return Boolean(cells && cells.every(cell => /^:?-{2,}:?$/.test(cell)));
-}
-
 function renderFormattedSummary(container: HTMLElement, text: string): void {
-  container.replaceChildren();
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  let list: HTMLUListElement | HTMLOListElement | null = null;
-  let listTag: "ul" | "ol" | null = null;
-  const closeList = () => { list = null; listTag = null; };
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!.trim();
-    if (!line) {
-      closeList();
-      continue;
-    }
-    const headerCells = parseMarkdownTableRow(line);
-    if (headerCells && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]!)) {
-      closeList();
-      const table = document.createElement("table");
-      const thead = document.createElement("thead");
-      const headRow = document.createElement("tr");
-      for (const cell of headerCells) {
-        const th = document.createElement("th");
-        appendInlineMarkdown(th, cell);
-        headRow.append(th);
-      }
-      thead.append(headRow);
-      table.append(thead);
-      const tbody = document.createElement("tbody");
-      i += 2;
-      while (i < lines.length) {
-        const rowCells = parseMarkdownTableRow(lines[i]!);
-        if (!rowCells) { i -= 1; break; }
-        const tr = document.createElement("tr");
-        for (const cell of rowCells) {
-          const td = document.createElement("td");
-          appendInlineMarkdown(td, cell);
-          tr.append(td);
-        }
-        tbody.append(tr);
-        i += 1;
-      }
-      table.append(tbody);
-      container.append(table);
-      continue;
-    }
-    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
-    if (headingMatch) {
-      closeList();
-      const h = document.createElement("h3");
-      appendInlineMarkdown(h, headingMatch[1]!);
-      container.append(h);
-      continue;
-    }
-    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
-    if (bulletMatch) {
-      if (listTag !== "ul") {
-        list = document.createElement("ul");
-        listTag = "ul";
-        container.append(list);
-      }
-      const li = document.createElement("li");
-      appendInlineMarkdown(li, bulletMatch[1]!);
-      list!.append(li);
-      continue;
-    }
-    const orderedMatch = line.match(/^\d+[.)]\s+(.+)$/);
-    if (orderedMatch) {
-      if (listTag !== "ol") {
-        list = document.createElement("ol");
-        listTag = "ol";
-        container.append(list);
-      }
-      const li = document.createElement("li");
-      appendInlineMarkdown(li, orderedMatch[1]!);
-      list!.append(li);
-      continue;
-    }
-    closeList();
-    const p = document.createElement("p");
-    appendInlineMarkdown(p, line);
-    container.append(p);
-  }
+  renderFormattedAnswer(container, text);
 }
 
 function readFocusPreferences() {
@@ -1591,9 +1478,9 @@ function drawPreviousTurn(item: PreviousTurn): void {
   detail.replaceChildren(heading);
   detail.dataset.turnId = item.turnId;
   if (item.answer && !item.sections.some(section => Boolean(section.text))) {
-    const plain = document.createElement("p");
+    const plain = document.createElement("div");
     plain.className = "answer";
-    plain.textContent = item.answer;
+    renderFormattedAnswer(plain, item.answer);
     detail.append(plain);
   }
   for (const name of ["short", "detail"] as const) {
@@ -1604,9 +1491,9 @@ function drawPreviousTurn(item: PreviousTurn): void {
     block.dataset.section = name;
     const label = document.createElement("h3");
     label.textContent = name === "short" ? "Короткий ответ" : "Полный ответ";
-    const body = document.createElement("p");
+    const body = document.createElement("div");
     body.className = "answer";
-    body.textContent = section.text;
+    renderFormattedAnswer(body, section.text);
     block.append(label, body);
     const outcome = section.outcome && partialAnswer[section.outcome];
     if (outcome) {
@@ -4246,9 +4133,9 @@ function renderHistoryAnswer(container: HTMLElement, item: TimelineEvent | undef
     block.dataset.historySection = section.section;
     const heading = document.createElement("h3");
     heading.textContent = headings[section.section];
-    const answer = document.createElement("p");
+    const answer = document.createElement("div");
     answer.className = "answer";
-    answer.textContent = section.text;
+    renderFormattedAnswer(answer, section.text);
     block.append(heading, answer);
     const partial = section.outcome && partialAnswer[section.outcome];
     if (partial) historyNote(block, partial);

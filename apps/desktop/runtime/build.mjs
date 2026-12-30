@@ -1,6 +1,6 @@
 import { validateCoreOrigin } from '../../../tools/release/core-origin.mjs';
 import { build } from 'esbuild';
-import { mkdir, copyFile, chmod, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, copyFile, chmod, realpath, writeFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,3 +43,16 @@ await copyFile(path.join(root, 'proto/assistant/v1/meeting.proto'), path.join(bu
 const executable = path.join(bundle, process.platform === 'win32' ? 'node.exe' : 'node');
 await copyFile(await realpath(process.execPath), executable);
 if (process.platform !== 'win32') await chmod(executable, 0o755);
+
+// Ensure offline KaTeX JS, CSS, and fonts are always bundled in web-build alongside frontend assets.
+const webBuild = path.resolve(runtime, '../web-build');
+const katexDist = path.join(root, 'node_modules/katex/dist');
+await mkdir(path.join(webBuild, 'fonts'), { recursive: true });
+await copyFile(path.join(katexDist, 'katex.min.js'), path.join(webBuild, 'katex.min.js'));
+await copyFile(path.join(katexDist, 'katex.min.css'), path.join(webBuild, 'katex.min.css'));
+const katexFonts = await readdir(path.join(katexDist, 'fonts'));
+await Promise.all(
+  katexFonts
+    .filter((file) => file.endsWith('.woff2'))
+    .map((file) => copyFile(path.join(katexDist, 'fonts', file), path.join(webBuild, 'fonts', file))),
+);

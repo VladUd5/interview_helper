@@ -523,4 +523,164 @@ describe('NexaraKeyPool', () => {
     expect(loginAttempts).toBe(2);
     pool.shutdown();
   });
+
+  it('retires key as dead on recordUsage when remaining balance drops below minRemainingRub (< 1 RUB = 100s at 0.01 RUB/s)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexara-minrub-usage-'));
+    tempDirs.push(dir);
+    const stateFile = path.join(dir, 'usage.json');
+
+    const pool = new NexaraKeyPool({
+      apiKeys: ['nx-low-1', 'nx-reserve-2'],
+      defaultBudgetMinutes: 3, // 180_000 ms (1.8 RUB)
+      stateFile,
+    });
+
+    const l1 = pool.acquire()!;
+    expect(l1.key).toBe('nx-low-1');
+    // Use 80_000 ms -> remaining 100_000 ms (exactly 1.0 RUB) -> still healthy
+    l1.recordUsage(80_000);
+    expect(pool.summary()).toMatchObject({ deadKeys: 0, healthyKeys: 2 });
+
+    // Use 1_000 ms more -> remaining 99_000 ms (< 100_000 ms = 1 RUB) -> dead
+    l1.recordUsage(1_000);
+    l1.release();
+
+    expect(pool.summary()).toMatchObject({
+      deadKeys: 1,
+      healthyKeys: 1,
+      reserveKeys: 1,
+      activatedRemainingMinutes: 0,
+    });
+
+    // Persisted in usage.json as dead with below_min_balance
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as {
+      keys: Record<string, { dead?: boolean; deadReason?: string; remainingMs: number }>;
+    };
+    expect(persisted.keys[l1.keyId]).toMatchObject({
+      dead: true,
+      deadReason: 'below_min_balance',
+      remainingMs: 99_000,
+    });
+
+    // Next acquire skips retired key and activates reserve key
+    const l2 = pool.acquire()!;
+    expect(l2.key).toBe('nx-reserve-2');
+    l2.release();
+    pool.shutdown();
+  });
+
+  it('retires key as dead on maybeCalibrateKey when calibrated credits are below minRemainingRub', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexara-minrub-cal-'));
+    tempDirs.push(dir);
+    const keysFile = path.join(dir, 'api_keys_nexara');
+    const stateFile = path.join(dir, 'usage.json');
+    fs.writeFileSync(
+      keysFile,
+      [
+        'login:cal@example.com',
+        'password:pw',
+        'api:nx-cal-low',
+        'api:nx-cal-backup',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/auth/jwt/login')) {
+        return new Response(JSON.stringify({ access_token: 'jwt-ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/view_account')) {
+        // 0.85 RUB at batch rate 0.006 -> realtime 0.01 RUB/s -> 85_000 ms < 100_000 ms (1 RUB)
+        return new Response(JSON.stringify({ credits: 0.85, rate: 0.006 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const pool = new NexaraKeyPool({
+      keysFile,
+      stateFile,
+      defaultBudgetMinutes: 120,
+      billingSyncEnabled: true,
+      billingSyncIntervalMs: 60_000,
+      minBillingSyncIntervalMs: 60_000,
+      billingBaseUrl: 'https://api.nexara.test',
+      fetchImpl,
+    });
+
+    const l1 = pool.acquire()!;
+    expect(l1.key).toBe('nx-cal-low');
+    l1.release();
+
+    await vi.waitFor(() => {
+      expect(pool.summary().deadKeys).toBe(1);
+    });
+
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as {
+      keys: Record<string, { dead?: boolean; deadReason?: string }>;
+    };
+    expect(persisted.keys[l1.keyId]).toMatchObject({
+      dead: true,
+      deadReason: 'below_min_balance',
+    });
+
+    const l2 = pool.acquire()!;
+    expect(l2.key).toBe('nx-cal-backup');
+    l2.release();
+    pool.shutdown();
+  });
+
+  it('retires already-activated low-balance keys on startup syncEntries from usage.json', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexara-minrub-sync-'));
+    tempDirs.push(dir);
+    const stateFile = path.join(dir, 'usage.json');
+    const lowKeyId = nexaraKeyId('nx-persisted-low');
+
+    // Simulate legacy usage.json where key had < 1 RUB left (50_000 ms) but was not yet marked dead
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        updatedAt: Date.now(),
+        keys: {
+          [lowKeyId]: {
+            activated: true,
+            usedMs: 7_150_000,
+            remainingMs: 50_000,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const pool = new NexaraKeyPool({
+      apiKeys: ['nx-persisted-low', 'nx-fresh-backup'],
+      stateFile,
+    });
+
+    expect(pool.summary()).toMatchObject({
+      deadKeys: 1,
+      healthyKeys: 1,
+      reserveKeys: 1,
+    });
+
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as {
+      keys: Record<string, { dead?: boolean; deadReason?: string }>;
+    };
+    expect(persisted.keys[lowKeyId]).toMatchObject({
+      dead: true,
+      deadReason: 'below_min_balance',
+    });
+
+    const l1 = pool.acquire()!;
+    expect(l1.key).toBe('nx-fresh-backup');
+    l1.release();
+    pool.shutdown();
+  });
 });

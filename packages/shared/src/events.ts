@@ -24,7 +24,7 @@ export type MeetingEvent = Base & (
   | { type: 'utterance'; lane: Lane; text: string; confidence: number | null; startSec: number; endSec: number; verdict: Verdict | null; questionId?: string }
   | { type: 'request'; turnId: string; kind: RequestKind; text: string; fileKeys: string[]; sourceQuestionId?: string }
   | { type: 'answer'; turnId: string; model: string; fallbackIndex: number; text: string;
-      outcome: AnswerOutcome; marks: AnswerMarks; usage: { in: number; out: number } | null;
+      outcome: AnswerOutcome; marks: AnswerMarks; usage: { in: number; out: number; cost?: number } | null;
       materials?: DesktopMaterialRef[]; materialsStatus?: DesktopMaterialsStatus; sections?: AnswerSection[] }
   | { type: 'service'; kind: 'meeting_open' | 'meeting_close' | 'alive' | 'auto_answer' | 'lane_reconnect'
         | 'provider_error' | 'prep_cancelled' | 'speech_metric'; data: Record<string, string | number | boolean> }
@@ -51,7 +51,7 @@ export const meetingEventSchema = z.discriminatedUnion('type', [
     text: z.string(), fileKeys: z.array(z.string()), sourceQuestionId: z.string().optional() }),
   z.object({ ...base, type: z.literal('answer'), turnId: z.string(), model: z.string(),
     fallbackIndex: z.number(), text: z.string(), outcome: outcomeSchema, marks: marksSchema,
-    usage: z.object({ in: z.number(), out: z.number() }).nullable(),
+    usage: z.object({ in: z.number(), out: z.number(), cost: z.number().nonnegative().optional() }).nullable(),
     materials: z.array(desktopMaterialRefSchema).max(4).optional(),
     sections: z.array(z.object({ section: z.enum(['short', 'detail']), text: z.string(), outcome: outcomeSchema })).max(2).optional(),
     materialsStatus: z.enum(['included', 'no_match', 'unavailable', 'not_requested']).optional() }),

@@ -1,7 +1,12 @@
 import {
   AutoFramer,
+  type CameraBackgroundMode,
+  type CameraEngineMode,
   type CameraEnhancementSettings,
+  type CameraStage1Settings,
+  type CameraStudioPreset,
   DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_CAMERA_STAGE1_SETTINGS,
   DEFAULT_FACE_LANDMARKS,
   DEFAULT_WB_GAINS,
   type FaceLandmarks,
@@ -10,6 +15,7 @@ import {
   estimateFaceLandmarks,
   estimateWhiteBalanceGains,
   normalizeCameraSettings,
+  normalizeCameraStage1Settings,
   transformLandmarksForAutoFrame,
 } from "./camera-face.js";
 import { CameraGpuProcessor, packRgbaFramePacket } from "./camera-shader.js";
@@ -21,7 +27,10 @@ const OUTPUT_HEIGHT = 720;
 const TARGET_FPS = 30;
 const ANALYSIS_WIDTH = 160;
 const ANALYSIS_HEIGHT = 90;
+const PREVIEW_WIDTH = 320;
+const PREVIEW_HEIGHT = 180;
 const MAX_CONSECUTIVE_PUSH_ERRORS = 5;
+const MAX_BG_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export interface CameraDeviceInfo {
   path: string;
@@ -36,10 +45,27 @@ export interface CameraDeviceInfo {
 export type CameraBackend =
   | "v4l2Loopback"
   | "pipeWire"
+  | "obsVirtualCam"
   | "windowsMediaFoundation"
   | "windowsDirectShow"
   | "macOsCmio"
   | "unsupported";
+
+export interface SidecarTelemetry {
+  available: boolean;
+  running: boolean;
+  executionProvider: string;
+  modelsLoaded: {
+    rvm: boolean;
+    faceMesh: boolean;
+  };
+  fps: number;
+  latencyMs: number;
+  framesSent: number;
+  eyeGuard: string;
+  backgroundMode: string;
+  lastError: string | null;
+}
 
 export interface CameraDiagnostics {
   supportedOs: boolean;
@@ -55,13 +81,16 @@ export interface CameraDiagnostics {
   secureBootEnabled: boolean;
   setupHint: string | null;
   pipewireAvailable: boolean;
+  obsAvailable?: boolean;
+  exclusiveCapsOk?: boolean;
+  distroId?: string | null;
 }
 
 export interface CameraBackendStatus {
   running: boolean;
   testPattern: boolean;
   devicePath: string | null;
-  pixelFormat: "yuv420" | "nv12" | null;
+  pixelFormat: "yuv420" | "nv12" | "yuyv" | null;
   width: number;
   height: number;
   fps: number;
@@ -69,6 +98,8 @@ export interface CameraBackendStatus {
   framesDropped: number;
   lastWriteUs: number;
   lastError: string | null;
+  engine?: CameraEngineMode;
+  sidecar?: SidecarTelemetry;
   diagnostics: CameraDiagnostics;
 }
 
@@ -96,6 +127,8 @@ export interface CameraPanelHandle {
 
 interface MountedUi {
   settingsDialog: HTMLDialogElement | null;
+  engineSelect: HTMLSelectElement | null;
+  providerStatusEl: HTMLElement | null;
   inputSelect: HTMLSelectElement;
   refreshBtn: HTMLButtonElement | null;
   vcamStatusEl: HTMLElement | null;
@@ -103,6 +136,16 @@ interface MountedUi {
   previewCanvas: HTMLCanvasElement;
   toggleBtn: HTMLButtonElement;
   testPatternBtn: HTMLButtonElement | null;
+  bgModeSelect: HTMLSelectElement | null;
+  bgBlurRow: HTMLElement | null;
+  bgBlurStrengthSlider: HTMLInputElement | null;
+  bgBlurStrengthOut: HTMLOutputElement | null;
+  bgPresetRow: HTMLElement | null;
+  bgPresetSelect: HTMLSelectElement | null;
+  bgImageRow: HTMLElement | null;
+  bgFileInput: HTMLInputElement | null;
+  bgImageNameEl: HTMLElement | null;
+  bgClearBtn: HTMLButtonElement | null;
   skinSlider: HTMLInputElement | null;
   skinOut: HTMLOutputElement | null;
   lightSlider: HTMLInputElement | null;
@@ -124,23 +167,102 @@ interface MountedUi {
   previewProcessor: CameraGpuProcessor | null;
 }
 
-function readCameraPrefs(): { settings: CameraEnhancementSettings; inputDeviceId: string } {
+function readCameraPrefs(): {
+  settings: CameraEnhancementSettings;
+  stage1: CameraStage1Settings;
+  inputDeviceId: string;
+} {
   try {
     const raw = JSON.parse(localStorage.getItem(CAMERA_PREFS_KEY) ?? "null");
+    const settings = normalizeCameraSettings(raw?.settings);
+    const stage1 = normalizeCameraStage1Settings(raw?.stage1);
+    if (!raw?.stage1 && settings.backgroundBlur) {
+      stage1.backgroundMode = "blur";
+    }
+    settings.backgroundBlur = stage1.backgroundMode === "blur";
     return {
-      settings: normalizeCameraSettings(raw?.settings),
+      settings,
+      stage1,
       inputDeviceId: typeof raw?.inputDeviceId === "string" ? raw.inputDeviceId : "",
     };
   } catch {
-    return { settings: { ...DEFAULT_CAMERA_SETTINGS }, inputDeviceId: "" };
+    return {
+      settings: { ...DEFAULT_CAMERA_SETTINGS },
+      stage1: { ...DEFAULT_CAMERA_STAGE1_SETTINGS },
+      inputDeviceId: "",
+    };
   }
 }
 
-function saveCameraPrefs(settings: CameraEnhancementSettings, inputDeviceId: string): void {
+function saveCameraPrefs(
+  settings: CameraEnhancementSettings,
+  stage1: CameraStage1Settings,
+  inputDeviceId: string,
+): void {
   try {
-    localStorage.setItem(CAMERA_PREFS_KEY, JSON.stringify({ settings, inputDeviceId }));
+    localStorage.setItem(CAMERA_PREFS_KEY, JSON.stringify({ settings, stage1, inputDeviceId }));
   } catch {
     // Ignore storage quota errors in restricted WebViews.
+  }
+}
+
+function formatBackendLabel(backend: CameraBackend): string {
+  switch (backend) {
+    case "v4l2Loopback":
+      return "v4l2loopback";
+    case "pipeWire":
+      return "PipeWire";
+    case "obsVirtualCam":
+      return "OBS VirtualCam";
+    case "windowsMediaFoundation":
+      return "Media Foundation";
+    case "windowsDirectShow":
+      return "DirectShow";
+    case "macOsCmio":
+      return "CMIOExtension";
+    default:
+      return "Не поддерживается";
+  }
+}
+
+function formatPixelFormatLabel(fmt: CameraBackendStatus["pixelFormat"]): string {
+  if (fmt === "yuv420") return "YU12";
+  if (fmt === "nv12") return "NV12";
+  if (fmt === "yuyv") return "YUYV";
+  return "";
+}
+
+function formatProviderLabel(provider: string | undefined): string {
+  switch ((provider ?? "cpu").toLowerCase()) {
+    case "cuda":
+      return "CUDA";
+    case "directml":
+    case "dml":
+      return "DirectML";
+    case "coreml":
+      return "CoreML";
+    case "cpu":
+      return "CPU";
+    default:
+      return (provider ?? "CPU").toUpperCase();
+  }
+}
+
+function describeSidecarEyeGuard(guard: string, enabled: boolean): string {
+  if (!enabled) return "";
+  switch (guard) {
+    case "active":
+      return "Активен · ONNX FaceMesh + коррекция радужки";
+    case "blink":
+      return "Пауза на моргании";
+    case "head-turn":
+      return "Ослаблен при повороте головы";
+    case "occluded":
+      return "Ослаблен при перекрытии лица";
+    case "no-face":
+      return "Поиск лица…";
+    default:
+      return "";
   }
 }
 
@@ -170,11 +292,15 @@ function describeEyeStatus(stats: EyeContactStats): string {
 export function createCameraController(bridge: CameraBridge): CameraController {
   const prefs = readCameraPrefs();
   let settings: CameraEnhancementSettings = prefs.settings;
+  let stage1: CameraStage1Settings = prefs.stage1;
   let selectedInputId = prefs.inputDeviceId;
   let backendStatus: CameraBackendStatus | null = null;
   let lastFeedback = "";
+  let customBgFileName = "";
+  let customBgSource: ImageBitmap | HTMLImageElement | null = null;
 
   let active = false;
+  let sidecarActive = false;
   let starting = false;
   let settingUp = false;
   let runGeneration = 0;
@@ -186,11 +312,18 @@ export function createCameraController(bridge: CameraBridge): CameraController {
   let previewEyeCanvas: HTMLCanvasElement | null = null;
   let previewEyeCtx: CanvasRenderingContext2D | null = null;
   let previewEyeImage: ImageData | null = null;
+  let sidecarPreviewCanvas: HTMLCanvasElement | null = null;
+  let sidecarPreviewCtx: CanvasRenderingContext2D | null = null;
+  let sidecarPreviewImage: ImageData | null = null;
   let analysisCanvas: HTMLCanvasElement | null = null;
   let analysisCtx: CanvasRenderingContext2D | null = null;
   let packetBuffer: Uint8Array | null = null;
   let rafId = 0;
   let fallbackTimerId = 0;
+  let sidecarPreviewTimerId = 0;
+  let sidecarStatusTimerId = 0;
+  let configureDebounceTimerId = 0;
+  let fetchingSidecarPreview = false;
   let pushingFrame = false;
   let consecutivePushErrors = 0;
   let lastFrameAt = 0;
@@ -203,6 +336,47 @@ export function createCameraController(bridge: CameraBridge): CameraController {
   const eyeContact = new EyeContactController();
 
   let ui: MountedUi | null = null;
+
+  function buildSidecarPayload(): Record<string, unknown> {
+    return {
+      skin: settings.skin,
+      light: settings.light,
+      autoFraming: settings.autoFraming,
+      eyeContact: settings.eyeContact,
+      backgroundMode: stage1.backgroundMode,
+      backgroundBlurStrength: stage1.backgroundBlurStrength,
+      backgroundPreset: stage1.backgroundPreset,
+      preferredProvider: stage1.preferredProvider,
+    };
+  }
+
+  function scheduleSidecarConfigure(): void {
+    if (!sidecarActive) return;
+    if (configureDebounceTimerId) {
+      window.clearTimeout(configureDebounceTimerId);
+    }
+    configureDebounceTimerId = window.setTimeout(() => {
+      configureDebounceTimerId = 0;
+      if (!sidecarActive) return;
+      void bridge
+        .invoke<SidecarTelemetry>("camera_configure", { settings: buildSidecarPayload() })
+        .then((telem) => {
+          if (backendStatus) {
+            backendStatus = { ...backendStatus, sidecar: telem };
+            renderProviderBadge();
+          }
+        })
+        .catch(() => {});
+    }, 35);
+  }
+
+  function resolveSidecarInputDevice(): string | null {
+    if (selectedInputId.startsWith("/dev/video") || /^\d+$/.test(selectedInputId)) {
+      return selectedInputId;
+    }
+    const physical = backendStatus?.diagnostics.physicalDevices ?? [];
+    return physical[0]?.path ?? null;
+  }
 
   function setFeedback(text: string): void {
     lastFeedback = text;
@@ -218,20 +392,70 @@ export function createCameraController(bridge: CameraBridge): CameraController {
   function ensurePreviewProcessor(): CameraGpuProcessor | null {
     if (!ui || !active) return null;
     if (!ui.previewProcessor) {
-      ui.previewProcessor = new CameraGpuProcessor(ui.previewCanvas, 320, 180);
+      ui.previewProcessor = new CameraGpuProcessor(ui.previewCanvas, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+      if (customBgSource) {
+        ui.previewProcessor.setCustomBackgroundImage(customBgSource);
+      }
     }
     return ui.previewProcessor;
   }
 
+  function renderProviderBadge(): void {
+    if (!ui?.providerStatusEl) return;
+    const telem = backendStatus?.sidecar;
+    if (sidecarActive && telem) {
+      const prov = formatProviderLabel(telem.executionProvider);
+      const modelTag = telem.modelsLoaded?.rvm ? "RVM ONNX" : "ONNX/CV";
+      const fpsText = telem.fps > 0 ? `${Math.round(telem.fps)} fps` : "старт…";
+      const latText = telem.latencyMs > 0 ? `${telem.latencyMs.toFixed(1)} мс` : "";
+      ui.providerStatusEl.textContent = `ONNX Sidecar (${prov} · ${modelTag}) · ${fpsText}${latText ? ` · ${latText}` : ""}`;
+      if (ui.telemetryEl) {
+        ui.telemetryEl.hidden = false;
+        ui.telemetryEl.textContent = `ONNX Sidecar (${prov}) · ${fpsText}${latText ? ` · обработка ${latText}` : ""} · кадров: ${backendStatus?.framesWritten ?? telem.framesSent}`;
+      }
+      if (ui.eyeStatusEl) {
+        ui.eyeStatusEl.textContent = describeSidecarEyeGuard(telem.eyeGuard, settings.eyeContact);
+      }
+      return;
+    }
+
+    if (active && !sidecarActive) {
+      ui.providerStatusEl.textContent = `WebGL2 fallback · ${Math.round(smoothedFps || TARGET_FPS)} fps`;
+      return;
+    }
+
+    if (stage1.engine === "onnxSidecar") {
+      const available = telem?.available !== false;
+      const prov = formatProviderLabel(telem?.executionProvider);
+      ui.providerStatusEl.textContent = available
+        ? `Движок: ONNX Sidecar (${prov} · готов)`
+        : "ONNX Sidecar недоступен — будет использован WebGL2 fallback";
+    } else {
+      ui.providerStatusEl.textContent = "Движок: WebGL2 (встроенный fallback)";
+    }
+  }
+
   function syncControls(): void {
     if (!ui) return;
+    if (ui.engineSelect) ui.engineSelect.value = stage1.engine;
+    if (ui.bgModeSelect) ui.bgModeSelect.value = stage1.backgroundMode;
+    if (ui.bgBlurRow) ui.bgBlurRow.hidden = stage1.backgroundMode !== "blur";
+    if (ui.bgBlurStrengthSlider) ui.bgBlurStrengthSlider.value = String(stage1.backgroundBlurStrength);
+    if (ui.bgBlurStrengthOut) ui.bgBlurStrengthOut.value = `${stage1.backgroundBlurStrength}%`;
+    if (ui.bgPresetRow) ui.bgPresetRow.hidden = stage1.backgroundMode !== "preset";
+    if (ui.bgPresetSelect) ui.bgPresetSelect.value = stage1.backgroundPreset;
+    if (ui.bgImageRow) ui.bgImageRow.hidden = stage1.backgroundMode !== "image";
+    if (ui.bgImageNameEl) {
+      ui.bgImageNameEl.textContent = customBgFileName || "Файл не выбран";
+    }
+    if (ui.bgClearBtn) ui.bgClearBtn.hidden = customBgFileName.length === 0;
     if (ui.skinSlider) ui.skinSlider.value = String(settings.skin);
     if (ui.skinOut) ui.skinOut.value = `${settings.skin}%`;
     if (ui.lightSlider) ui.lightSlider.value = String(settings.light);
     if (ui.lightOut) ui.lightOut.value = `${settings.light}%`;
     if (ui.framingSlider) ui.framingSlider.value = String(settings.autoFraming);
     if (ui.framingOut) ui.framingOut.value = `${settings.autoFraming}%`;
-    if (ui.bgBlurCheck) ui.bgBlurCheck.checked = settings.backgroundBlur;
+    if (ui.bgBlurCheck) ui.bgBlurCheck.checked = stage1.backgroundMode === "blur";
     if (ui.eyeContactCheck) ui.eyeContactCheck.checked = settings.eyeContact;
     for (const btn of ui.compareButtons) {
       btn.setAttribute("aria-pressed", String(btn.dataset.cameraCompare === settings.compareMode));
@@ -256,6 +480,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     }
     if (ui.feedbackEl) ui.feedbackEl.textContent = lastFeedback;
     if (!active && ui.telemetryEl) ui.telemetryEl.hidden = true;
+    renderProviderBadge();
   }
 
   function renderBackendStatus(): void {
@@ -293,15 +518,23 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     if (diag.virtualDeviceReady) {
       const dev = backendStatus.devicePath ?? diag.recommendedDevice ?? "/dev/video10";
       const deviceName = diag.virtualDevices?.[0]?.name?.trim() || "HD USB Camera";
+      const backendTag = formatBackendLabel(diag.backend);
+      const pixTag = formatPixelFormatLabel(backendStatus.pixelFormat);
       if (backendStatus.running) {
-        const modeLabel = backendStatus.testPattern ? "тест-сигнал" : "живое видео";
-        ui.vcamStatusEl.textContent = `Активна: ${deviceName} (${dev}) · ${backendStatus.width}×${backendStatus.height} @ ${backendStatus.fps} fps (${modeLabel})`;
+        const modeLabel = backendStatus.testPattern
+          ? "тест-сигнал"
+          : sidecarActive
+            ? "ONNX Sidecar"
+            : "WebGL2";
+        ui.vcamStatusEl.textContent = `Активна [${backendTag}${pixTag ? ` · ${pixTag}` : ""}]: ${deviceName} (${dev}) · ${backendStatus.width}×${backendStatus.height} @ ${backendStatus.fps} fps (${modeLabel})`;
       } else {
-        ui.vcamStatusEl.textContent = `Готова к работе: ${deviceName} (${dev})`;
+        const obsSuffix = diag.obsAvailable && diag.backend !== "obsVirtualCam" ? " · OBS резерв доступен" : "";
+        ui.vcamStatusEl.textContent = `Готова [${backendTag}]: ${deviceName} (${dev})${obsSuffix}`;
       }
       if (ui.diagnosticsEl) ui.diagnosticsEl.hidden = true;
     } else {
-      ui.vcamStatusEl.textContent = diag.error ?? "Виртуальная камера не настроена.";
+      const backendTag = formatBackendLabel(diag.backend);
+      ui.vcamStatusEl.textContent = `[${backendTag}] ${diag.error ?? "Виртуальная камера не настроена."}`;
       if (ui.diagnosticsEl) {
         ui.diagnosticsEl.hidden = false;
         ui.diagnosticsEl.open = !showAutoSetup;
@@ -314,6 +547,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
         ui.setupCmdInput.value = diag.setupCommand;
       }
     }
+    renderProviderBadge();
   }
 
   async function refreshInputDevices(): Promise<void> {
@@ -321,7 +555,14 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     const prevValue = selectedInputId || ui.inputSelect.value;
     const options: { id: string; label: string }[] = [];
 
-    if (navigator.mediaDevices?.enumerateDevices) {
+    if (stage1.engine === "onnxSidecar" && backendStatus?.diagnostics.physicalDevices?.length) {
+      for (const dev of backendStatus.diagnostics.physicalDevices) {
+        options.push({
+          id: dev.path,
+          label: `${dev.name} (${dev.path})`,
+        });
+      }
+    } else if (navigator.mediaDevices?.enumerateDevices) {
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         let idx = 1;
@@ -332,7 +573,8 @@ export function createCameraController(bridge: CameraBridge): CameraController {
           if (
             dev.label &&
             (dev.label.toLowerCase().includes("hd usb camera") ||
-              dev.label.toLowerCase().includes("replika camera"))
+              dev.label.toLowerCase().includes("replika camera") ||
+              dev.label.toLowerCase().includes("obs virtual camera"))
           ) {
             continue;
           }
@@ -343,6 +585,15 @@ export function createCameraController(bridge: CameraBridge): CameraController {
         }
       } catch {
         // Ignore enumerateDevices errors when camera permission isn't granted yet.
+      }
+    }
+
+    if (options.length === 0 && backendStatus?.diagnostics.physicalDevices?.length) {
+      for (const dev of backendStatus.diagnostics.physicalDevices) {
+        options.push({
+          id: dev.path,
+          label: `${dev.name} (${dev.path})`,
+        });
       }
     }
 
@@ -390,6 +641,18 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       window.clearInterval(fallbackTimerId);
       fallbackTimerId = 0;
     }
+    if (sidecarPreviewTimerId) {
+      window.clearInterval(sidecarPreviewTimerId);
+      sidecarPreviewTimerId = 0;
+    }
+    if (sidecarStatusTimerId) {
+      window.clearInterval(sidecarStatusTimerId);
+      sidecarStatusTimerId = 0;
+    }
+    if (configureDebounceTimerId) {
+      window.clearTimeout(configureDebounceTimerId);
+      configureDebounceTimerId = 0;
+    }
   }
 
   function releaseMediaResources(): void {
@@ -416,6 +679,9 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     previewEyeCanvas = null;
     previewEyeCtx = null;
     previewEyeImage = null;
+    sidecarPreviewCanvas = null;
+    sidecarPreviewCtx = null;
+    sidecarPreviewImage = null;
     outputCanvas = null;
     analysisCanvas = null;
     analysisCtx = null;
@@ -424,9 +690,11 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     autoFramer.reset();
     landmarks = DEFAULT_FACE_LANDMARKS;
     wbGains = DEFAULT_WB_GAINS;
+    fetchingSidecarPreview = false;
     pushingFrame = false;
     consecutivePushErrors = 0;
     active = false;
+    sidecarActive = false;
     starting = false;
     if (ui?.telemetryEl) ui.telemetryEl.hidden = true;
     if (ui?.eyeStatusEl) ui.eyeStatusEl.textContent = "";
@@ -471,6 +739,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     // 2. Full 1280x720 output canvas (always full enhanced frame for virtual camera)
     outputProcessor.render(videoEl, {
       settings,
+      stage1,
       landmarks,
       transform,
       wbGains,
@@ -552,12 +821,89 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     if (showPreview && previewProc && !eyePreviewUpdated) {
       previewProc.render(videoEl, {
         settings,
+        stage1,
         landmarks,
         transform,
         wbGains,
         applyCompareMode: true,
       });
     }
+  }
+
+  function startSidecarLoops(): void {
+    clearSchedulers();
+    sidecarPreviewCanvas = document.createElement("canvas");
+    sidecarPreviewCanvas.width = PREVIEW_WIDTH;
+    sidecarPreviewCanvas.height = PREVIEW_HEIGHT;
+    sidecarPreviewCtx = sidecarPreviewCanvas.getContext("2d");
+    sidecarPreviewImage = sidecarPreviewCtx
+      ? sidecarPreviewCtx.createImageData(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+      : null;
+
+    sidecarPreviewTimerId = window.setInterval(() => {
+      if (!sidecarActive || !isPreviewVisible() || fetchingSidecarPreview) return;
+      fetchingSidecarPreview = true;
+      void bridge
+        .invoke<ArrayBuffer | Uint8Array | number[]>("camera_sidecar_preview")
+        .then((raw) => {
+          if (!sidecarActive || !sidecarPreviewCtx || !sidecarPreviewCanvas || !sidecarPreviewImage) return;
+          const bytes =
+            raw instanceof Uint8Array
+              ? raw
+              : raw instanceof ArrayBuffer
+                ? new Uint8Array(raw)
+                : Array.isArray(raw)
+                  ? new Uint8Array(raw)
+                  : null;
+          if (!bytes || bytes.byteLength !== PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) return;
+          sidecarPreviewImage.data.set(bytes);
+          sidecarPreviewCtx.putImageData(sidecarPreviewImage, 0, 0);
+          const previewProc = ensurePreviewProcessor();
+          if (previewProc) {
+            previewProc.render(sidecarPreviewCanvas, {
+              settings: { ...DEFAULT_CAMERA_SETTINGS, skin: 0, light: 0, autoFraming: 0, backgroundBlur: false, compareMode: "after" },
+              landmarks: DEFAULT_FACE_LANDMARKS,
+              transform: { offsetX: 0, offsetY: 0, zoom: 1 },
+              wbGains: DEFAULT_WB_GAINS,
+              applyCompareMode: false,
+            });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          fetchingSidecarPreview = false;
+        });
+    }, 125);
+
+    sidecarStatusTimerId = window.setInterval(() => {
+      if (!sidecarActive) return;
+      void bridge
+        .invoke<CameraBackendStatus>("camera_status")
+        .then((status) => {
+          if (!sidecarActive) return;
+          backendStatus = status;
+          renderBackendStatus();
+          if (!status.running) {
+            void stopPipeline();
+            return;
+          }
+          if (status.sidecar && !status.sidecar.running) {
+            const errMsg =
+              status.sidecar.lastError ??
+              "ONNX-воркер камеры остановился. Проверьте доступ к веб-камере.";
+            const failedBeforeFirstFrame = status.sidecar.framesSent === 0;
+            void stopPipeline().then(() => {
+              if (failedBeforeFirstFrame && typeof navigator.mediaDevices?.getUserMedia === "function") {
+                setFeedback(`${errMsg} Переключаемся на встроенный WebGL2 fallback…`);
+                void startPipeline({ forceWebglFallback: true });
+              } else {
+                setFeedback(errMsg);
+              }
+            });
+          }
+        })
+        .catch(() => {});
+    }, 1000);
   }
 
   function renderLoop(now: number): void {
@@ -580,10 +926,12 @@ export function createCameraController(bridge: CameraBridge): CameraController {
     }, Math.round(1000 / TARGET_FPS));
   }
 
-  async function startPipeline(): Promise<void> {
+  async function startPipeline(options?: { forceWebglFallback?: boolean }): Promise<void> {
     const gen = ++runGeneration;
     starting = true;
-    setFeedback("");
+    if (!options?.forceWebglFallback) {
+      setFeedback("");
+    }
     syncControls();
 
     await refreshStatus();
@@ -594,6 +942,57 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       syncControls();
       setFeedback(backendStatus?.diagnostics.error ?? "Сначала настройте модуль v4l2loopback.");
       return;
+    }
+
+    // Primary Stage 1 path: Native ONNX Runtime sidecar (RVM + FaceMesh + Eye Contact)
+    // Opens the physical camera directly in Python so WebView never contends on V4L2.
+    if (
+      !options?.forceWebglFallback &&
+      stage1.engine === "onnxSidecar" &&
+      backendStatus.sidecar?.available !== false
+    ) {
+      try {
+        backendStatus = await bridge.invoke<CameraBackendStatus>("camera_start", {
+          config: {
+            devicePath: backendStatus.diagnostics.recommendedDevice,
+            width: OUTPUT_WIDTH,
+            height: OUTPUT_HEIGHT,
+            fps: TARGET_FPS,
+            testPattern: false,
+            useSidecar: true,
+            inputDevice: resolveSidecarInputDevice(),
+            sidecarSettings: buildSidecarPayload(),
+          },
+        });
+        if (gen !== runGeneration) {
+          await stopPipeline();
+          return;
+        }
+        starting = false;
+        active = true;
+        sidecarActive = true;
+        testPatternRunning = false;
+        renderBackendStatus();
+        syncControls();
+        startSidecarLoops();
+        return;
+      } catch (sidecarErr) {
+        if (gen !== runGeneration) return;
+        const code =
+          sidecarErr && typeof sidecarErr === "object" && "code" in sidecarErr
+            ? String((sidecarErr as { code?: unknown }).code ?? "")
+            : "";
+        if (!code.startsWith("camera-worker-")) {
+          await stopPipeline();
+          const msg =
+            sidecarErr && typeof sidecarErr === "object" && "message" in sidecarErr && typeof sidecarErr.message === "string"
+              ? sidecarErr.message
+              : "Не удалось запустить ONNX-модуль камеры.";
+          setFeedback(msg);
+          return;
+        }
+        setFeedback("ONNX Sidecar недоступен — используем встроенный WebGL2 fallback.");
+      }
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -652,6 +1051,9 @@ export function createCameraController(bridge: CameraBridge): CameraController {
 
       outputCanvas = document.createElement("canvas");
       outputProcessor = new CameraGpuProcessor(outputCanvas, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+      if (customBgSource) {
+        outputProcessor.setCustomBackgroundImage(customBgSource);
+      }
 
       previewEyeCanvas = document.createElement("canvas");
       previewEyeCanvas.width = OUTPUT_WIDTH;
@@ -792,6 +1194,8 @@ export function createCameraController(bridge: CameraBridge): CameraController {
 
     const mounted: MountedUi = {
       settingsDialog: byId<HTMLDialogElement>("focus-settings"),
+      engineSelect: byId<HTMLSelectElement>("camera-engine"),
+      providerStatusEl: byId<HTMLElement>("camera-provider-status"),
       inputSelect,
       refreshBtn: byId<HTMLButtonElement>("camera-refresh-status"),
       vcamStatusEl: byId<HTMLElement>("camera-vcam-status"),
@@ -799,6 +1203,16 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       previewCanvas,
       toggleBtn,
       testPatternBtn: byId<HTMLButtonElement>("camera-test-pattern"),
+      bgModeSelect: byId<HTMLSelectElement>("camera-bg-mode"),
+      bgBlurRow: byId<HTMLElement>("camera-bg-blur-row"),
+      bgBlurStrengthSlider: byId<HTMLInputElement>("camera-bg-blur-strength"),
+      bgBlurStrengthOut: byId<HTMLOutputElement>("camera-bg-blur-value"),
+      bgPresetRow: byId<HTMLElement>("camera-bg-preset-row"),
+      bgPresetSelect: byId<HTMLSelectElement>("camera-bg-preset"),
+      bgImageRow: byId<HTMLElement>("camera-bg-image-row"),
+      bgFileInput: byId<HTMLInputElement>("camera-bg-file"),
+      bgImageNameEl: byId<HTMLElement>("camera-bg-image-name"),
+      bgClearBtn: byId<HTMLButtonElement>("camera-bg-clear"),
       skinSlider: byId<HTMLInputElement>("camera-skin"),
       skinOut: byId<HTMLOutputElement>("camera-skin-value"),
       lightSlider: byId<HTMLInputElement>("camera-light"),
@@ -841,20 +1255,128 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       mounted.setupAutoBtn.onclick = () => void runAutoSetup();
     }
 
+    if (mounted.engineSelect) {
+      mounted.engineSelect.onchange = () => {
+        const nextEngine = mounted.engineSelect!.value as CameraEngineMode;
+        stage1 = normalizeCameraStage1Settings({ ...stage1, engine: nextEngine });
+        saveCameraPrefs(settings, stage1, selectedInputId);
+        void refreshInputDevices();
+        syncControls();
+        if (active) {
+          void stopPipeline().then(() => startPipeline());
+        }
+      };
+    }
+
     mounted.inputSelect.onchange = () => {
       selectedInputId = mounted.inputSelect.value;
-      saveCameraPrefs(settings, selectedInputId);
+      saveCameraPrefs(settings, stage1, selectedInputId);
       if (active) {
         void stopPipeline().then(() => startPipeline());
       }
     };
 
+    const setBackgroundMode = (mode: CameraBackgroundMode) => {
+      stage1 = normalizeCameraStage1Settings({ ...stage1, backgroundMode: mode });
+      settings = normalizeCameraSettings({ ...settings, backgroundBlur: mode === "blur" });
+      saveCameraPrefs(settings, stage1, selectedInputId);
+      syncControls();
+      scheduleSidecarConfigure();
+    };
+
+    if (mounted.bgModeSelect) {
+      mounted.bgModeSelect.onchange = () => {
+        setBackgroundMode(mounted.bgModeSelect!.value as CameraBackgroundMode);
+      };
+    }
+
+    if (mounted.bgBlurStrengthSlider) {
+      mounted.bgBlurStrengthSlider.oninput = () => {
+        stage1 = normalizeCameraStage1Settings({
+          ...stage1,
+          backgroundBlurStrength: mounted.bgBlurStrengthSlider!.valueAsNumber,
+        });
+        saveCameraPrefs(settings, stage1, selectedInputId);
+        syncControls();
+        scheduleSidecarConfigure();
+      };
+    }
+
+    if (mounted.bgPresetSelect) {
+      mounted.bgPresetSelect.onchange = () => {
+        stage1 = normalizeCameraStage1Settings({
+          ...stage1,
+          backgroundPreset: mounted.bgPresetSelect!.value as CameraStudioPreset,
+        });
+        saveCameraPrefs(settings, stage1, selectedInputId);
+        syncControls();
+        scheduleSidecarConfigure();
+      };
+    }
+
+    if (mounted.bgFileInput) {
+      mounted.bgFileInput.onchange = () => {
+        const file = mounted.bgFileInput?.files?.[0];
+        if (!file) return;
+        if (file.size > MAX_BG_IMAGE_BYTES) {
+          setFeedback("Фоновое изображение должно быть не больше 10 МБ.");
+          return;
+        }
+        const hasAllowedMime = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+        const hasAllowedExt = /\.(png|jpe?g|webp)$/i.test(file.name);
+        if (!hasAllowedMime && !(file.type === "" && hasAllowedExt)) {
+          setFeedback("Поддерживаются только изображения PNG, JPEG или WebP.");
+          return;
+        }
+        void (async () => {
+          try {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            await bridge.invoke("camera_set_background_image", bytes);
+            if (typeof createImageBitmap === "function") {
+              const bmp = await createImageBitmap(file);
+              if (customBgSource && "close" in customBgSource) {
+                customBgSource.close();
+              }
+              customBgSource = bmp;
+              outputProcessor?.setCustomBackgroundImage(bmp);
+              ui?.previewProcessor?.setCustomBackgroundImage(bmp);
+            }
+            customBgFileName = file.name;
+            setFeedback("");
+            setBackgroundMode("image");
+          } catch {
+            setFeedback("Не удалось загрузить изображение фона.");
+          }
+        })();
+      };
+    }
+
+    if (mounted.bgClearBtn) {
+      mounted.bgClearBtn.onclick = () => {
+        customBgFileName = "";
+        if (customBgSource && "close" in customBgSource) {
+          customBgSource.close();
+        }
+        customBgSource = null;
+        outputProcessor?.setCustomBackgroundImage(null);
+        ui?.previewProcessor?.setCustomBackgroundImage(null);
+        if (mounted.bgFileInput) mounted.bgFileInput.value = "";
+        void bridge.invoke("camera_set_background_image", new Uint8Array(0)).catch(() => {});
+        if (stage1.backgroundMode === "image") {
+          setBackgroundMode("none");
+        } else {
+          syncControls();
+        }
+      };
+    }
+
     const bindSlider = (input: HTMLInputElement | null, key: "skin" | "light" | "autoFraming") => {
       if (!input) return;
       input.oninput = () => {
         settings = normalizeCameraSettings({ ...settings, [key]: input.valueAsNumber });
-        saveCameraPrefs(settings, selectedInputId);
+        saveCameraPrefs(settings, stage1, selectedInputId);
         syncControls();
+        scheduleSidecarConfigure();
       };
     };
     bindSlider(mounted.skinSlider, "skin");
@@ -863,24 +1385,23 @@ export function createCameraController(bridge: CameraBridge): CameraController {
 
     if (mounted.bgBlurCheck) {
       mounted.bgBlurCheck.onchange = () => {
-        settings = normalizeCameraSettings({ ...settings, backgroundBlur: mounted.bgBlurCheck!.checked });
-        saveCameraPrefs(settings, selectedInputId);
-        syncControls();
+        setBackgroundMode(mounted.bgBlurCheck!.checked ? "blur" : "none");
       };
     }
 
     if (mounted.eyeContactCheck) {
       mounted.eyeContactCheck.onchange = () => {
         settings = normalizeCameraSettings({ ...settings, eyeContact: mounted.eyeContactCheck!.checked });
-        saveCameraPrefs(settings, selectedInputId);
+        saveCameraPrefs(settings, stage1, selectedInputId);
         if (settings.eyeContact) {
           eyeContact.resetBudget();
-          if (active) eyeContact.start();
+          if (active && !sidecarActive) eyeContact.start();
         } else {
           eyeContact.dispose();
           if (mounted.eyeStatusEl) mounted.eyeStatusEl.textContent = "";
         }
         syncControls();
+        scheduleSidecarConfigure();
       };
     }
 
@@ -888,7 +1409,7 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       btn.onclick = () => {
         const mode = btn.dataset.cameraCompare as PreviewCompareMode | undefined;
         settings = normalizeCameraSettings({ ...settings, compareMode: mode ?? "after" });
-        saveCameraPrefs(settings, selectedInputId);
+        saveCameraPrefs(settings, stage1, selectedInputId);
         syncControls();
       };
     }
@@ -916,6 +1437,10 @@ export function createCameraController(bridge: CameraBridge): CameraController {
   const onPageHide = () => {
     runGeneration++;
     releaseMediaResources();
+    if (customBgSource && "close" in customBgSource) {
+      customBgSource.close();
+    }
+    customBgSource = null;
     void bridge.invoke("camera_stop").catch(() => {});
   };
   window.addEventListener("pagehide", onPageHide);
@@ -931,6 +1456,10 @@ export function createCameraController(bridge: CameraBridge): CameraController {
       window.removeEventListener("beforeunload", onPageHide);
       detachCurrentUi();
       releaseMediaResources();
+      if (customBgSource && "close" in customBgSource) {
+        customBgSource.close();
+      }
+      customBgSource = null;
       void bridge.invoke("camera_stop").catch(() => {});
     },
   };

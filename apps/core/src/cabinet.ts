@@ -32,14 +32,21 @@ import {
   getSemanticConsent,
   listDocuments,
   MAX_DOCUMENT_BASE64,
+  MAX_DOCUMENT_BYTES,
+  MAX_DOCUMENTS_PER_USER,
+  MAX_FRAGMENTS_PER_USER,
   requestDocumentReindex,
   searchCabinetDocuments,
   setSemanticConsent,
+  SUPPORTED_DOCUMENT_FORMATS,
   uploadDocument,
 } from './documents.js';
+import { readEntitlements } from './entitlements.js';
+import { estimateRagLatencyImpact } from './rag-latency.js';
 import type { EmbeddingProvider } from './embedding-provider.js';
 
 import { applicationRoutes } from './applications/routes.js';
+import { hhCabinetRoutes } from './hh/routes.js';
 import {
   deleteDesktopHistory,
   readDesktopHistory,
@@ -230,6 +237,15 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   });
 
   void app.register(applicationRoutes, { prefix: '/applications', db, currentUser, nodeEnv: config.nodeEnv });
+  void app.register(hhCabinetRoutes, {
+    prefix: '/hh',
+    db,
+    currentUser,
+    encryptionKeyRaw: config.hhSessionEncryptionKey ?? '',
+    workerConfigured: Boolean(config.hhWorkerSecret && config.hhWorkerSecret !== config.nodeSecret),
+    nodeEnv: config.nodeEnv,
+    now,
+  });
 
   app.get('/me', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
@@ -424,10 +440,34 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
   app.get('/documents', async (req, reply) => {
     const user = await currentUser(req.headers.cookie);
     if (!user) return reply.code(401).send(unauthorized);
-    const [documents, consent] = await Promise.all([
+    const [documents, consent, activeContext, entitlements] = await Promise.all([
       listDocuments(db, user.id),
       getSemanticConsent(db, user.id),
+      getContext(db, user.id),
+      readEntitlements(db, user.id, new Date(now())).catch(() => null),
     ]);
+    const maxDocuments = entitlements
+      ? Math.min(MAX_DOCUMENTS_PER_USER, entitlements.limits.document_count)
+      : MAX_DOCUMENTS_PER_USER;
+    const usedDocuments = documents.length;
+    const usedFragments = documents.reduce((sum, doc) => sum + (doc.fragmentCount ?? 0), 0);
+    const readyDocs = documents.filter((doc) => doc.state === 'ready');
+    const readyFragments = readyDocs.reduce((sum, doc) => sum + (doc.fragmentCount ?? 0), 0);
+    const readyChars = readyDocs.reduce((sum, doc) => sum + (doc.charCount ?? 0), 0);
+    const semanticActive = Boolean(consent.enabled && embeddingProvider?.enabled);
+    const latencyImpact = estimateRagLatencyImpact({
+      contextChars: activeContext.text.length,
+      readyDocuments: readyDocs.length,
+      readyFragments,
+      readyChars,
+      semanticEnabled: semanticActive,
+    });
+    const limits = {
+      maxDocuments,
+      maxFragments: MAX_FRAGMENTS_PER_USER,
+      maxFileBytes: MAX_DOCUMENT_BYTES,
+      supportedFormats: [...SUPPORTED_DOCUMENT_FORMATS],
+    };
     return {
       documents,
       semantic: {
@@ -436,6 +476,16 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
         providerEnabled: Boolean(embeddingProvider?.enabled),
         modelKey: embeddingProvider?.enabled ? embeddingProvider.modelKey : null,
       },
+      limits,
+      usage: {
+        usedDocuments,
+        maxDocuments,
+        usedFragments,
+        maxFragments: MAX_FRAGMENTS_PER_USER,
+        maxFileBytes: MAX_DOCUMENT_BYTES,
+        supportedFormats: [...SUPPORTED_DOCUMENT_FORMATS],
+      },
+      latencyImpact,
     };
   });
 
@@ -477,7 +527,7 @@ export const cabinetPlugin: FastifyPluginAsync<CabinetOptions> = async (
     if (commercialPolicy(db).mode === 'commercial') await assertAccountAccess(db, user.id, { requireConsent: true });
     const { name, format, content } = z.object({
       name: z.string().transform(stripNul).pipe(z.string().trim().min(1).max(200)),
-      format: z.enum(['txt', 'md', 'pdf']), content: z.string().min(1).max(MAX_DOCUMENT_BASE64),
+      format: z.enum(SUPPORTED_DOCUMENT_FORMATS), content: z.string().min(1).max(MAX_DOCUMENT_BASE64),
     }).strict().parse(req.body);
     return { document: await uploadDocument(db, user.id, { name, format, bytes: documentBytes(content) }) };
   });

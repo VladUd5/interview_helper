@@ -12,7 +12,7 @@ const DEVICES_SAVE_WINDOW_MS = 60_000;
 const DEVICES_SAVE_MAX_PER_IP = 60;
 const DEVICES_SAVE_MAX_BUCKETS = 2048;
 
-export function createHttpServer(a: { health(): object; ready?(): Promise<boolean>; metrics?(): Metrics }): FastifyInstance {
+export function createHttpServer(a: { health(): object; ready?(): Promise<boolean>; metrics?(): Metrics | Promise<Metrics> }): FastifyInstance {
   const app = Fastify({ logger: false });
   const deviceBuckets = new Map<string, { count: number; resetAt: number }>();
   // devices/save may carry any body; accept everything as a raw buffer within the route bodyLimit
@@ -24,7 +24,7 @@ export function createHttpServer(a: { health(): object; ready?(): Promise<boolea
   });
   if (a.metrics) {
     app.get('/metrics', async (req, reply) => {
-      const snapshot = a.metrics!();
+      const snapshot = await a.metrics!();
       if (wantsPrometheus(req.query, req.headers.accept)) {
         return reply.type('text/plain; version=0.0.4; charset=utf-8').send(formatNodeMetricsPrometheus(snapshot));
       }

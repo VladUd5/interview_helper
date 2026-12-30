@@ -20,6 +20,8 @@ export interface CoreConfig {
   nodeSecret: string;
   reviewWorkerSecret?: string;
   reviewWorkerHeartbeatTtlMs: number;
+  hhSessionEncryptionKey: string;
+  hhWorkerSecret: string;
   jwtPrivateKey: string;
   smtpUrl: string;
   mailFrom: string;
@@ -152,6 +154,8 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     nodeSecret: str(env, 'NODE_SECRET', ''),
     reviewWorkerSecret: str(env, 'REVIEW_WORKER_SECRET', ''),
     reviewWorkerHeartbeatTtlMs,
+    hhSessionEncryptionKey: str(env, 'HH_SESSION_ENCRYPTION_KEY', ''),
+    hhWorkerSecret: str(env, 'HH_WORKER_SECRET', ''),
     jwtPrivateKey: str(env, 'JWT_PRIVATE_KEY', ''),
     smtpUrl: str(env, 'SMTP_URL', ''),
     mailFrom: str(env, 'MAIL_FROM', ''),

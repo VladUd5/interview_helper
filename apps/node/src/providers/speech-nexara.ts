@@ -91,6 +91,7 @@ export class NexaraSpeech implements SpeechProvider {
     stateFile?: string;
     defaultBudgetMinutes?: number;
     realtimeRatePerSec?: number;
+    minRemainingRub?: number;
     billingSyncEnabled?: boolean;
     billingSyncIntervalMs?: number;
     billingBaseUrl?: string;
@@ -115,6 +116,7 @@ export class NexaraSpeech implements SpeechProvider {
       stateFile: a.stateFile,
       defaultBudgetMinutes: a.defaultBudgetMinutes,
       realtimeRatePerSec: a.realtimeRatePerSec,
+      minRemainingRub: a.minRemainingRub,
       billingSyncEnabled: a.billingSyncEnabled,
       billingSyncIntervalMs: a.billingSyncIntervalMs,
       billingBaseUrl: a.billingBaseUrl,

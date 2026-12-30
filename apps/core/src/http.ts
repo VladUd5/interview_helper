@@ -20,6 +20,7 @@ import { getLanguage, setLanguage } from './settings.js';
 import { resumeSession, closeSessionRuntime, closeMeeting, endSession, getActiveSession, openMeeting, resumeMeeting, startSession } from './meetings.js';
 import { ingestEvents } from './events.js';
 import { addSamples, addTransportProbes, readProviderTransportStatus, type ProviderTransportStatus } from './latency.js';
+import { readModelAnalytics, type ModelUsageEntry } from './model-analytics.js';
 import { saveFile } from './files.js';
 import { isUuid } from './ids.js';
 import { cabinetPlugin, CABINET_PREFIX } from './cabinet.js';
@@ -59,6 +60,7 @@ import { downloadsPlugin } from './downloads.js';
 import { DesktopRelease } from './desktop-release.js';
 import { registerRuntimeUsage } from './runtime-usage.js';
 import { registerPracticeWorkerRoutes } from './practice-routes.js';
+import { hhInternalWorkerRoutes } from './hh/internal-routes.js';
 
 const FILE_BODY_LIMIT = 11 * 1024 * 1024;
 const ACTIVE_SESSION_CACHE_MAX = 512;
@@ -348,6 +350,16 @@ export function createCoreApp(a: CoreAppOptions) {
     });
   }, { prefix: '/internal/review-worker' });
 
+  void app.register(hhInternalWorkerRoutes, {
+    prefix: '/internal/hh-worker',
+    db,
+    workerSecret: config.hhWorkerSecret ?? '',
+    nodeSecret: config.nodeSecret,
+    encryptionKeyRaw: config.hhSessionEncryptionKey ?? '',
+    nodeEnv: config.nodeEnv,
+    now: nowMs,
+  });
+
   const secret = digest(config.nodeSecret);
   const hasNodeSecret = (given: unknown) => config.nodeSecret !== '' && typeof given === 'string' && timingSafeEqual(digest(given), secret);
   registerRuntimeUsage(app, { db, jwks: () => signer.jwks(), hasNodeSecret, now: () => new Date(nowMs()) });
@@ -424,9 +436,16 @@ export function createCoreApp(a: CoreAppOptions) {
     } catch {
       providerTransport = [];
     }
+    let models: ModelUsageEntry[] = [];
+    try {
+      models = await readModelAnalytics(db);
+    } catch {
+      models = [];
+    }
     return {
       ...snapshot,
       providerTransport,
+      models,
       ...(reviewWorkerSummary ? { reviewWorker: reviewWorkerSummary } : {}),
     };
   });

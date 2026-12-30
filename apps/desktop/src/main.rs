@@ -1084,8 +1084,12 @@ fn cancel_focus_fit(window: WebviewWindow, ticket: u64) {
 }
 
 #[tauri::command]
-fn camera_status(camera: tauri::State<'_, camera::Host>) -> camera::CameraStatus {
-    camera.status()
+fn camera_status(
+    app: tauri::AppHandle,
+    camera: tauri::State<'_, camera::Host>,
+) -> camera::CameraStatus {
+    let platform_dir = app.path().resolve("platform", BaseDirectory::Resource).ok();
+    camera.status_with_platform_dir(platform_dir.as_deref())
 }
 
 #[tauri::command]
@@ -1109,6 +1113,7 @@ async fn camera_setup(
 
 #[tauri::command]
 fn camera_start(
+    app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
     camera: tauri::State<'_, camera::Host>,
     config: Option<camera::StartConfig>,
@@ -1119,14 +1124,72 @@ fn camera_start(
             "Виртуальная камера доступна только после проверки окна.",
         ));
     }
-    let config = config.unwrap_or(camera::StartConfig {
-        device_path: None,
-        width: None,
-        height: None,
-        fps: None,
-        test_pattern: None,
-    });
-    camera.start(config)
+    let config = config.unwrap_or_default();
+    let platform_dir = app.path().resolve("platform", BaseDirectory::Resource).ok();
+    camera.start_with_platform_dir(config, platform_dir.as_deref())
+}
+
+#[tauri::command]
+fn camera_configure(
+    host: tauri::State<'_, Host>,
+    camera: tauri::State<'_, camera::Host>,
+    settings: camera::sidecar::SidecarSettingsPayload,
+) -> Result<camera::sidecar::SidecarTelemetry, Failure> {
+    if !matches!(host.state().status, Status::Verified | Status::Visible) {
+        return Err(Failure::new(
+            "privacy-required",
+            "Настройка камеры доступна только после проверки окна.",
+        ));
+    }
+    camera.configure_sidecar(settings)
+}
+
+#[tauri::command]
+fn camera_set_background_image(
+    host: tauri::State<'_, Host>,
+    camera: tauri::State<'_, camera::Host>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, Failure> {
+    if !matches!(host.state().status, Status::Verified | Status::Visible) {
+        return Err(Failure::new(
+            "privacy-required",
+            "Фоновое изображение доступно только после проверки окна.",
+        ));
+    }
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            if bytes.is_empty() {
+                camera.clear_background_image();
+                Ok(false)
+            } else {
+                camera.set_background_image(bytes)
+            }
+        }
+        tauri::ipc::InvokeBody::Json(value) => {
+            let b64 = value
+                .get("dataBase64")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if b64.is_empty() {
+                camera.clear_background_image();
+                return Ok(false);
+            }
+            let decoded = STANDARD.decode(b64).map_err(|_| {
+                Failure::new(
+                    "camera-bg-decode-failed",
+                    "Некорректные данные фонового изображения.",
+                )
+            })?;
+            camera.set_background_image(&decoded)
+        }
+    }
+}
+
+#[tauri::command]
+fn camera_sidecar_preview(
+    camera: tauri::State<'_, camera::Host>,
+) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(camera.sidecar_preview_rgba().unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1158,6 +1221,7 @@ fn camera_push_frame(
                 "rgba" => camera::InputFrameFormat::Rgba,
                 "yuv420" => camera::InputFrameFormat::Yuv420,
                 "nv12" => camera::InputFrameFormat::Nv12,
+                "yuyv" => camera::InputFrameFormat::Yuyv,
                 _ => {
                     return Err(Failure::new(
                         "invalid-frame-format",
@@ -1297,6 +1361,9 @@ fn main() {
             window_surface::attach_surface_fixes(&window);
             stealth::apply_window_stealth(&window, stealth::StealthConfig::for_privacy_mode(hide_from_capture));
             app.state::<audio::Host>().attach_window(window.clone());
+            app.state::<camera::Host>().set_platform_dir(
+                app.path().resolve("platform", BaseDirectory::Resource).ok(),
+            );
             // Each passive global shortcut is scoped to one application action. Never
             // grab the keyboard or subscribe to arbitrary/raw keyboard input.
             let shortcuts_supported = !cfg!(target_os = "linux")
@@ -1384,6 +1451,9 @@ fn main() {
             camera_status,
             camera_setup,
             camera_start,
+            camera_configure,
+            camera_set_background_image,
+            camera_sidecar_preview,
             camera_push_frame,
             camera_stop,
             audio_list_devices,

@@ -1017,6 +1017,39 @@ dialog::backdrop { border-radius: var(--radius-shell); }
   display: block;
 }
 .camera-compare-row { gap: 4px; }
+.camera-status-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.camera-provider-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.camera-bg-image-row {
+  display: grid;
+  gap: 6px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+.camera-bg-image-row label {
+  border-bottom: 0;
+  padding: 0;
+}
+.camera-bg-image-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .camera-diagnostics {
   margin-top: 8px;
   padding: 8px 10px;
@@ -1095,16 +1128,23 @@ dialog::backdrop { border-radius: var(--radius-shell); }
 .model-latency { font-size: 11px; opacity: 0.78; }
 #summary, #delete-history-confirm, #history-review { border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); margin-top: 8px; padding: 10px 12px; }
 #summary { overflow-wrap: anywhere; line-height: 1.5; }
-#summary h3, .answer-section .answer h3 { margin: 10px 0 4px; font-size: 0.95rem; font-weight: 600; }
-#summary h3:first-child, .answer-section .answer h3:first-child { margin-top: 0; }
-#summary p, .answer-section .answer p { margin: 0 0 6px; }
-#summary p:last-child, #summary ul:last-child, #summary ol:last-child, .answer-section .answer p:last-child, .answer-section .answer ul:last-child, .answer-section .answer ol:last-child { margin-bottom: 0; }
-#summary ul, #summary ol, .answer-section .answer ul, .answer-section .answer ol { margin: 4px 0 8px; padding-inline-start: 20px; }
-#summary li + li, .answer-section .answer li + li { margin-top: 3px; }
-#summary code, #history-review code, .answer-section .answer code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 1px 4px; border-radius: 4px; background: var(--rail); }
-#summary table, .answer-section .answer table { width: 100%; border-collapse: collapse; margin: 6px 0 8px; font-size: 0.92em; }
-#summary th, #summary td, .answer-section .answer th, .answer-section .answer td { border: 1px solid var(--line); padding: 4px 8px; text-align: start; vertical-align: top; }
-#summary th, .answer-section .answer th { background: var(--rail); font-weight: 600; }
+#summary h3, #summary h4, .answer h3, .answer h4 { margin: 10px 0 4px; font-size: 0.95rem; font-weight: 600; }
+#summary h3:first-child, #summary h4:first-child, .answer h3:first-child, .answer h4:first-child { margin-top: 0; }
+#summary p, .answer p { margin: 0 0 6px; }
+#summary p:last-child, #summary ul:last-child, #summary ol:last-child, .answer p:last-child, .answer ul:last-child, .answer ol:last-child, .answer pre:last-child, .answer blockquote:last-child, .answer .math-block:last-child { margin-bottom: 0; }
+#summary ul, #summary ol, .answer ul, .answer ol { margin: 4px 0 8px; padding-inline-start: 20px; }
+#summary ul ul, #summary ol ol, .answer ul ul, .answer ul ol, .answer ol ul, .answer ol ol { margin: 2px 0 4px; }
+#summary li + li, .answer li + li { margin-top: 3px; }
+#summary code, #history-review code, .answer code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 1px 4px; border-radius: 4px; background: var(--rail); }
+#summary pre, .answer pre { margin: 6px 0 8px; padding: 8px 10px; border-radius: var(--radius-sm, 6px); background: var(--rail); border: 1px solid var(--line); overflow-x: auto; white-space: pre; line-height: 1.45; }
+#summary pre code, .answer pre code { padding: 0; background: transparent; border-radius: 0; font-size: 0.88em; }
+#summary blockquote, .answer blockquote { margin: 6px 0 8px; padding: 4px 10px; border-inline-start: 3px solid var(--line); opacity: 0.92; }
+#summary hr, .answer hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.answer .math-block, #summary .math-block { margin: 8px 0; overflow-x: auto; overflow-y: hidden; text-align: center; white-space: normal; }
+.answer .math-inline, #summary .math-inline, .answer .katex, .answer .katex *, #summary .katex, #summary .katex * { white-space: normal; }
+#summary table, .answer table { width: 100%; border-collapse: collapse; margin: 6px 0 8px; font-size: 0.92em; }
+#summary th, #summary td, .answer th, .answer td { border: 1px solid var(--line); padding: 4px 8px; text-align: start; vertical-align: top; }
+#summary th, .answer th { background: var(--rail); font-weight: 600; }
 .focus-meeting-actions { flex-wrap: wrap; }
 @media (max-width: 580px) {
   #signal-wave { display: none; }

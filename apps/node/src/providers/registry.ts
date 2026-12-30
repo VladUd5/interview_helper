@@ -52,6 +52,10 @@ export function createProviders(
     const realtimeRatePerSec = realtimeRateRaw && Number.isFinite(Number(realtimeRateRaw)) && Number(realtimeRateRaw) > 0
       ? Number(realtimeRateRaw)
       : undefined;
+    const minRubRaw = env.NEXARA_KEY_MIN_RUB?.trim();
+    const minRemainingRub = minRubRaw !== undefined && minRubRaw !== '' && Number.isFinite(Number(minRubRaw)) && Number(minRubRaw) >= 0
+      ? Number(minRubRaw)
+      : undefined;
     const billingSyncIntervalRaw = env.NEXARA_BILLING_SYNC_INTERVAL_MS?.trim();
     const billingSyncIntervalMs = billingSyncIntervalRaw && Number.isFinite(Number(billingSyncIntervalRaw)) && Number(billingSyncIntervalRaw) > 0
       ? Number(billingSyncIntervalRaw)
@@ -67,6 +71,7 @@ export function createProviders(
       stateFile,
       defaultBudgetMinutes,
       realtimeRatePerSec,
+      minRemainingRub,
       billingSyncEnabled,
       billingSyncIntervalMs,
       log: providerLog,

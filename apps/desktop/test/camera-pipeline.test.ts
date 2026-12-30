@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   AutoFramer,
   DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_CAMERA_STAGE1_SETTINGS,
   DEFAULT_FACE_LANDMARKS,
   MAX_LIGHT_STRENGTH,
   MAX_SKIN_STRENGTH,
@@ -11,6 +12,7 @@ import {
   estimateWhiteBalanceGains,
   lightStrengthFromSlider,
   normalizeCameraSettings,
+  normalizeCameraStage1Settings,
   skinStrengthFromSlider,
   transformLandmarksForAutoFrame,
 } from "../frontend/camera-face.js";
@@ -429,5 +431,88 @@ describe("Stage 4: Tauri CSP, .deb packaging recommends & desktop UI controls", 
     expect(html).toContain('data-camera-compare="before"');
     expect(html).toContain('data-camera-compare="after"');
     expect(html).toContain('data-camera-compare="split"');
+  });
+});
+
+describe("Stage 1 High Quality: ONNX sidecar, YUYV, multiplatform drivers & background modes", () => {
+  it("normalizes Stage 1 engine, background modes, presets, and blur strength", () => {
+    expect(normalizeCameraStage1Settings(undefined)).toEqual(DEFAULT_CAMERA_STAGE1_SETTINGS);
+    expect(
+      normalizeCameraStage1Settings({
+        engine: "webgl2",
+        backgroundMode: "preset",
+        backgroundBlurStrength: 180,
+        backgroundPreset: "nordic_light",
+        preferredProvider: "dml",
+      }),
+    ).toEqual({
+      engine: "webgl2",
+      backgroundMode: "preset",
+      backgroundBlurStrength: 100,
+      backgroundPreset: "nordic_light",
+      preferredProvider: "directml",
+    });
+    expect(
+      normalizeCameraStage1Settings({
+        engine: "invalid",
+        backgroundMode: "unknown",
+        backgroundBlurStrength: -25,
+        backgroundPreset: "bad",
+        preferredProvider: "bad",
+      }),
+    ).toEqual({
+      engine: "onnxSidecar",
+      backgroundMode: "none",
+      backgroundBlurStrength: 0,
+      backgroundPreset: "studio_slate",
+      preferredProvider: "auto",
+    });
+  });
+
+  it("includes eye/brow/lip feature protection and 4 background modes in WebGL2 fallback shader", () => {
+    expect(FRAGMENT_SHADER_SOURCE).toContain("featureProtectionMask");
+    expect(FRAGMENT_SHADER_SOURCE).toContain("uniform int u_bgMode");
+    expect(FRAGMENT_SHADER_SOURCE).toContain("uniform int u_bgPreset");
+    expect(FRAGMENT_SHADER_SOURCE).toContain("uniform sampler2D u_bgTex");
+    expect(FRAGMENT_SHADER_SOURCE).toContain("studioPresetColor");
+  });
+
+  it("wires YUYV, OBS bridge, ONNX sidecar Tauri commands, UI controls, and Windows/macOS driver sources", () => {
+    const html = readDesktopFile("frontend/index.html");
+    for (const id of [
+      "camera-engine",
+      "camera-provider-status",
+      "camera-bg-mode",
+      "camera-bg-blur-strength",
+      "camera-bg-preset",
+      "camera-bg-file",
+      "camera-bg-clear",
+    ]) {
+      expect(html.match(new RegExp(`id="${id}"`, "g")), id).toHaveLength(1);
+    }
+
+    const modRs = readDesktopFile("src/camera/mod.rs");
+    const v4l2Rs = readDesktopFile("src/camera/linux_v4l2.rs");
+    const mainRs = readDesktopFile("src/main.rs");
+    expect(modRs).toContain("pub fn rgba_to_yuyv");
+    expect(modRs).toContain("ObsVirtualCam");
+    expect(v4l2Rs).toContain("V4L2_PIX_FMT_YUYV");
+    expect(mainRs).toContain("camera_configure");
+    expect(mainRs).toContain("camera_set_background_image");
+    expect(mainRs).toContain("camera_sidecar_preview");
+
+    const winDriver = readDesktopFile("platform/windows/DirectShowFilter.cpp");
+    const winShm = readDesktopFile("platform/windows/ShmReader.h");
+    const macShm = readDesktopFile("platform/macos/ShmReader.swift");
+    const macStream = readDesktopFile("platform/macos/StreamSource.swift");
+    const pyWorker = readDesktopFile("camera-worker/main.py");
+    expect(winDriver).toContain("CLSID_VideoInputDeviceCategory");
+    expect(winShm).toContain("Local\\\\ReplikaVirtualCameraNV12");
+    expect(winShm).toContain("memory_order_acquire");
+    expect(macShm).toContain("replika-vcam-nv12.shm");
+    expect(macShm).toContain("group.local.replika.desktop");
+    expect(macShm).toContain("OSMemoryBarrier");
+    expect(macStream).toContain("CMIOExtensionStreamSource");
+    expect(pyWorker).toContain("pack_rpkf_rgba");
   });
 });

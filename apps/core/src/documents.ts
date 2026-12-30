@@ -20,6 +20,15 @@ import {
   searchCabinetHybrid,
 } from './document-retrieval.js';
 
+import {
+  extractDocxText,
+  SUPPORTED_DOCUMENT_FORMATS,
+  validateDocumentContent,
+  type DocumentFormat,
+} from './document-formats.js';
+
+export { extractDocxText, SUPPORTED_DOCUMENT_FORMATS, validateDocumentContent, type DocumentFormat };
+
 export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
 export const MAX_DOCUMENT_BASE64 = Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4;
 const MAX_TEXT = 256_000;
@@ -35,7 +44,6 @@ export const DEFAULT_SEMANTIC_MAX_ATTEMPTS = 3;
 export const DEFAULT_SEMANTIC_RETRY_BASE_MS = 2_000;
 export const DEFAULT_SEMANTIC_MAX_BACKOFF_MS = 30_000;
 
-export type DocumentFormat = 'txt' | 'md' | 'pdf';
 export type DocumentExtractionState = 'pending' | 'ready' | 'failed';
 export type SemanticIndexState = 'not_requested' | 'pending' | 'processing' | 'ready' | 'failed';
 
@@ -48,6 +56,11 @@ export interface DocumentSummary {
   semanticState: SemanticIndexState;
   semanticModelKey: string | null;
   semanticError: string | null;
+  fragmentCount?: number;
+  charCount?: number;
+  sizeBytes?: number | null;
+  errorMessage?: string | null;
+  duplicate?: boolean;
 }
 
 export interface SemanticQuotas {
@@ -88,6 +101,7 @@ export async function uploadDocument(
   options?: { quotas?: Partial<SemanticQuotas> },
 ): Promise<DocumentSummary> {
   const { format, bytes } = input;
+  validateDocumentContent(format, bytes);
   const quotas = resolveQuotas(options?.quotas);
   const digest = createHash('sha256').update(bytes).digest('hex');
 
@@ -96,16 +110,27 @@ export async function uploadDocument(
     await client.query('begin');
     const plan = await requireEntitlement(db, client, userId);
     const { rows: [existing] } = await client.query<DocumentSummary>(
-      `select id, name, format, state, created_at as "createdAt",
-              semantic_state as "semanticState", semantic_model_key as "semanticModelKey",
-              semantic_error as "semanticError"
-       from documents
-       where user_id = $1 and format = $2 and digest = $3`,
+      `select d.id, d.name, d.format, d.state, d.created_at as "createdAt",
+              d.semantic_state as "semanticState", d.semantic_model_key as "semanticModelKey",
+              d.semantic_error as "semanticError",
+              d.error_message as "errorMessage",
+              coalesce(d.size_bytes, octet_length(d.source))::int as "sizeBytes",
+              coalesce(f.fragment_count, 0)::int as "fragmentCount",
+              coalesce(f.char_count, 0)::int as "charCount"
+       from documents d
+       left join (
+         select document_id,
+                count(*)::int as fragment_count,
+                coalesce(sum(char_length(text)), 0)::int as char_count
+         from document_fragments
+         group by document_id
+       ) f on f.document_id = d.id
+       where d.user_id = $1 and d.format = $2 and d.digest = $3`,
       [userId, format, digest],
     );
     if (existing) {
       await client.query('commit');
-      return existing;
+      return { ...existing, duplicate: true };
     }
 
     const { rows: [countRow] } = await client.query<{ n: number }>(
@@ -118,16 +143,24 @@ export async function uploadDocument(
       throw new CoreError('invalid', 'Превышен лимит документов для аккаунта');
     }
 
+    const insertedId = randomUUID();
     const { rows: [doc] } = await client.query<DocumentSummary>(
-      `insert into documents (id, user_id, name, format, digest, source) values ($1, $2, $3, $4, $5, $6)
+      `insert into documents (id, user_id, name, format, digest, source, size_bytes) values ($1, $2, $3, $4, $5, $6, $7)
        on conflict (user_id, format, digest) do update set digest = excluded.digest
        returning id, name, format, state, created_at as "createdAt",
                  semantic_state as "semanticState", semantic_model_key as "semanticModelKey",
-                 semantic_error as "semanticError"`,
-      [randomUUID(), userId, input.name, format, digest, bytes],
+                 semantic_error as "semanticError",
+                 error_message as "errorMessage",
+                 coalesce(size_bytes, octet_length(source))::int as "sizeBytes"`,
+      [insertedId, userId, input.name, format, digest, bytes, bytes.length],
     );
     await client.query('commit');
-    return doc!;
+    return {
+      ...doc!,
+      fragmentCount: 0,
+      charCount: 0,
+      duplicate: doc!.id !== insertedId,
+    };
   } catch (error) {
     await client.query('rollback').catch(() => undefined);
     throw error;
@@ -138,12 +171,23 @@ export async function uploadDocument(
 
 export async function listDocuments(db: Db, userId: string): Promise<DocumentSummary[]> {
   const { rows } = await db.query<DocumentSummary>(
-    `select id, name, format, state, created_at as "createdAt",
-            semantic_state as "semanticState", semantic_model_key as "semanticModelKey",
-            semantic_error as "semanticError"
-     from documents
-     where user_id = $1
-     order by created_at desc, id desc`,
+    `select d.id, d.name, d.format, d.state, d.created_at as "createdAt",
+            d.semantic_state as "semanticState", d.semantic_model_key as "semanticModelKey",
+            d.semantic_error as "semanticError",
+            d.error_message as "errorMessage",
+            coalesce(d.size_bytes, octet_length(d.source))::int as "sizeBytes",
+            coalesce(f.fragment_count, 0)::int as "fragmentCount",
+            coalesce(f.char_count, 0)::int as "charCount"
+     from documents d
+     left join (
+       select document_id,
+              count(*)::int as fragment_count,
+              coalesce(sum(char_length(text)), 0)::int as char_count
+       from document_fragments
+       group by document_id
+     ) f on f.document_id = d.id
+     where d.user_id = $1
+     order by d.created_at desc, d.id desc`,
     [userId],
   );
   return rows;
@@ -259,13 +303,36 @@ export async function indexNextDocument(
     );
     if (!doc) { await client.query('commit'); return false; }
     let text: string | undefined;
+    let errorMessage: string | null = null;
     try {
       const raw = doc.format === 'pdf'
         ? await extractPdf(doc.source, signal)
-        : new TextDecoder('utf-8', { fatal: true }).decode(doc.source);
+        : doc.format === 'docx'
+          ? extractDocxText(doc.source)
+          : new TextDecoder('utf-8', { fatal: true }).decode(doc.source);
       const clean = stripNul(raw).trim();
-      if (clean && clean.length <= MAX_TEXT) text = clean;
-    } catch { /* Do not log untrusted content or extractor errors. */ }
+      if (!clean) {
+        errorMessage = 'В документе не найден текст для индексации';
+      } else if (clean.length > MAX_TEXT) {
+        errorMessage = 'Текст документа превышает допустимый лимит (256 000 символов)';
+      } else {
+        text = clean;
+      }
+    } catch (cause) {
+      /* Do not log untrusted content or extractor errors. */
+      if (doc.format === 'pdf') {
+        const name = (cause as Error | undefined)?.name;
+        errorMessage = !signal.aborted && (name === 'AbortError' || name === 'TimeoutError')
+          ? 'Превышено время обработки PDF-документа'
+          : 'Не удалось извлечь текст из PDF — файл повреждён или защищён';
+      } else if (doc.format === 'docx') {
+        errorMessage = cause instanceof CoreError
+          ? cause.message
+          : 'Не удалось извлечь текст из DOCX — файл повреждён';
+      } else {
+        errorMessage = 'Не удалось прочитать текстовый файл — проверьте кодировку UTF-8';
+      }
+    }
     signal.throwIfAborted();
     const indexed = (text ? fragments(text) : []).flatMap((part) => {
       const embedding = legacyHashVector(part);
@@ -290,7 +357,12 @@ export async function indexNextDocument(
           [doc.id, indexed.map((item) => item.part), indexed.map((item) => item.embedding)],
         );
         extractionReady = true;
+        errorMessage = null;
+      } else {
+        errorMessage = 'Превышен лимит фрагментов для аккаунта — удалите лишние документы';
       }
+    } else if (!errorMessage) {
+      errorMessage = 'В документе не найдено слов для поиска';
     }
 
     let queueSemantic = false;
@@ -316,6 +388,7 @@ export async function indexNextDocument(
         `update documents
          set state = 'ready',
              source = null,
+             error_message = null,
              semantic_state = 'pending',
              semantic_model_key = $2,
              semantic_attempts = 0,
@@ -328,8 +401,8 @@ export async function indexNextDocument(
       );
     } else {
       await client.query(
-        'update documents set state = $2, source = null where id = $1',
-        [doc.id, extractionReady ? 'ready' : 'failed'],
+        'update documents set state = $2, source = null, error_message = $3 where id = $1',
+        [doc.id, extractionReady ? 'ready' : 'failed', extractionReady ? null : errorMessage],
       );
     }
 

@@ -4,6 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Реплика</title>
 <link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./katex.min.css">
 <link rel="stylesheet" href="./guide.css">
 <link rel="stylesheet" href="./onboarding.css">
 <div class="shell" data-view="onboarding">
@@ -355,6 +356,9 @@
         </div>
         <p class="muted settings-note">100% локальная обработка на вашем ПК для Zoom, Google Meet, Teams и Discord («HD USB Camera»). Кадры не сохраняются на диск и не отправляются в сеть.</p>
         <p id="camera-vcam-status" class="muted" role="status">Проверяем виртуальную камеру…</p>
+        <div class="row camera-status-chips">
+          <span id="camera-provider-status" class="camera-provider-badge" role="status">ONNX Runtime · автовыбор</span>
+        </div>
         <p id="camera-telemetry" class="muted model-latency" role="status" hidden></p>
         <div class="row settings-actions camera-auto-setup-row">
           <button id="camera-setup-auto" class="primary" type="button" hidden>Настроить камеру (1 клик)</button>
@@ -369,6 +373,12 @@
           </div>
         </div>
         <div class="settings-fields">
+          <label>Движок обработки
+            <select id="camera-engine">
+              <option value="onnxSidecar">ONNX Sidecar (RVM + FaceMesh)</option>
+              <option value="webgl2">WebGL2 (встроенный fallback)</option>
+            </select>
+          </label>
           <label>Входная веб-камера
             <select id="camera-input-device">
               <option value="">Системная веб-камера по умолчанию</option>
@@ -377,6 +387,35 @@
           <div class="row settings-actions">
             <button id="camera-toggle" class="primary" type="button" aria-pressed="false">Включить виртуальную камеру</button>
             <button id="camera-test-pattern" class="quiet" type="button" aria-pressed="false">Тест-сигнал (30 fps)</button>
+          </div>
+          <label>Фон
+            <select id="camera-bg-mode">
+              <option value="none">Нет</option>
+              <option value="blur">Боке-размытие</option>
+              <option value="preset">Студийный фон</option>
+              <option value="image">Своё фото</option>
+            </select>
+          </label>
+          <div id="camera-bg-blur-row" class="visibility-setting" hidden>
+            <label for="camera-bg-blur-strength">Сила боке-размытия</label>
+            <input id="camera-bg-blur-strength" type="range" min="0" max="100" step="1" value="55">
+            <output id="camera-bg-blur-value" for="camera-bg-blur-strength" aria-live="off">55%</output>
+          </div>
+          <label id="camera-bg-preset-row" hidden>Студийный пресет
+            <select id="camera-bg-preset">
+              <option value="studio_slate">Тёмная студия</option>
+              <option value="warm_office">Тёплый кабинет</option>
+              <option value="nordic_light">Светлый минимализм</option>
+            </select>
+          </label>
+          <div id="camera-bg-image-row" class="camera-bg-image-row" hidden>
+            <label for="camera-bg-file">Своё фото для фона (PNG/JPG/WebP)
+              <input id="camera-bg-file" type="file" accept="image/png,image/jpeg,image/webp">
+            </label>
+            <div class="row camera-bg-image-actions">
+              <span id="camera-bg-image-name" class="muted settings-note">Файл не выбран</span>
+              <button id="camera-bg-clear" class="quiet" type="button" hidden>Очистить фото</button>
+            </div>
           </div>
           <div class="visibility-setting">
             <label for="camera-skin">Кожа</label>
@@ -393,7 +432,7 @@
             <input id="camera-framing" type="range" min="0" max="100" step="1" value="55" aria-describedby="camera-natural-hint">
             <output id="camera-framing-value" for="camera-framing" aria-live="off">55%</output>
           </div>
-          <p id="camera-natural-hint" class="muted settings-note">Пределы ползунков ограничены, чтобы сохранить естественную текстуру кожи без эффекта маски.</p>
+          <p id="camera-natural-hint" class="muted settings-note">Пределы ползунков ограничены, глаза, брови и губы защищены от размытия для сохранения естественной текстуры.</p>
           <label class="settings-check"><input id="camera-bg-blur" type="checkbox"> Мягкое размытие фона</label>
           <label class="settings-check"><input id="camera-eye-contact" type="checkbox"> Взгляд прямо в камеру (Eye Contact)</label>
           <p id="camera-eye-status" class="muted settings-note" role="status"></p>
@@ -617,5 +656,6 @@
     <button id="more" type="button" hidden>Показать ещё</button>
   </section>
 </template>
+<script src="./katex.min.js"></script>
 <script type="module" src="./main.js"></script>
 </html>

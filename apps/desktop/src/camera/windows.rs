@@ -22,7 +22,10 @@ mod platform {
     use super::*;
     use crate::{
         camera::{
-            shm::{total_shm_size, ShmFrameHeader, SHM_HEADER_LEN},
+            shm::{
+                next_seqlock_pair, total_shm_size, ShmFrameHeader, SHM_FRAME_SEQ_OFFSET,
+                SHM_HEADER_LEN,
+            },
             yuv_buffer_size, CameraDevice, CameraDiagnostics, FrameSink, PixelFormat,
             DEFAULT_CARD_LABEL,
         },
@@ -169,23 +172,41 @@ mod platform {
             if bytes.len() != expected || SHM_HEADER_LEN + bytes.len() > self.mapping_size {
                 return Err("Некорректный размер NV12-кадра для Windows SHM.".into());
             }
-            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let (odd_seq, even_seq) = next_seqlock_pair(self.frame_seq);
             let header = ShmFrameHeader::new_nv12(
                 self.width,
                 self.height,
                 self.fps,
-                self.frame_seq,
+                even_seq,
                 bytes.len() as u32,
             )
             .encode();
 
-            // SAFETY: `self.view` has `self.mapping_size` writable bytes; payload is written
-            // before publishing the updated header sequence counter.
+            // SAFETY: Seqlock protocol prevents readers from observing torn NV12 planes:
+            // 1. Publish odd `frame_seq` (write in progress) with volatile store + Release fence.
+            // 2. Copy full NV12 payload.
+            // 3. Release fence, then publish header metadata and even `frame_seq` last.
             unsafe {
+                ptr::write_volatile(
+                    self.view.add(SHM_FRAME_SEQ_OFFSET).cast::<u64>(),
+                    odd_seq.to_le(),
+                );
+                fence(Ordering::Release);
                 ptr::copy_nonoverlapping(bytes.as_ptr(), self.view.add(SHM_HEADER_LEN), bytes.len());
                 fence(Ordering::Release);
-                ptr::copy_nonoverlapping(header.as_ptr(), self.view, SHM_HEADER_LEN);
+                ptr::copy_nonoverlapping(header.as_ptr(), self.view, SHM_FRAME_SEQ_OFFSET);
+                ptr::copy_nonoverlapping(
+                    header[SHM_FRAME_SEQ_OFFSET + 8..].as_ptr(),
+                    self.view.add(SHM_FRAME_SEQ_OFFSET + 8),
+                    SHM_HEADER_LEN - (SHM_FRAME_SEQ_OFFSET + 8),
+                );
+                fence(Ordering::Release);
+                ptr::write_volatile(
+                    self.view.add(SHM_FRAME_SEQ_OFFSET).cast::<u64>(),
+                    even_seq.to_le(),
+                );
             }
+            self.frame_seq = even_seq;
             Ok(())
         }
 
@@ -248,32 +269,57 @@ mod platform {
 
     pub fn diagnose() -> CameraDiagnostics {
         let build = current_windows_build();
-        let backend = detect_windows_backend(build);
+        let native_backend = detect_windows_backend(build);
         let driver_ready = is_virtual_camera_driver_registered();
-
-        let (driver_name, setup_hint) = match backend {
-            CameraBackend::WindowsMediaFoundation => (
-                "Media Foundation",
-                if driver_ready {
-                    "Виртуальная камера Windows Media Foundation готова. Выберите «HD USB Camera» в Zoom, Meet, Teams или Discord."
-                } else {
-                    "Установите компонент драйвера Replika Virtual Camera (Media Foundation / DirectShow) из установщика Windows."
-                },
-            ),
-            _ => (
-                "DirectShow",
-                if driver_ready {
-                    "Виртуальная камера Windows DirectShow готова. Выберите «HD USB Camera» в Zoom, Meet, Teams или Discord."
-                } else {
-                    "Зарегистрируйте COM/DirectShow-фильтр Replika Virtual Camera через установщик Windows (regsvr32)."
-                },
-            ),
+        let obs_available = crate::camera::obs_vcam::windows_bridge::is_obs_virtualcam_registered();
+        let using_obs = !driver_ready && obs_available;
+        let ready = driver_ready || using_obs;
+        let backend = if using_obs {
+            CameraBackend::ObsVirtualCam
+        } else {
+            native_backend
         };
 
-        let virtual_devices = if driver_ready {
+        let (driver_name, setup_hint) = if using_obs {
+            (
+                "OBS Virtual Camera Bridge",
+                "Активен мост совместимости OBS Virtual Camera (NV12 Shared Queue). Выберите «OBS Virtual Camera» в Zoom, Meet, Teams или Discord.",
+            )
+        } else {
+            match native_backend {
+                CameraBackend::WindowsMediaFoundation => (
+                    "Media Foundation",
+                    if driver_ready {
+                        "Виртуальная камера Windows Media Foundation готова. Выберите «HD USB Camera» в Zoom, Meet, Teams или Discord."
+                    } else {
+                        "Установите компонент драйвера Replika Virtual Camera (Media Foundation / DirectShow) из установщика Windows."
+                    },
+                ),
+                _ => (
+                    "DirectShow",
+                    if driver_ready {
+                        "Виртуальная камера Windows DirectShow готова. Выберите «HD USB Camera» в Zoom, Meet, Teams или Discord."
+                    } else {
+                        "Зарегистрируйте COM/DirectShow-фильтр Replika Virtual Camera через установщик Windows (regsvr32)."
+                    },
+                ),
+            }
+        };
+
+        let target_shm = if using_obs {
+            crate::camera::obs_vcam::OBS_WIN_SHM_NAME.to_owned()
+        } else {
+            WINDOWS_SHM_NAME.to_owned()
+        };
+
+        let virtual_devices = if ready {
             vec![CameraDevice {
-                path: WINDOWS_SHM_NAME.to_owned(),
-                name: DEFAULT_CARD_LABEL.to_owned(),
+                path: target_shm.clone(),
+                name: if using_obs {
+                    "OBS Virtual Camera".into()
+                } else {
+                    DEFAULT_CARD_LABEL.to_owned()
+                },
                 driver: driver_name.to_owned(),
                 is_virtual: true,
                 can_capture: true,
@@ -286,11 +332,11 @@ mod platform {
 
         CameraDiagnostics {
             supported_os: true,
-            module_loaded: driver_ready,
-            virtual_device_ready: driver_ready,
-            recommended_device: driver_ready.then(|| WINDOWS_SHM_NAME.to_owned()),
+            module_loaded: ready,
+            virtual_device_ready: ready,
+            recommended_device: ready.then_some(target_shm),
             setup_command: "regsvr32 ReplikaVirtualCamera.dll".into(),
-            error: (!driver_ready).then(|| {
+            error: (!ready).then(|| {
                 "Драйвер виртуальной камеры Replika для Windows не зарегистрирован.".into()
             }),
             virtual_devices,
@@ -300,6 +346,9 @@ mod platform {
             secure_boot_enabled: false,
             setup_hint: Some(setup_hint.into()),
             pipewire_available: false,
+            obs_available,
+            exclusive_caps_ok: true,
+            distro_id: None,
         }
     }
 

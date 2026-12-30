@@ -92,6 +92,11 @@ export async function requestAccountDeletion(
     );
     await client.query('delete from job_applications where owner_id = $1', [ownerId]);
     await client.query('delete from application_accounts where owner_id = $1', [ownerId]);
+    await client.query('delete from hh_actions_log where user_id = $1', [ownerId]);
+    await client.query('delete from hh_jobs where user_id = $1', [ownerId]);
+    await client.query('delete from hh_daily_counters where user_id = $1', [ownerId]);
+    await client.query('delete from hh_autopilot_settings where user_id = $1', [ownerId]);
+    await client.query('delete from hh_sessions where user_id = $1', [ownerId]);
     await client.query('delete from documents where user_id = $1', [ownerId]);
     await client.query('delete from user_embedding_settings where user_id = $1', [ownerId]);
     await client.query('delete from embedding_usage_daily where scope = $1', [`user:${ownerId}`]);

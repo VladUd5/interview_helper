@@ -21,7 +21,14 @@ describe('cabinet UI assets', () => {
       'meeting-state', 'review-coverage', 'refresh-review', 'events-more', 'delete-meeting', 'documents-empty',
       'model-latency-heading', 'refresh-model-latency', 'model-latency-status', 'model-latency-list',
       'account-password-section', 'account-password-form', 'account-password-input',
-      'account-password-save', 'account-password-delete', 'account-password-status']) {
+      'account-password-save', 'account-password-delete', 'account-password-status',
+      'hh-autopilot', 'hh-session-status', 'hh-user-action-banner', 'hh-resume-after-action',
+      'hh-daily-counters', 'hh-counter-resumes', 'hh-counter-applies', 'hh-counter-chats',
+      'hh-session-form', 'hh-session-file', 'hh-session-json', 'hh-session-save', 'hh-session-delete',
+      'hh-autopilot-settings-form', 'hh-autopilot-enabled', 'hh-target-role', 'hh-search-query',
+      'hh-desired-salary', 'hh-profile-text', 'hh-excluded-terms', 'hh-daily-apply-limit',
+      'hh-daily-chat-limit', 'hh-daily-resume-limit', 'hh-run-full-cycle', 'hh-run-resume',
+      'hh-run-apply', 'hh-run-chat', 'hh-stop', 'hh-actions-list', 'hh-actions-empty']) {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toContain('Изменения не меняют уже начатую встречу');
@@ -51,6 +58,14 @@ describe('cabinet UI assets', () => {
     expect(browserScript).toContain("doc.state === 'failed'");
     expect(browserScript).toContain("fragments, results");
     expect(browserScript).toContain("section === 'documents'");
+    expect(browserScript).toContain("api(hhPath + '/state')");
+    expect(browserScript).toContain("api(hhPath + '/session', 'PUT'");
+    expect(browserScript).toContain("api(hhPath + '/session', 'DELETE')");
+    expect(browserScript).toContain("api(hhPath + '/settings', 'PUT'");
+    expect(browserScript).toContain("api(hhPath + '/run', 'POST', { jobType })");
+    expect(browserScript).toContain("api(hhPath + '/stop', 'POST')");
+    expect(browserScript).toContain("api(hhPath + '/resume', 'POST')");
+    expect(browserScript).toContain("if (hhPollTimer) { clearTimeout(hhPollTimer); hhPollTimer = 0; }");
     expect(browserScript).not.toContain("innerHTML");
   });
 });

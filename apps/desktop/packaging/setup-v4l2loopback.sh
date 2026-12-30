@@ -50,8 +50,14 @@ is_secure_boot_enabled() {
 }
 
 if ! modinfo v4l2loopback >/dev/null 2>&1; then
-  echo "Модуль ядра v4l2loopback не установлен. Установите пакеты:" >&2
-  echo "  sudo apt update && sudo apt install -y v4l2loopback-dkms v4l2loopback-utils" >&2
+  echo "Модуль ядра v4l2loopback не установлен (v4l2loopback-dkms). Установите пакеты для вашего дистрибутива:" >&2
+  if command -v dnf >/dev/null 2>&1; then
+    echo "  Fedora/RHEL: sudo dnf install -y v4l2loopback akmod-v4l2loopback v4l-utils" >&2
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "  Arch/Manjaro: sudo pacman -S --needed v4l2loopback-dkms v4l2loopback-utils v4l-utils" >&2
+  else
+    echo "  Ubuntu/Debian: sudo apt update && sudo apt install -y v4l2loopback-dkms v4l2loopback-utils" >&2
+  fi
   exit 1
 fi
 
@@ -130,7 +136,10 @@ if [[ "$PERSIST" -eq 1 ]]; then
   echo "Персистентная конфигурация записана в /etc/modules-load.d/replika-v4l2loopback.conf и /etc/modprobe.d/replika-v4l2loopback.conf."
 fi
 
-echo "Виртуальная камера '${CARD_LABEL}' готова на ${DEV_PATH}."
+echo "Виртуальная камера '${CARD_LABEL}' готова на ${DEV_PATH} (exclusive_caps=1, YU12/NV12/YUYV)."
+if [[ -r /sys/module/v4l2loopback/parameters/exclusive_caps ]]; then
+  echo "v4l2loopback exclusive_caps=$(tr -d '\n' < /sys/module/v4l2loopback/parameters/exclusive_caps)"
+fi
 if command -v v4l2-ctl >/dev/null 2>&1; then
   v4l2-ctl --list-devices || true
 fi

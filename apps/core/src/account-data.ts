@@ -296,6 +296,35 @@ export function exportAccountData(db: Db, account: AuthenticatedAccount, now = n
       `select id, vacancy_id as "vacancyId", status, created_at as "createdAt", updated_at as "updatedAt",
        true as "testOnly" from job_applications where owner_id = $1 order by id`, params,
     ),
+    hhSessions: collection(
+      `select id, domain, cookie_count as "cookieCount", status, pause_reason as "pauseReason",
+       pause_message as "pauseMessage", created_at as "createdAt", updated_at as "updatedAt"
+       from hh_sessions where user_id = $1 order by id`, params,
+    ),
+    hhAutopilotSettings: collection(
+      `select autopilot_enabled as "autopilotEnabled", target_role as "targetRole", search_query as "searchQuery",
+       desired_salary as "desiredSalary", profile_text as "profileText", excluded_terms as "excludedTerms",
+       daily_apply_limit as "dailyApplyLimit", daily_chat_reply_limit as "dailyChatReplyLimit",
+       daily_resume_limit as "dailyResumeLimit", updated_at as "updatedAt"
+       from hh_autopilot_settings where user_id = $1 order by user_id`, params,
+    ),
+    hhJobs: collection(
+      `select id, job_type as "jobType", status, pause_reason as "pauseReason", pause_message as "pauseMessage",
+       error_code as "errorCode", resumes_synced as "resumesSynced", vacancies_applied as "vacanciesApplied",
+       chats_replied as "chatsReplied", created_at as "createdAt", started_at as "startedAt", finished_at as "finishedAt"
+       from hh_jobs where user_id = $1 order by created_at, id`, params,
+    ),
+    hhActionsLog: collection(
+      `select id, job_id as "jobId", action_kind as "actionKind", status, resume_id as "resumeId",
+       vacancy_id as "vacancyId", negotiation_id as "negotiationId", target_title as "targetTitle",
+       company_name as "companyName", target_url as "targetUrl", summary, created_at as "createdAt"
+       from hh_actions_log where user_id = $1 order by created_at, id`, params,
+    ),
+    hhDailyCounters: collection(
+      `select day_utc::text as "dayUtc", resumes_count as "resumesCount", applies_count as "appliesCount",
+       chat_replies_count as "chatRepliesCount", updated_at as "updatedAt"
+       from hh_daily_counters where user_id = $1 order by day_utc`, params,
+    ),
     billing: collection(
       `select o.id, o.plan_key as "planKey", o.amount_minor as "amountMinor", o.currency, o.status,
        o.created_at as "createdAt", o.paid_at as "paidAt",

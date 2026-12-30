@@ -429,6 +429,20 @@ def format_metrics(snap: dict[str, Any]) -> str:
                 f"{nk.get('reserveKeys', 0)} резерв, {nk.get('deadKeys', 0)} исчерп., "
                 f"всего {nk.get('totalRemainingMinutes', 0)} мин"
             )
+        or_bal = nm.get("openrouter")
+        if isinstance(or_bal, dict):
+            or_parts: list[str] = []
+            if isinstance(or_bal.get("usage"), (int, float)):
+                or_parts.append(f"расход ${float(or_bal['usage']):.4f}")
+            rem = or_bal.get("limitRemaining")
+            if not isinstance(rem, (int, float)):
+                rem = or_bal.get("creditsRemaining")
+            if isinstance(rem, (int, float)):
+                or_parts.append(f"остаток ${float(rem):.4f}")
+            if or_bal.get("error"):
+                or_parts.append(f"ошибка: {or_bal['error']}")
+            if or_parts:
+                lines.append(f"• OpenRouter: {' · '.join(or_parts)}")
         dropped = nm.get("audioBytesDropped")
         overhead = nm.get("overheadMs")
         if dropped is not None or isinstance(overhead, dict):
@@ -456,8 +470,136 @@ def format_metrics(snap: dict[str, Any]) -> str:
         if rw.get("modelStatus"):
             err_suffix = f" ({rw['lastError']})" if rw.get("lastError") else ""
             lines.append(f"• Review model: {rw['modelStatus']}{err_suffix}")
+        cm_models = cm.get("models")
+        if isinstance(cm_models, list) and cm_models:
+            total_req = sum(int(m.get("requests", 0)) for m in cm_models if isinstance(m, dict))
+            total_cost = sum(float(m.get("totalCostUsd", 0.0)) for m in cm_models if isinstance(m, dict))
+            top = cm_models[0] if isinstance(cm_models[0], dict) else {}
+            top_name = top.get("model") or "—"
+            lines.append(f"• LLM модели: {total_req} запр. · ${total_cost:.4f} · топ: {top_name}")
     else:
         lines.append("Core API: /internal/metrics недоступен")
+    return "\n".join(lines)
+
+
+def _fmt_tokens(n: Any) -> str:
+    val = int(n) if isinstance(n, (int, float)) else 0
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.1f}M"
+    if val >= 1_000:
+        return f"{val / 1_000:.1f}k"
+    return str(val)
+
+
+def _fmt_usd(val: Any) -> str:
+    if not isinstance(val, (int, float)):
+        return "—"
+    v = float(val)
+    if v >= 1.0:
+        return f"${v:.2f}"
+    return f"${v:.4f}"
+
+
+def format_analytics(snap: dict[str, Any]) -> str:
+    nm = snap.get("node_metrics") or {}
+    cm = snap.get("core_metrics") or {}
+    lines = [f"📈 Аналитика ({HOST_LABEL}) · {snap.get('ts', '-')}", ""]
+
+    # 1. Nexara keys detailed report
+    nk = nm.get("nexaraKeys")
+    lines.append("🎙 Nexara ключи:")
+    if isinstance(nk, dict):
+        total_min = float(nk.get("totalRemainingMinutes", 0) or 0)
+        act_min = float(nk.get("activatedRemainingMinutes", 0) or 0)
+        est_rub = total_min * 0.6  # 0.01 RUB/s = 0.6 RUB/min
+        lines.append(
+            f"• Всего: {nk.get('totalKeys', 0)} · акт. {nk.get('activatedKeys', 0)} ({act_min:.1f} мин) · "
+            f"резерв {nk.get('reserveKeys', 0)} · списано {nk.get('deadKeys', 0)}"
+        )
+        lines.append(f"• Остаток пула: {total_min:.1f} мин (~{est_rub:.1f} ₽)")
+        keys = nk.get("keys")
+        if isinstance(keys, list) and keys:
+            def _key_sort(k: Any) -> tuple[int, float]:
+                if not isinstance(k, dict):
+                    return (9, 0.0)
+                st = k.get("status")
+                act = bool(k.get("activated"))
+                if st == "healthy" and act:
+                    return (0, -float(k.get("remainingMinutes", 0) or 0))
+                if st == "cooldown":
+                    return (1, -float(k.get("remainingMinutes", 0) or 0))
+                if st != "dead" and not act:
+                    return (2, -float(k.get("remainingMinutes", 0) or 0))
+                return (3, -float(k.get("usedMinutes", 0) or 0))
+
+            sorted_keys = sorted([k for k in keys if isinstance(k, dict)], key=_key_sort)
+            for k in sorted_keys[:15]:
+                st = str(k.get("status") or "unknown")
+                act = bool(k.get("activated"))
+                dot = "🔴" if st == "dead" else ("🟡" if st == "cooldown" else ("🟢" if act else "⚪"))
+                role = "списан" if st == "dead" else ("cooldown" if st == "cooldown" else ("акт." if act else "резерв"))
+                rem_m = float(k.get("remainingMinutes", 0) or 0)
+                used_m = float(k.get("usedMinutes", 0) or 0)
+                rem_rub = rem_m * 0.6
+                streams = int(k.get("activeStreams", 0) or 0)
+                streams_txt = f" · стримы:{streams}" if streams > 0 else ""
+                lines.append(
+                    f"  {dot} {k.get('keyId', '?')} [{role}] · ост. {rem_m:.1f}м (~{rem_rub:.1f}₽) · исп. {used_m:.1f}м{streams_txt}"
+                )
+            if len(sorted_keys) > 15:
+                lines.append(f"  … и ещё {len(sorted_keys) - 15} ключей")
+    else:
+        lines.append("• Нет данных по пулу Nexara")
+
+    # 2. OpenRouter balance & usage
+    lines.append("")
+    lines.append("💳 OpenRouter:")
+    or_bal = nm.get("openrouter")
+    if isinstance(or_bal, dict):
+        if or_bal.get("error") and or_bal.get("usage") is None:
+            lines.append(f"• 🔴 Ошибка получения баланса ({or_bal['error']})")
+        else:
+            usage_parts = [f"всего {_fmt_usd(or_bal.get('usage'))}"]
+            if isinstance(or_bal.get("usageDaily"), (int, float)):
+                usage_parts.append(f"24ч {_fmt_usd(or_bal.get('usageDaily'))}")
+            if isinstance(or_bal.get("usageMonthly"), (int, float)):
+                usage_parts.append(f"мес {_fmt_usd(or_bal.get('usageMonthly'))}")
+            lines.append(f"• Расход: {' · '.join(usage_parts)}")
+            limit_val = or_bal.get("limit")
+            rem_val = or_bal.get("limitRemaining")
+            if isinstance(or_bal.get("creditsRemaining"), (int, float)):
+                lines.append(
+                    f"• Кредиты: остаток {_fmt_usd(or_bal.get('creditsRemaining'))} "
+                    f"(из {_fmt_usd(or_bal.get('totalCredits'))})"
+                )
+            elif isinstance(limit_val, (int, float)) or isinstance(rem_val, (int, float)):
+                lines.append(f"• Лимит: {_fmt_usd(limit_val)} · Остаток: {_fmt_usd(rem_val)}")
+            elif limit_val is None and "limit" in or_bal:
+                lines.append("• Лимит ключа: без лимита")
+            if or_bal.get("error"):
+                lines.append(f"• ⚠️ Последнее обновление: {or_bal['error']}")
+    else:
+        lines.append("• OpenRouter не настроен или /metrics недоступен")
+
+    # 3. Models usage statistics
+    lines.append("")
+    lines.append("🤖 Статистика моделей:")
+    cm_models = cm.get("models")
+    if isinstance(cm_models, list) and cm_models:
+        for m in cm_models[:10]:
+            if not isinstance(m, dict):
+                continue
+            name = str(m.get("model") or "unknown")
+            req = int(m.get("requests", 0) or 0)
+            req24 = int(m.get("requests24h", 0) or 0)
+            in_t = _fmt_tokens(m.get("inputTokens", 0))
+            out_t = _fmt_tokens(m.get("outputTokens", 0))
+            cost = _fmt_usd(m.get("totalCostUsd", 0.0))
+            cost24 = _fmt_usd(m.get("totalCostUsd24h", 0.0))
+            lines.append(f"• {name}: {req} запр. (24ч: {req24}) · {in_t}/{out_t} ток · {cost} (24ч: {cost24})")
+    else:
+        lines.append("• Нет данных по запросам моделей")
+
     return "\n".join(lines)
 
 
@@ -498,6 +640,7 @@ def build_keyboard(view: str) -> dict[str, Any]:
             [
                 {"text": "🔄 Обновить", "callback_data": f"view:{view}"},
                 {"text": "📋 Общее", "callback_data": "view:status"},
+                {"text": "📈 Аналитика", "callback_data": "view:analytics"},
             ],
             [
                 {"text": "🤖 Модели и AI", "callback_data": "view:models"},
@@ -508,15 +651,23 @@ def build_keyboard(view: str) -> dict[str, Any]:
     }
 
 
+def truncate_telegram_text(text: str, limit: int = 4096) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
 def render_view(view: str, node_secret: str) -> tuple[str, dict[str, Any]]:
     snap = collect_snapshot(node_secret)
     if view == "models":
-        return format_models(snap), build_keyboard("models")
+        return truncate_telegram_text(format_models(snap)), build_keyboard("models")
     if view == "metrics":
-        return format_metrics(snap), build_keyboard("metrics")
+        return truncate_telegram_text(format_metrics(snap)), build_keyboard("metrics")
+    if view == "analytics":
+        return truncate_telegram_text(format_analytics(snap)), build_keyboard("analytics")
     if view == "server":
-        return format_server(snap), build_keyboard("server")
-    return format_summary(snap), build_keyboard("status")
+        return truncate_telegram_text(format_server(snap)), build_keyboard("server")
+    return truncate_telegram_text(format_summary(snap)), build_keyboard("status")
 
 
 def tg_call(token: str, method: str, payload: dict[str, Any], timeout: int = 35) -> dict[str, Any] | None:
@@ -559,6 +710,8 @@ def main() -> int:
         {
             "commands": [
                 {"command": "status", "description": "Общее состояние VPS и сервисов"},
+                {"command": "analytics", "description": "Аналитика: ключи Nexara, OpenRouter, модели"},
+                {"command": "keys", "description": "Ключи Nexara и баланс OpenRouter"},
                 {"command": "models", "description": "Статус AI и STT моделей (Nexara / LLM)"},
                 {"command": "server", "description": "Docker-контейнеры, диск, RAM, TLS, бэкап"},
                 {"command": "metrics", "description": "Живые метрики node и core"},
@@ -595,6 +748,8 @@ def main() -> int:
                 view_map = {
                     "/start": "status",
                     "/status": "status",
+                    "/analytics": "analytics",
+                    "/keys": "analytics",
                     "/models": "models",
                     "/metrics": "metrics",
                     "/server": "server",
@@ -606,7 +761,7 @@ def main() -> int:
                     "sendMessage",
                     {
                         "chat_id": allowed_chat,
-                        "text": reply_text,
+                        "text": truncate_telegram_text(reply_text),
                         "reply_markup": kb,
                         "disable_web_page_preview": True,
                     },
@@ -632,7 +787,7 @@ def main() -> int:
                         {
                             "chat_id": allowed_chat,
                             "message_id": message_id,
-                            "text": reply_text,
+                            "text": truncate_telegram_text(reply_text),
                             "reply_markup": kb,
                             "disable_web_page_preview": True,
                         },

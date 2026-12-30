@@ -1,8 +1,10 @@
 import {
   type CameraEnhancementSettings,
+  type CameraStage1Settings,
   type FaceLandmarks,
   type FrameTransform,
   type WhiteBalanceGains,
+  clamp,
   lightStrengthFromSlider,
   skinStrengthFromSlider,
 } from "./camera-face.js";
@@ -39,14 +41,21 @@ export const FRAGMENT_SHADER_SOURCE = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_bgTex;
 uniform vec2 u_texel;
 uniform vec2 u_cropOffset;
 uniform float u_cropZoom;
 uniform float u_skinStrength;
 uniform float u_lightStrength;
 uniform float u_bgBlur;
+uniform int u_bgMode; // 0 = none, 1 = bokeh blur, 2 = studio preset, 3 = custom image
+uniform float u_bgBlurStrength; // 0..1
+uniform int u_bgPreset; // 0 = studio_slate, 1 = warm_office, 2 = nordic_light
+uniform int u_hasBgImage; // 0 or 1
 uniform vec3 u_wbGain;
 uniform vec4 u_faceOval; // cx, cy, rx, ry in normalized coordinates
+uniform vec4 u_leftEye;  // cx, cy, w, h
+uniform vec4 u_rightEye; // cx, cy, w, h
 uniform int u_compareMode; // 0 = after, 1 = before, 2 = split
 
 in vec2 v_uv;
@@ -67,6 +76,22 @@ float skinProbability(vec3 rgb) {
   return yMask * cbMask * crMask;
 }
 
+float ellipseProtect(vec2 uv, vec2 center, vec2 radii) {
+  vec2 d = (uv - center) / max(radii, vec2(0.015));
+  return 1.0 - smoothstep(0.75, 1.25, length(d));
+}
+
+float featureProtectionMask(vec2 uv) {
+  // Strictly protect eyes, eyebrows, and mouth/lips from skin smoothing.
+  float leftEye = ellipseProtect(uv, u_leftEye.xy, vec2(u_leftEye.z * 0.75, u_leftEye.w * 0.9));
+  float rightEye = ellipseProtect(uv, u_rightEye.xy, vec2(u_rightEye.z * 0.75, u_rightEye.w * 0.9));
+  float leftBrow = ellipseProtect(uv, u_leftEye.xy - vec2(0.0, u_leftEye.w * 1.15), vec2(u_leftEye.z * 0.85, u_leftEye.w * 0.55));
+  float rightBrow = ellipseProtect(uv, u_rightEye.xy - vec2(0.0, u_rightEye.w * 1.15), vec2(u_rightEye.z * 0.85, u_rightEye.w * 0.55));
+  vec2 lipsCenter = vec2(u_faceOval.x, u_faceOval.y + u_faceOval.w * 0.42);
+  float lips = ellipseProtect(uv, lipsCenter, vec2(u_faceOval.z * 0.44, u_faceOval.w * 0.22));
+  return clamp(max(max(max(leftEye, rightEye), max(leftBrow, rightBrow)), lips), 0.0, 1.0);
+}
+
 float faceMask(vec2 uv) {
   vec2 d = (uv - u_faceOval.xy) / max(u_faceOval.zw, vec2(0.06));
   float dist = length(d);
@@ -74,12 +99,12 @@ float faceMask(vec2 uv) {
 }
 
 float portraitMask(vec2 uv) {
-  // Head oval + soft torso ellipse below face for natural background blur
-  vec2 headD = (uv - u_faceOval.xy) / max(u_faceOval.zw * vec2(1.45, 1.45), vec2(0.12));
-  float head = 1.0 - smoothstep(0.75, 1.25, length(headD));
+  // Head oval + soft torso ellipse below face for natural background replacement/blur
+  vec2 headD = (uv - u_faceOval.xy) / max(u_faceOval.zw * vec2(1.42, 1.44), vec2(0.12));
+  float head = 1.0 - smoothstep(0.78, 1.22, length(headD));
   vec2 torsoCenter = vec2(u_faceOval.x, min(0.98, u_faceOval.y + u_faceOval.w * 2.1));
-  vec2 torsoD = (uv - torsoCenter) / max(vec2(u_faceOval.z * 2.7, u_faceOval.w * 1.9), vec2(0.22));
-  float torso = 1.0 - smoothstep(0.72, 1.25, length(torsoD));
+  vec2 torsoD = (uv - torsoCenter) / max(vec2(u_faceOval.z * 2.65, u_faceOval.w * 1.9), vec2(0.22));
+  float torso = 1.0 - smoothstep(0.74, 1.22, length(torsoD));
   return max(head, torso);
 }
 
@@ -103,7 +128,7 @@ vec3 bilateralLowPass(vec2 uv, vec3 center) {
   return acc / wSum;
 }
 
-vec3 softBackgroundBlur(vec2 uv, vec3 center) {
+vec3 softBackgroundBlur(vec2 uv, vec3 center, float strength) {
   const vec2 OFFSETS[8] = vec2[8](
     vec2( 1.0,  0.0), vec2(-1.0,  0.0),
     vec2( 0.0,  1.0), vec2( 0.0, -1.0),
@@ -111,13 +136,34 @@ vec3 softBackgroundBlur(vec2 uv, vec3 center) {
     vec2( 0.7, -0.7), vec2(-0.7, -0.7)
   );
   vec3 acc = center;
-  float r1 = 4.0;
-  float r2 = 8.0;
+  float scale = mix(0.55, 1.85, clamp(strength, 0.0, 1.0));
+  float r1 = 4.0 * scale;
+  float r2 = 8.5 * scale;
   for (int i = 0; i < 8; i++) {
     acc += texture(u_tex, clamp(uv + OFFSETS[i] * u_texel * r1, 0.001, 0.999)).rgb;
     acc += texture(u_tex, clamp(uv + OFFSETS[i] * u_texel * r2, 0.001, 0.999)).rgb * 0.65;
   }
   return acc / (1.0 + 8.0 * 1.65);
+}
+
+vec3 studioPresetColor(vec2 uv, int preset) {
+  float radial = length((uv - vec2(0.5, 0.42)) * vec2(1.25, 1.0));
+  float glow = exp(-radial * radial * 2.2);
+  if (preset == 1) {
+    // warm_office: cozy bokeh study
+    vec3 base = mix(vec3(0.24, 0.21, 0.19), vec3(0.14, 0.12, 0.11), uv.y);
+    float lamp = exp(-length((uv - vec2(0.80, 0.28)) * vec2(2.6, 1.6)) * 3.0);
+    return clamp(base + vec3(0.32, 0.24, 0.14) * lamp + vec3(0.08, 0.06, 0.04) * glow, 0.0, 1.0);
+  }
+  if (preset == 2) {
+    // nordic_light: airy daylight wall
+    vec3 base = mix(vec3(0.91, 0.93, 0.95), vec3(0.80, 0.83, 0.87), uv.y);
+    float windowGlow = exp(-length((uv - vec2(0.20, 0.28)) * vec2(2.0, 1.4)) * 2.2);
+    return clamp(base + vec3(0.07, 0.08, 0.09) * windowGlow, 0.0, 1.0);
+  }
+  // studio_slate (default)
+  vec3 base = mix(vec3(0.15, 0.18, 0.25), vec3(0.08, 0.09, 0.13), uv.y);
+  return clamp(base + vec3(0.11, 0.16, 0.25) * glow, 0.0, 1.0);
 }
 
 void main() {
@@ -135,9 +181,9 @@ void main() {
 
   vec3 color = original;
 
-  // 1. Frequency Separation in skin/face region (preserves pores & microtexture)
+  // 1. Frequency Separation in skin/face region (preserves pores & strictly excludes eyes/brows/lips)
   if (u_skinStrength > 0.005) {
-    float fMask = faceMask(uv);
+    float fMask = faceMask(uv) * (1.0 - featureProtectionMask(uv));
     float sMask = skinProbability(original) * fMask;
     if (sMask > 0.01) {
       vec3 lowFreq = bilateralLowPass(uv, original);
@@ -160,11 +206,22 @@ void main() {
     color = mix(lit, sCurve, u_lightStrength * 0.18);
   }
 
-  // 3. Optional subtle background blur
-  if (u_bgBlur > 0.5) {
+  // 3. Stage 1 Background modes: blur / studio preset / custom image
+  int effectiveBgMode = u_bgMode;
+  if (effectiveBgMode == 0 && u_bgBlur > 0.5) {
+    effectiveBgMode = 1;
+  }
+  if (effectiveBgMode > 0) {
     float pMask = portraitMask(uv);
-    if (pMask < 0.99) {
-      vec3 bg = softBackgroundBlur(uv, color);
+    if (pMask < 0.995) {
+      vec3 bg = color;
+      if (effectiveBgMode == 1) {
+        bg = softBackgroundBlur(uv, color, u_bgBlurStrength);
+      } else if (effectiveBgMode == 2) {
+        bg = studioPresetColor(v_uv, u_bgPreset);
+      } else if (effectiveBgMode == 3) {
+        bg = u_hasBgImage == 1 ? texture(u_bgTex, v_uv).rgb : studioPresetColor(v_uv, u_bgPreset);
+      }
       color = mix(bg, color, pMask);
     }
   }
@@ -175,6 +232,7 @@ void main() {
 
 export interface RenderParams {
   settings: CameraEnhancementSettings;
+  stage1?: CameraStage1Settings;
   landmarks: FaceLandmarks;
   transform: FrameTransform;
   wbGains: WhiteBalanceGains;
@@ -215,6 +273,8 @@ export class CameraGpuProcessor {
   private ctx2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
+  private bgTexture: WebGLTexture | null = null;
+  private hasBgTexture = false;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private readbackBuffer: Uint8Array;
   private tempRow: Uint8Array;
@@ -292,19 +352,50 @@ export class CameraGpuProcessor {
     this.texture = texture;
     for (const name of [
       "u_tex",
+      "u_bgTex",
       "u_texel",
       "u_cropOffset",
       "u_cropZoom",
       "u_skinStrength",
       "u_lightStrength",
       "u_bgBlur",
+      "u_bgMode",
+      "u_bgBlurStrength",
+      "u_bgPreset",
+      "u_hasBgImage",
       "u_wbGain",
       "u_faceOval",
+      "u_leftEye",
+      "u_rightEye",
       "u_compareMode",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
     return true;
+  }
+
+  setCustomBackgroundImage(source: TexImageSource | null): void {
+    if (this.disposed || !this.gl) return;
+    const gl = this.gl;
+    if (!source) {
+      this.hasBgTexture = false;
+      return;
+    }
+    if (!this.bgTexture) {
+      this.bgTexture = gl.createTexture();
+      if (!this.bgTexture) return;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.bgTexture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    } else {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.bgTexture);
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    this.hasBgTexture = true;
   }
 
   render(source: TexImageSource, params: RenderParams): void {
@@ -318,12 +409,33 @@ export class CameraGpuProcessor {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
 
       gl.uniform1i(this.uniforms.u_tex, 0);
+      if (this.hasBgTexture && this.bgTexture) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.bgTexture);
+        gl.uniform1i(this.uniforms.u_bgTex, 1);
+      } else {
+        gl.uniform1i(this.uniforms.u_bgTex, 0);
+      }
       gl.uniform2f(this.uniforms.u_texel, 1 / this.width, 1 / this.height);
       gl.uniform2f(this.uniforms.u_cropOffset, params.transform.offsetX, params.transform.offsetY);
       gl.uniform1f(this.uniforms.u_cropZoom, params.transform.zoom);
       gl.uniform1f(this.uniforms.u_skinStrength, skinStrengthFromSlider(params.settings.skin));
       gl.uniform1f(this.uniforms.u_lightStrength, lightStrengthFromSlider(params.settings.light));
+      const bgModeStr = params.stage1?.backgroundMode ?? (params.settings.backgroundBlur ? "blur" : "none");
+      const bgModeCode =
+        bgModeStr === "blur" ? 1 : bgModeStr === "preset" ? 2 : bgModeStr === "image" ? 3 : 0;
+      const bgPresetCode =
+        params.stage1?.backgroundPreset === "warm_office"
+          ? 1
+          : params.stage1?.backgroundPreset === "nordic_light"
+            ? 2
+            : 0;
+      const blurStrength = clamp((params.stage1?.backgroundBlurStrength ?? 55) / 100, 0, 1);
       gl.uniform1f(this.uniforms.u_bgBlur, params.settings.backgroundBlur ? 1 : 0);
+      gl.uniform1i(this.uniforms.u_bgMode, bgModeCode);
+      gl.uniform1f(this.uniforms.u_bgBlurStrength, blurStrength);
+      gl.uniform1i(this.uniforms.u_bgPreset, bgPresetCode);
+      gl.uniform1i(this.uniforms.u_hasBgImage, this.hasBgTexture ? 1 : 0);
       gl.uniform3f(this.uniforms.u_wbGain, params.wbGains.r, params.wbGains.g, params.wbGains.b);
       gl.uniform4f(
         this.uniforms.u_faceOval,
@@ -331,6 +443,20 @@ export class CameraGpuProcessor {
         params.landmarks.cy,
         params.landmarks.radiusX,
         params.landmarks.radiusY,
+      );
+      gl.uniform4f(
+        this.uniforms.u_leftEye,
+        params.landmarks.leftEye.cx,
+        params.landmarks.leftEye.cy,
+        params.landmarks.leftEye.w,
+        params.landmarks.leftEye.h,
+      );
+      gl.uniform4f(
+        this.uniforms.u_rightEye,
+        params.landmarks.rightEye.cx,
+        params.landmarks.rightEye.cy,
+        params.landmarks.rightEye.w,
+        params.landmarks.rightEye.h,
       );
       const compareCode = !params.applyCompareMode
         ? 0
@@ -428,6 +554,7 @@ export class CameraGpuProcessor {
     this.disposed = true;
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.bgTexture) this.gl.deleteTexture(this.bgTexture);
       if (this.program) this.gl.deleteProgram(this.program);
       if (loseContext) {
         this.gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -435,6 +562,8 @@ export class CameraGpuProcessor {
       this.gl = null;
     }
     this.texture = null;
+    this.bgTexture = null;
+    this.hasBgTexture = false;
     this.program = null;
     this.ctx2d = null;
   }

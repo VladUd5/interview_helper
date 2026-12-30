@@ -160,5 +160,74 @@ sum_bad_rw = mod.format_summary(snap_bad_rw)
 assert "🔴 GhostTalk VPS" in sum_bad_rw
 assert "🔴 модель недоступна (auth_error)" in sum_bad_rw
 
+# 5. Analytics view: Nexara keys breakdown, OpenRouter balance, and per-model usage
+snap_analytics = {
+    **snap_ext,
+    "node_metrics": {
+        **snap_ext["node_metrics"],
+        "nexaraKeys": {
+            "totalKeys": 3,
+            "activatedKeys": 2,
+            "healthyKeys": 2,
+            "deadKeys": 1,
+            "reserveKeys": 1,
+            "totalRemainingMinutes": 195.0,
+            "activatedRemainingMinutes": 75.0,
+            "keys": [
+                {"keyId": "key_aaaaaa", "status": "healthy", "activated": True, "activeStreams": 2, "remainingMinutes": 75.0, "usedMinutes": 45.0},
+                {"keyId": "key_bbbbbb", "status": "healthy", "activated": False, "activeStreams": 0, "remainingMinutes": 120.0, "usedMinutes": 0.0},
+                {"keyId": "key_cccccc", "status": "dead", "activated": True, "activeStreams": 0, "remainingMinutes": 1.2, "usedMinutes": 118.8},
+            ],
+        },
+        "openrouter": {
+            "configured": True,
+            "usage": 12.3456,
+            "usageDaily": 1.25,
+            "usageMonthly": 8.5,
+            "limit": 50.0,
+            "limitRemaining": 37.6544,
+        },
+    },
+    "core_metrics": {
+        **snap_ext["core_metrics"],
+        "models": [
+            {
+                "model": "claude-sonnet",
+                "requests": 42,
+                "requests24h": 15,
+                "inputTokens": 120000,
+                "outputTokens": 18500,
+                "inputTokens24h": 40000,
+                "outputTokens24h": 6200,
+                "totalCostUsd": 0.8421,
+                "totalCostUsd24h": 0.2512,
+            },
+        ],
+    },
+}
+
+met_an = mod.format_metrics(snap_analytics)
+assert "OpenRouter: расход $12.3456 · остаток $37.6544" in met_an
+assert "LLM модели: 42 запр. · $0.8421 · топ: claude-sonnet" in met_an
+
+an_txt = mod.format_analytics(snap_analytics)
+assert "📈 Аналитика" in an_txt
+assert "key_aaaaaa [акт.]" in an_txt
+assert "key_bbbbbb [резерв]" in an_txt
+assert "key_cccccc [списан]" in an_txt
+assert "Расход: всего $12.35 · 24ч $1.25 · мес $8.50" in an_txt
+assert "Лимит: $50.00 · Остаток: $37.65" in an_txt
+assert "claude-sonnet: 42 запр. (24ч: 15) · 120.0k/18.5k ток · $0.8421 (24ч: $0.2512)" in an_txt
+
+kb = mod.build_keyboard("analytics")
+assert any(btn.get("callback_data") == "view:analytics" for row in kb["inline_keyboard"] for btn in row)
+
+# 6. Telegram 4096-character limit truncation safety
+long_text = "x" * 5000
+truncated = mod.truncate_telegram_text(long_text)
+assert len(truncated) == 4096
+assert truncated.endswith("…")
+assert mod.truncate_telegram_text("short") == "short"
+
 print("Telegram status bot offline test passed")
 PY

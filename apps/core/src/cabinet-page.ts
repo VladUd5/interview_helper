@@ -76,6 +76,8 @@ const page = `<!doctype html>
       <input id="context-name" maxlength="200" required>
       <label for="context-text">Контекст встречи</label>
       <textarea id="context-text" maxlength="20000" rows="6"></textarea>
+      <p id="context-char-count" class="field-meta" aria-live="polite">0 / 20 000 символов</p>
+      <div id="context-latency-impact" class="rag-latency-card" role="status" aria-live="polite"></div>
       <label for="context-terms">Термины — по одному на строку</label>
       <textarea id="context-terms" rows="3"></textarea>
       <div class="actions"><button id="context-save">Сохранить контекст</button><button id="context-cancel" type="button" class="secondary">Отмена</button></div>
@@ -120,11 +122,18 @@ const page = `<!doctype html>
         <button id="semantic-revoke" type="button" class="secondary" hidden>Отозвать согласие и удалить векторы</button>
       </div>
     </section>
-    <p id="documents-empty" hidden>Нет документов, готовых к поиску. Загрузите TXT, Markdown или PDF, затем дождитесь индексации.</p>
+    <p id="documents-quota" class="documents-quota" role="status"></p>
+    <div id="documents-latency-impact" class="rag-latency-card" role="status" aria-live="polite"></div>
+    <p id="documents-empty" hidden>Нет документов, готовых к поиску. Загрузите TXT, Markdown, PDF или DOCX, затем дождитесь индексации.</p>
     <form id="upload-form">
-      <label for="document-file">Файл TXT, Markdown или PDF — до 2 МБ</label>
-      <input id="document-file" type="file" accept=".txt,.md,.markdown,.pdf" required>
-      <button>Загрузить</button>
+      <label for="document-file">Файл TXT, Markdown или PDF — до 2 МБ (также поддерживается DOCX)</label>
+      <div id="document-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Перетащите файлы сюда или нажмите для выбора">
+        <p id="document-dropzone-text" class="dropzone-title">Перетащите файлы сюда или нажмите для выбора</p>
+        <p class="dropzone-hint">Поддерживаются .txt, .md, .pdf, .docx · до 2 МБ на файл · можно выбрать несколько</p>
+      </div>
+      <input id="document-file" type="file" accept=".txt,.md,.markdown,.pdf,.docx" multiple required>
+      <p id="upload-progress" class="upload-progress" role="status" hidden></p>
+      <button id="upload-submit">Загрузить</button>
     </form>
     <ul id="document-list"></ul>
     <button id="refresh-documents" type="button" class="secondary">Обновить статусы</button>
@@ -140,6 +149,108 @@ const page = `<!doctype html>
     <button id="applications-back" type="button" class="secondary">К списку встреч</button>
     <h1>Подготовка откликов</h1>
     <div id="application-hub">
+      <section id="hh-autopilot" class="hh-autopilot" aria-labelledby="hh-autopilot-heading">
+        <div class="status-strip-head">
+          <div>
+            <h2 id="hh-autopilot-heading">Автоматизация hh.ru (Автопилот)</h2>
+            <p id="hh-session-status" role="status">Сессия hh.ru не подключена</p>
+            <p id="hh-session-meta" class="field-meta"></p>
+          </div>
+          <button id="hh-refresh" type="button" class="secondary">Обновить журнал</button>
+        </div>
+
+        <div id="hh-user-action-banner" class="hh-user-action-banner" role="alert" hidden>
+          <h3>Требуется ручное подтверждение на hh.ru</h3>
+          <p id="hh-user-action-text"></p>
+          <p class="field-meta">Автопилот никогда не обходит CAPTCHA, вход или двухфакторную защиту. Пройдите проверку в своём браузере на hh.ru, при необходимости загрузите обновлённый storageState.json ниже и нажмите кнопку продолжения.</p>
+          <div class="actions">
+            <button id="hh-resume-after-action" type="button">Я прошёл проверку — продолжить</button>
+          </div>
+        </div>
+
+        <div id="hh-daily-counters" class="hh-autopilot-counters" aria-label="Дневные лимиты автопилота">
+          <div class="hh-counter-card">
+            <span class="hh-counter-label">Обновления резюме (сутки)</span>
+            <strong id="hh-counter-resumes">0 / 3</strong>
+          </div>
+          <div class="hh-counter-card">
+            <span class="hh-counter-label">Автоотклики (сутки)</span>
+            <strong id="hh-counter-applies">0 / 20</strong>
+          </div>
+          <div class="hh-counter-card">
+            <span class="hh-counter-label">Ответы в чатах (сутки)</span>
+            <strong id="hh-counter-chats">0 / 30</strong>
+          </div>
+        </div>
+
+        <form id="hh-session-form" novalidate>
+          <h3>Сессия hh.ru (storageState.json)</h3>
+          <p class="field-meta">Сессия шифруется на сервере алгоритмом AES-256-GCM и никогда не возвращается обратно в браузер или логи.</p>
+          <label for="hh-session-file">Загрузить файл storageState.json</label>
+          <input id="hh-session-file" type="file" accept=".json,application/json">
+          <label for="hh-session-json">Или вставьте JSON-содержимое storageState Playwright</label>
+          <textarea id="hh-session-json" rows="3" placeholder='{"cookies":[{"name":"hhtoken","value":"...","domain":".hh.ru","path":"/"}]}'></textarea>
+          <div class="actions">
+            <button id="hh-session-save" type="submit">Сохранить сессию hh.ru</button>
+            <button id="hh-session-delete" type="button" class="secondary" hidden>Отключить и удалить сессию</button>
+          </div>
+          <p id="hh-session-feedback" role="status"></p>
+        </form>
+
+        <form id="hh-autopilot-settings-form">
+          <h3>Настройки автопилота и дневных лимитов</h3>
+          <label class="hh-checkbox-row" for="hh-autopilot-enabled">
+            <input id="hh-autopilot-enabled" type="checkbox">
+            <span>Включить автопилот hh.ru (автоматический запуск цепочки с учётом лимитов)</span>
+          </label>
+          <label for="hh-target-role">Целевая должность</label>
+          <input id="hh-target-role" maxlength="200" placeholder="Senior Backend Engineer (Node.js / TypeScript)">
+          <label for="hh-search-query">Поисковый запрос для вакансий</label>
+          <input id="hh-search-query" maxlength="300" placeholder="TypeScript Node.js PostgreSQL">
+          <label for="hh-desired-salary">Желаемая зарплата (₽, необязательно)</label>
+          <input id="hh-desired-salary" type="number" min="0" max="100000000" step="1000" placeholder="350000">
+          <label for="hh-profile-text">Базовый профиль / опыт для адаптации резюме, писем и ответов рекрутерам</label>
+          <textarea id="hh-profile-text" maxlength="20000" rows="5" placeholder="Опишите ваш стек, ключевые достижения, формат работы и предпочтения для генерации резюме, сопроводительных писем и ответов в чатах."></textarea>
+          <label for="hh-excluded-terms">Стоп-слова и исключённые компании — по одному на строку</label>
+          <textarea id="hh-excluded-terms" rows="3" placeholder="Стажировка&#10;Нежелательная компания"></textarea>
+          <div class="hh-limits-grid">
+            <div>
+              <label for="hh-daily-apply-limit">Лимит откликов в сутки (1–100)</label>
+              <input id="hh-daily-apply-limit" type="number" min="1" max="100" step="1" value="20" required>
+            </div>
+            <div>
+              <label for="hh-daily-chat-limit">Лимит ответов в чатах (1–100)</label>
+              <input id="hh-daily-chat-limit" type="number" min="1" max="100" step="1" value="30" required>
+            </div>
+            <div>
+              <label for="hh-daily-resume-limit">Лимит обновлений резюме (1–20)</label>
+              <input id="hh-daily-resume-limit" type="number" min="1" max="20" step="1" value="3" required>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="hh-settings-save" type="submit">Сохранить настройки автопилота</button>
+          </div>
+          <p id="hh-settings-status" role="status"></p>
+        </form>
+
+        <div class="hh-controls-block">
+          <h3>Запуск и управление цепочкой</h3>
+          <p id="hh-job-status" role="status">Активных задач нет</p>
+          <div class="actions">
+            <button id="hh-run-full-cycle" type="button">Запустить полный цикл</button>
+            <button id="hh-run-resume" type="button" class="secondary">Обновить резюме</button>
+            <button id="hh-run-apply" type="button" class="secondary">Найти и откликнуться</button>
+            <button id="hh-run-chat" type="button" class="secondary">Ответить в чатах</button>
+            <button id="hh-stop" type="button" class="secondary">Стоп / Пауза</button>
+          </div>
+        </div>
+
+        <div class="hh-log-block">
+          <h3>Журнал выполненных действий</h3>
+          <p id="hh-actions-empty">Действий автопилота пока нет.</p>
+          <ul id="hh-actions-list"></ul>
+        </div>
+      </section>
       <div class="hh-setup">
         <h2>Помощник откликов на hh.ru</h2>
         <p>В Chrome откройте chrome://extensions, включите режим разработчика и выберите «Загрузить распакованное расширение» → папку tools/hh-browser. Откройте «Помощник откликов на HH» на панели Chrome и импортируйте скачанный файл.</p>
@@ -860,8 +971,191 @@ li button:hover:not(:disabled) {
   font-size: .92rem;
   font-variant-numeric: tabular-nums;
 }
-#search-mode:empty, #review-progress:empty { display: none; }
+#search-mode:empty, #review-progress:empty, #documents-quota:empty, #documents-latency-impact:empty, #context-latency-impact:empty { display: none; }
+.field-meta {
+  margin: .35rem 0 .6rem;
+  font-size: .85rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.documents-quota {
+  margin: .75rem 0;
+  padding: .65rem .9rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-size: .88rem;
+  font-variant-numeric: tabular-nums;
+}
+.rag-latency-card {
+  margin: .75rem 0 1rem;
+  padding: .85rem 1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-tint);
+  display: grid;
+  gap: .35rem;
+}
+.rag-latency-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  flex-wrap: wrap;
+}
+.rag-latency-title {
+  font-weight: 600;
+  font-size: .92rem;
+  color: var(--ink);
+}
+.rag-latency-right {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+.rag-latency-delta {
+  font-weight: 700;
+  font-size: .95rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.rag-latency-meta {
+  margin: 0;
+  font-size: .84rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.dropzone {
+  margin: .4rem 0 .65rem;
+  padding: 1.15rem 1rem;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color var(--ease), background-color var(--ease);
+}
+.dropzone:hover, .dropzone:focus-visible, .dropzone.dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  outline: none;
+}
+.dropzone-title {
+  margin: 0 0 .25rem;
+  font-weight: 600;
+  font-size: .94rem;
+  color: var(--ink);
+}
+.dropzone-hint {
+  margin: 0;
+  font-size: .84rem;
+  color: var(--muted);
+}
+.upload-progress {
+  margin: .45rem 0;
+  font-size: .88rem;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.doc-item {
+  display: grid;
+  gap: .45rem;
+}
+.doc-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+.doc-item-title {
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.doc-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  flex-wrap: wrap;
+}
+.doc-format-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: .12rem .45rem;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-size: .74rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.doc-item-meta {
+  margin: 0;
+  font-size: .84rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.doc-item-error {
+  margin: 0;
+  font-size: .85rem;
+  color: var(--red-ink);
+}
 .demo-isolation { margin-top: .75rem; }
+
+.hh-autopilot {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-tint);
+  padding: 1.2rem 1.3rem;
+  margin-bottom: 1.25rem;
+  display: grid;
+  gap: 1.1rem;
+}
+.hh-autopilot h2, .hh-autopilot h3 { margin-top: 0; margin-bottom: .4rem; }
+.hh-user-action-banner {
+  border: 1px solid #f59e0b;
+  border-inline-start: 4px solid #f59e0b;
+  border-radius: var(--radius-sm);
+  background: rgb(245 158 11 / 12%);
+  padding: .9rem 1rem;
+}
+.hh-autopilot-counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: .65rem;
+}
+.hh-counter-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: .65rem .85rem;
+  display: grid;
+  gap: .2rem;
+}
+.hh-counter-label { font-size: .82rem; color: var(--muted); }
+.hh-counter-card strong { font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.hh-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  cursor: pointer;
+  margin: .35rem 0 .65rem;
+}
+.hh-checkbox-row input[type="checkbox"] { width: auto; margin: 0; }
+.hh-limits-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: .75rem;
+  margin-top: .4rem;
+}
+#hh-session-feedback:empty, #hh-settings-status:empty, #hh-session-meta:empty { display: none; }
+.hh-action-meta { font-size: .84rem; color: var(--muted); margin-top: .2rem; }
+.hh-action-link { color: var(--accent); font-weight: 600; margin-inline-start: .45rem; }
 
 .hh-setup {
   border: 1px solid var(--line);

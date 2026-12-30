@@ -13,7 +13,13 @@ export interface GenerationHooks {
 export class EmptyStreamError extends Error {}
 export interface GenerationResult {
   outcome: 'done' | 'cut' | 'failed' | 'aborted'; model: string; fallbackIndex: number;
-  usage: { in: number; out: number } | null;
+  usage: { in: number; out: number; cost?: number } | null;
+}
+
+function usageFromEvent(event: Extract<TextEvent, { type: 'usage' }>): { in: number; out: number; cost?: number } {
+  return event.cost !== undefined && Number.isFinite(event.cost) && event.cost >= 0
+    ? { in: event.in, out: event.out, cost: event.cost }
+    : { in: event.in, out: event.out };
 }
 
 export type MeterText = (model: TextModel, kind: 'text' | 'vision', request: TextRequest,
@@ -107,7 +113,7 @@ async function boundedSequential(a: GenerateArgs, budget: { softMs: number; hard
         if (a.signal.aborted || a.canServe?.() === false) return result('aborted');
         if (next.done) break;
         const event = next.value;
-        if (event.type === 'usage') { usage = { in: event.in, out: event.out }; continue; }
+        if (event.type === 'usage') { usage = usageFromEvent(event); continue; }
         if (!visible) {
           if (!event.text.trim()) continue;
           visible = true;
@@ -182,7 +188,7 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
         if (next < models.length) start(); else armGrace();
       }, m.firstTokenDeadlineMs));
       void (async () => {
-        let first = false; let usage: { in: number; out: number } | null = null;
+        let first = false; let usage: GenerationResult['usage'] = null;
         try {
           const events = stream(a, m, a.providers(m.provider), {
             model: m.model, reasoning: m.reasoning, system: a.body.system, messages: a.body.messages,
@@ -197,7 +203,7 @@ function race(a: GenerateArgs): Promise<GenerationResult> {
                 ctrls.forEach((c, i) => { if (i !== index) c.abort(); });
               }
               a.hooks.onDelta(ev.text, 'detail');
-            } else usage = { in: ev.in, out: ev.out };
+            } else usage = usageFromEvent(ev);
           }
         } catch (err) {
           if (done || ac.signal.aborted) { if (a.signal.aborted) aborted(); return; }
@@ -222,7 +228,7 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
     const dispatch = () => a.hooks.onRequest(m, index);
     if (!a.meter) dispatch();
     let first = false;
-    let usage: { in: number; out: number } | null = null;
+    let usage: GenerationResult['usage'] = null;
     const attempt = new AbortController();
     const signal = AbortSignal.any([a.signal, attempt.signal]);
     const firstTimer = m.firstTokenDeadlineMs > 0
@@ -252,7 +258,7 @@ async function sequential(a: GenerateArgs): Promise<GenerationResult> {
               a.hooks.onFirst(m, index);
             }
             a.hooks.onDelta(ev.text, 'detail');
-          } else usage = { in: ev.in, out: ev.out };
+          } else usage = usageFromEvent(ev);
         }
       }
     } catch (err) {

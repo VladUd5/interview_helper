@@ -66,7 +66,7 @@ interface Run {
   turn: Turn; ac: AbortController; model: string; fallbackIndex: number;
   questionEndMono?: number; firstVisibleClock?: number; visibleCharacters?: number;
   answerAfterQuestionMs?: number; fallbackReason?: string;
-  kind: RequestKind; usage: { in: number; out: number } | null;
+  kind: RequestKind; usage: { in: number; out: number; cost?: number } | null;
   /** False while the hidden turn is only a preparation: no request event yet, new words cancel it silently. */
   confirmed: boolean;
   /** Cancelled preparation: it ends without an answer event. */

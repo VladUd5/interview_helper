@@ -185,7 +185,8 @@ describe('К2: история и лента в PostgreSQL', () => {
     expect(uploaded.statusCode).toBe(200);
     const { id } = uploaded.json().document;
     expect((await upload('duplicate.pdf', 'pdf', pdf)).json().document.id).toBe(id);
-    const broken = (await upload('broken.pdf', 'pdf', Buffer.from('не PDF'))).json().document.id;
+    expect((await upload('not-a-pdf.pdf', 'pdf', Buffer.from('не PDF'))).statusCode).toBe(400);
+    const broken = (await upload('broken.pdf', 'pdf', Buffer.from('%PDF-1.4\nне PDF'))).json().document.id;
     expect((await upload('notes.md', 'md', Buffer.from('Velvet cabinet'), b.cookie)).statusCode).toBe(200);
     expect((await upload('raw.txt', 'txt', Buffer.from('Quartz glossary'))).statusCode).toBe(200);
     const signal = new AbortController().signal;

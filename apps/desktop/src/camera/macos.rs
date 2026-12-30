@@ -1,8 +1,42 @@
 #[allow(dead_code)]
 pub const MACOS_SHM_FILENAME: &str = "replika-vcam-nv12.shm";
 #[allow(dead_code)]
+pub const MACOS_APP_GROUP_ID: &str = "group.local.replika.desktop";
+#[allow(dead_code)]
 pub const MACOS_SYSTEM_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+
+/// Resolves the macOS shared-memory path for host <-> CMIOExtension IPC:
+/// 1. Explicit `REPLIKA_MACOS_SHM_PATH` override if configured;
+/// 2. Shared App Group container `~/Library/Group Containers/group.local.replika.desktop/`
+///    (accessible from both host app and sandboxed CMIOExtension);
+/// 3. Fallback to `$TMPDIR/replika-vcam-nv12.shm`.
+#[allow(dead_code)]
+pub fn resolve_macos_shm_path(
+    env_override: Option<&str>,
+    home: Option<&str>,
+    tmpdir: Option<&str>,
+    prefer_app_group: bool,
+) -> std::path::PathBuf {
+    if let Some(explicit) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(explicit);
+    }
+    if prefer_app_group {
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Group Containers")
+                .join(MACOS_APP_GROUP_ID)
+                .join(MACOS_SHM_FILENAME);
+        }
+    }
+    let base = tmpdir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    base.join(MACOS_SHM_FILENAME)
+}
 
 /// Parses `systemextensionsctl list` output to determine whether the
 /// Replika CoreMediaIO Camera Extension is installed and activated.
@@ -22,7 +56,10 @@ mod platform {
     use super::*;
     use crate::{
         camera::{
-            shm::{total_shm_size, ShmFrameHeader, SHM_HEADER_LEN},
+            shm::{
+                next_seqlock_pair, total_shm_size, ShmFrameHeader, SHM_FRAME_SEQ_OFFSET,
+                SHM_HEADER_LEN,
+            },
             yuv_buffer_size, CameraBackend, CameraDevice, CameraDiagnostics, FrameSink,
             PixelFormat, DEFAULT_CARD_LABEL,
         },
@@ -38,11 +75,24 @@ mod platform {
     };
 
     fn macos_shm_path() -> PathBuf {
-        let base = std::env::var_os("TMPDIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        base.join(MACOS_SHM_FILENAME)
+        let env_override = std::env::var("REPLIKA_MACOS_SHM_PATH").ok();
+        let home = std::env::var("HOME").ok();
+        let tmpdir = std::env::var("TMPDIR").ok();
+        let app_group_dir = home.as_deref().map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Group Containers")
+                .join(MACOS_APP_GROUP_ID)
+        });
+        let prefer_app_group = app_group_dir.as_ref().is_some_and(|dir| {
+            dir.is_dir() || std::fs::create_dir_all(dir).is_ok()
+        });
+        resolve_macos_shm_path(
+            env_override.as_deref(),
+            home.as_deref(),
+            tmpdir.as_deref(),
+            prefer_app_group,
+        )
     }
 
     pub struct MacOsSharedMemorySink {
@@ -144,22 +194,38 @@ mod platform {
             if bytes.len() != expected || SHM_HEADER_LEN + bytes.len() > self.mapping_size {
                 return Err("Некорректный размер NV12-кадра для macOS SHM.".into());
             }
-            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let (odd_seq, even_seq) = next_seqlock_pair(self.frame_seq);
             let header = ShmFrameHeader::new_nv12(
                 self.width,
                 self.height,
                 self.fps,
-                self.frame_seq,
+                even_seq,
                 bytes.len() as u32,
             )
             .encode();
 
-            // SAFETY: payload is written before advancing the sequence counter with Release ordering.
+            // SAFETY: Seqlock protocol prevents CMIOExtension from reading torn NV12 planes.
             unsafe {
+                ptr::write_volatile(
+                    self.view.add(SHM_FRAME_SEQ_OFFSET).cast::<u64>(),
+                    odd_seq.to_le(),
+                );
+                fence(Ordering::Release);
                 ptr::copy_nonoverlapping(bytes.as_ptr(), self.view.add(SHM_HEADER_LEN), bytes.len());
                 fence(Ordering::Release);
-                ptr::copy_nonoverlapping(header.as_ptr(), self.view, SHM_HEADER_LEN);
+                ptr::copy_nonoverlapping(header.as_ptr(), self.view, SHM_FRAME_SEQ_OFFSET);
+                ptr::copy_nonoverlapping(
+                    header[SHM_FRAME_SEQ_OFFSET + 8..].as_ptr(),
+                    self.view.add(SHM_FRAME_SEQ_OFFSET + 8),
+                    SHM_HEADER_LEN - (SHM_FRAME_SEQ_OFFSET + 8),
+                );
+                fence(Ordering::Release);
+                ptr::write_volatile(
+                    self.view.add(SHM_FRAME_SEQ_OFFSET).cast::<u64>(),
+                    even_seq.to_le(),
+                );
             }
+            self.frame_seq = even_seq;
             Ok(())
         }
 
@@ -196,6 +262,7 @@ mod platform {
 
     pub fn diagnose() -> CameraDiagnostics {
         let activated = is_cmio_extension_activated();
+        let obs_available = crate::camera::obs_vcam::is_macos_obs_installed();
         let shm_path = macos_shm_path().to_string_lossy().into_owned();
         let virtual_devices = if activated {
             vec![CameraDevice {
@@ -223,7 +290,11 @@ mod platform {
             }),
             virtual_devices,
             physical_devices: Vec::new(),
-            backend: CameraBackend::MacOsCmio,
+            backend: if activated || !obs_available {
+                CameraBackend::MacOsCmio
+            } else {
+                CameraBackend::ObsVirtualCam
+            },
             can_auto_setup: true,
             secure_boot_enabled: false,
             setup_hint: Some(if activated {
@@ -234,6 +305,9 @@ mod platform {
                     .into()
             }),
             pipewire_available: false,
+            obs_available,
+            exclusive_caps_ok: true,
+            distro_id: None,
         }
     }
 
@@ -277,5 +351,18 @@ mod tests {
 
         let other = "1 extension(s)\n*\t*\tTEAM999\tcom.example.other.camera (1.0/1)\tOther\t[activated enabled]\n";
         assert!(!parse_systemextensionsctl_output(other));
+    }
+
+    #[test]
+    fn resolves_macos_shm_path_with_env_app_group_and_tmpdir_fallback() {
+        let explicit = resolve_macos_shm_path(Some("/custom/vcam.shm"), Some("/Users/u"), Some("/tmp"), true);
+        assert_eq!(explicit, std::path::PathBuf::from("/custom/vcam.shm"));
+
+        let grouped = resolve_macos_shm_path(None, Some("/Users/u"), Some("/tmp"), true);
+        assert!(grouped.to_string_lossy().contains(MACOS_APP_GROUP_ID));
+        assert!(grouped.to_string_lossy().ends_with(MACOS_SHM_FILENAME));
+
+        let fallback = resolve_macos_shm_path(None, Some("/Users/u"), Some("/var/tmp"), false);
+        assert_eq!(fallback, std::path::PathBuf::from("/var/tmp").join(MACOS_SHM_FILENAME));
     }
 }

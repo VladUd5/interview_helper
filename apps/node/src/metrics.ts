@@ -1,5 +1,6 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { NexaraKeyPoolSummary } from './providers/nexara-key-pool.js';
+import type { OpenRouterBalanceSnapshot } from './providers/openrouter-balance.js';
 
 export interface SpeechConnectionMetricsSnapshot {
   provider: string;
@@ -22,6 +23,7 @@ export interface Metrics {
   circuitBreakerTrips?: number;
   speechConnections?: SpeechConnectionMetricsSnapshot;
   nexaraKeys?: NexaraKeyPoolSummary;
+  openrouter?: OpenRouterBalanceSnapshot;
 }
 
 export interface MetricsRecorder {
